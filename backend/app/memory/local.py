@@ -53,15 +53,16 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 3
+RETRACTION_VERSION = 4
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
-    r"(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上面|上)"
+    r"(?:前|上)一?句话?|(?:以上|上述|前述|刚才|前面|上面)的?内容"
+    r"|(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上面|上)"
     r"(?:的)?(?:这|那)?(?:一切|些话|一?番话|一?段话|一?句话?|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|所言|故事|消息)?"
 )
 WITHDRAWAL = re.compile(
-    r"(?:我|他|她|作者)?(?:撤回|收回|纠正|更正)(?:刚才|方才|上述|前述|上|前面)?"
+    r"(?:我|他|她|作者)?(?:撤回|收回|纠正|更正)(?:刚才|方才|上述|前述|上|前面|前)?"
     r"的?(?:这|那)?(?:一?句(?:话)?|话|说法|一?番话|一?段话|所言)"
 )
 INTRO = re.compile(

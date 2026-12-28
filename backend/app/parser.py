@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 6
+PARSER_VERSION = 7
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -84,8 +84,17 @@ def title_boundary(
         remainder = stem[reference.end() :].strip()
         if tail.startswith(("里", "中", "的")) or READ_COUNT.match(remainder):
             return False
-        if any(c in stem for c in CLAUSES + STOPS):
+        # A comma between two actions is part of an otherwise ordinary title
+        # when the first action has its own object. A comma immediately after
+        # the chapter number was already classified as running prose above.
+        if any(c in stem for c in STOPS) or (version == 6 and any(c in stem for c in CLAUSES)):
             return False
+        if any(c in stem for c in CLAUSES):
+            first_object = re.split(f"[{CLAUSES}]", remainder, maxsplit=1)[0].strip()
+            if punctuated or first_object in {"", "了", "过"}:
+                return False
+            if style == "compact" or len(stem) > 32:
+                return "分句较长或缺少分隔，无法确认题名"
         if not remainder and punctuated:
             if style == "compact":
                 return False

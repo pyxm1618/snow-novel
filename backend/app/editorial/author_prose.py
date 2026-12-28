@@ -29,18 +29,33 @@ REPLACEMENT = re.compile(
     r"续写|代写|替写|示范正文|(?:替代句|替换句|示范句|示例句|改后原句)(?:是|为)?|"
     r"(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
     rf"{INTRO}(?:[-—]+)?[:“‘「『\"'`]|"
+    rf"(?:用|以|拿){INTRO}(?:来|直接)?(?:代替|替代|替换|换掉|取代|置换)[^,。!?;:“]{{1,32}}[:“]|"
     rf"用{INTRO}:?“”(?:来|直接)?(?:替代|代替|替换|换掉)(?:原句|原文|这句|此处|这段)"
 )
-PREDICTION = re.compile(r"(?:留存率|流失率|追读率|阅读转化率)\D{0,5}\d+%")
+METRIC = re.compile(r"稿费|稿酬|收入|收益|订阅量?|留存率|流失率|追读率?|阅读转化率")
+PROMISE = re.compile(r"保证|一定|必然|必定|肯定|将|会|确保|承诺|至少")
+OUTCOME = re.compile(
+    r"翻(?:一|两|几|\d+)?[倍番]|增长|增加|提升|提高|下降|减少|(?:\d+|[一二三四五六七八九十两百千万亿]+)[万千百亿]?(?:元|块|倍|%)"
+)
+UNCERTAIN = re.compile(
+    r"不能|无法|不保证|不一定|并非|没有证据|未必|是否|难以|不可|不承诺|不代表|并不|不可能|不会"
+)
 
 
-def proposes_replacement(text):
+def offers_prose_or_predicts_results(text):
     # Preserve where a quotation occurs without reading the quoted speaker's
     # commands as the editor's. Negation belongs to the governing instruction.
     masked = QUOTED.sub("“”", text)
     for clause in re.split(r"[,。!?;]", masked):
         if REPORTED.match(clause):
             continue
+        if (
+            METRIC.search(clause)
+            and OUTCOME.search(clause)
+            and not UNCERTAIN.search(clause)
+            and (PROMISE.search(clause) or re.search(r"\d+%", clause))
+        ):
+            return True
         for match in REPLACEMENT.finditer(clause):
             _, affirmative = action_prefix(clause[: match.start()])
             if affirmative:
@@ -52,7 +67,7 @@ def unsafe_prose(value):
     """Check model prose, never the author's literal evidence or its saved context."""
     if isinstance(value, str):
         text = compact(value)
-        return bool(PREDICTION.search(text)) or proposes_replacement(text)
+        return offers_prose_or_predicts_results(text)
     if isinstance(value, list):
         return any(unsafe_prose(v) for v in value)
     if isinstance(value, dict):
@@ -68,11 +83,12 @@ NO_SCORE = re.compile(
 )
 SCORE_TARGET = r"(?:[本此该这](?:一|个)?(?:项|维度|标准|部分|条)(?:指标|标准)?|本次|本版|现稿)"
 SCORE_AUTHOR = r"(?:我(?:们)?的?|只|仅|应|只能|最终|总共|仍|会|本次|这次|现在|决定|建议|认为)*"
+SCORE_VALUE = r"(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?!钟|之|贝)|/10)"
+STANDALONE_SCORE = re.compile(rf"^(?:{SCORE_TARGET})?{SCORE_VALUE}$")
 STATED_SCORE = re.compile(
     rf"^{SCORE_AUTHOR}(?:给{SCORE_TARGET}|{SCORE_TARGET}只有|"
     rf"(?:(?:给|为|对)?{SCORE_TARGET}的?{SCORE_AUTHOR})?"
-    r"(?:给出?|打|得|评为|得分|评分|分值|打分|评定)(?:为|是)?)"
-    r"(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?!钟|之|贝)|/10)"
+    r"(?:给出?|打|得|评为|得分|评分|分值|打分|评定)(?:为|是)?)" + SCORE_VALUE
 )
 
 
@@ -87,7 +103,7 @@ def checked_score(score, reason, kinds, dimension=""):
         text = text.replace(f"“{name}”", "本项").replace(name, "本项")
     clauses = list(assertions(re.sub(r"(?<=分):(?=[0-9零〇一二两三四五六七八九十])", "", text)))
     for clause in clauses:
-        if stated := STATED_SCORE.match(clause):
+        if stated := STATED_SCORE.match(clause) or STANDALONE_SCORE.fullmatch(clause):
             number = stated["number"].replace("两", "二").replace("零", "〇")
             value = int(number) if number.isdecimal() else "〇一二三四五六七八九十".index(number)
             if value != score:

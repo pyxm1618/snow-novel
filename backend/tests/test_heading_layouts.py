@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4, 5])
+@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6])
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -184,6 +184,8 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
     text = "第一章 天明。\n\n路上有雪。\n第二章 醒来。\n\n檐下有水。\n"
     if old_version == 5:
         text += "\n第三章 你记得远处的钟声\n月光。\n"
+    if old_version == 6:
+        text += "\n第三章 她看完账册，关了店门\n月光。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     raw = text.encode()
     expected, _ = sections(text, old_version)
@@ -204,15 +206,37 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 6
+    assert transfer.PARSER_VERSION == 7
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
         await client.post(upload + "/publish", json={"catalog_version": 0})
     ).json() == resumed.json()
-    assert len(expected) == (105 if old_version == 5 else 104)
+    assert len(expected) == (105 if old_version >= 5 else 104)
     if old_version == 5:
         assert "第三章 你记得远处的钟声" in [p["text"] for p in expected[1].paragraphs]
+    if old_version == 6:
+        assert "第三章 她看完账册，关了店门" in [p["text"] for p in expected[1].paragraphs]
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
     assert (await client.get(upload + "/original")).content == raw
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["第二章 她看完画册，悄悄离席", "第二章　他念完誓词，收起笔", "第二章 我读完手稿，独自上路"],
+)
+def test_two_actions_form_a_numbered_title_without_leaking_into_prior_prose(title):
+    source = "第一章 风起\n\n客栈里无人。\n\n" + title + "\n\n门前停着马车。"
+    rows, warnings = sections(source)
+    assert [r.title for r in rows] == ["第一章 风起", title] and not warnings
+    assert title not in str(rows[0].paragraphs) and "马车" not in str(rows[0].paragraphs)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["第二章，读完再看。", "第二章 我读过三遍，却还没有读懂。", "第二章 她读完了，才去找书。"],
+)
+def test_a_comment_on_reading_a_chapter_is_still_prose(line):
+    rows, _ = sections("第一章 风起\n\n客栈里无人。\n\n" + line + "\n\n门外有人。")
+    assert len(rows) == 1 and line in [p["text"] for p in rows[0].paragraphs]
