@@ -11,6 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
+PARSER_VERSION = 3
 
 
 class InvalidText(ValueError):
@@ -50,20 +51,29 @@ def heading(line: str, previous: int | None, after_break: bool):
     number, kind, suffix = match.groups()
     tail = suffix.lstrip()
     # A numbered clause within a sentence is not a boundary.
-    if tail and (tail[0] in "，,。；;、" or "。" in tail):
+    if tail and tail[0] in "，,。；;、":
         return None
-    if (
-        tail
-        and not suffix[0].isspace()
-        and suffix[0] not in ":：·—-【（("
-        and (len(suffix) > 32 or any(c in suffix for c in "，,。；;、"))
-    ):
+    separated = bool(suffix) and (suffix[0].isspace() or suffix[0] in ":：·—-【（(")
+    if not separated and (len(suffix) > 32 or any(c in suffix for c in "，,。；;、")):
         return None
     index = ordinal(number)
+    # A final full stop alone is weak evidence. Require an independent line,
+    # a short, separated title and the next number within this volume.
+    if "。" in tail:
+        stem = tail.removesuffix("。")
+        if (
+            kind == "卷"
+            or not after_break
+            or previous is None
+            or previous + 1 != index
+            or len(stem) > 32
+            or any(c in stem for c in "，,。；;、？！?!")
+            or not any(c.isalnum() for c in stem)
+        ):
+            return None
     # A compact exclamatory title is plausible at a section break with a
     # consecutive number. Otherwise keep ambiguous running prose as text.
     if tail.rstrip("”’」』）)").endswith(("？", "！", "?", "!")):
-        separated = suffix[0].isspace() or suffix[0] in ":：·—-【（("
         consecutive = previous is None or previous + 1 == index
         if not separated and not after_break:
             return None
@@ -129,6 +139,10 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
         if len(text) > 1_000_000:
             raise InvalidText(f"字节 {byte} 起单段过长，请分段后重试")
         found = heading(text, previous, after_break)
+        if found and "。" in text and upload.parser_version < 3:
+            # A resumed import may already have staged ranges using the old rule.
+            warnings.append(f"字节 {byte} 处疑似章标题，按旧版分段保留为正文，请核对")
+            found = None
         after_break = not text.strip()
         if found:
             if kind != "body" or any(p["text"].strip() for p in paragraphs):

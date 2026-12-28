@@ -162,7 +162,7 @@ def person_sources(lib, body, fields):
             item = sources.setdefault(key, {"name": name, "mentions": set()})
             for quote in row["evidence"]:
                 item["mentions"].add((quote["chapter_id"], quote["paragraph_id"], quote["version"]))
-                if namesake_denial(quote.get("context") or quote["quote"]):
+                if namesake_denial(quote.get("context") or quote["quote"], name):
                     place = [quote["chapter_id"], quote["paragraph_id"]]
                     if place not in item.setdefault("distinguished", []):
                         item["distinguished"].append(place)

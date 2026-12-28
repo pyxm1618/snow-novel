@@ -294,6 +294,97 @@ async def test_mixed_ordinals_and_compact_references_with_punctuation(author):
     ]
 
 
+async def test_period_ending_headings_keep_chapter_order_original_and_edits(author):
+    client, book, _ = author
+    text = (
+        "\ufeff第一章 秋\r\n山间渐暗。\r\n\n第二章 归航。\r帆影渐远。\r\n"
+        "　\r第三回：又一夜。\n没能道别。\r\n\r\n第４章　后会有期。\n潮水退了。"
+    )
+    upload, view = await publish_text(client, book, text)
+    titles = ["第一章 秋", "第二章 归航。", "第三回：又一夜。", "第４章　后会有期。"]
+    assert not view["imports"][0]["warnings"]
+    assert [c["title"] for c in view["chapters"]] == titles
+    snapshot = await assert_exports(client, book, text)
+    assert [[p["text"] for p in c["paragraphs"]] for c in snapshot["chapters"]] == [
+        ["山间渐暗。", ""],
+        ["帆影渐远。", "　"],
+        ["没能道别。", ""],
+        ["潮水退了。"],
+    ]
+    last = snapshot["chapters"][-1]
+    path = book + "/chapters/" + last["id"]
+    saved = await client.put(
+        path,
+        json={
+            "operation_id": str(uuid4()),
+            "base_version": 1,
+            "title": last["title"],
+            "paragraphs": [{**last["paragraphs"][0], "text": "船来了。"}],
+        },
+    )
+    assert saved.json()["version"] == 2
+    await assert_exports(client, book, text.replace("潮水退了。", "船来了。"))
+    restored = await client.post(
+        path + "/restore", json={"operation_id": str(uuid4()), "base_version": 2, "version": 1}
+    )
+    assert restored.json()["version"] == 3
+    await assert_exports(client, book, text)
+    assert (await client.get(upload + "/original")).content == text.encode()
+
+
+async def test_period_ending_prose_and_numbering_warnings_are_preserved(author):
+    client, book, _ = author
+    prose = [
+        "读到第二章 再见。他把书合上了。",
+        "第二章 他读过两遍。",
+        "",
+        "第二章，我已读完。",
+        "",
+        "第二章我还记得。",
+        "",
+        "第二章 我翻到末页，发现只剩白纸。",
+        "",
+        "第二章 还没写完。过几日再看。",
+        "",
+        "第二章 " + "读" * 35 + "。",
+        "",
+    ]
+    text = "\n".join(["第一章 灯", *prose, "第二章：告别。", "风", "第四章 远", "第4章 近"])
+    _, view = await publish_text(client, book, text)
+    assert [c["title"] for c in view["chapters"]] == [
+        "第一章 灯",
+        "第二章：告别。",
+        "第四章 远",
+        "第4章 近",
+    ]
+    warnings = view["imports"][0]["warnings"]
+    assert len(warnings) == 2 and "缺章" in warnings[0] and "重号" in warnings[1]
+    snapshot = await assert_exports(client, book, text)
+    assert [p["text"] for p in snapshot["chapters"][0]["paragraphs"]] == prose
+
+
+def test_previously_staged_period_ending_prose_retains_byte_ranges_and_warns():
+    from app.models import Upload
+    from app.parser import parse, verify_section
+
+    prefix = "\ufeff第一章 红叶\n秋雨。\r\n\r".encode()
+    raw = prefix + "第二章 又见。\n冬雪。".encode()
+    upload = Upload(
+        owner_id=uuid4(),
+        book_id=uuid4(),
+        filename="红叶.txt",
+        size=len(raw),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        parser_version=2,
+        encoding="utf-8",
+    )
+    warnings = []
+    (section,) = list(parse(raw, upload, warnings))
+    assert section.start_byte == 0 and section.end_byte == len(raw)
+    verify_section(raw, section, upload.encoding)
+    assert len(warnings) == 1 and f"字节 {len(prefix)} 处疑似章标题" in warnings[0]
+
+
 async def test_volume_prelude_empty_volume_and_mixed_line_endings_survive_restore(author):
     client, book, _ = author
     text = (

@@ -162,7 +162,7 @@ async def corrections(ctx, view):
                     source = change["person_sources"][person_id]
                     if person_id not in actors[pid] or (
                         [cid, pid] not in source.get("distinguished", [])
-                        and namesake_denial(texts.get(pid, ""))
+                        and namesake_denial(texts.get(pid, ""), source["name"])
                     ):
                         change.setdefault("interrupted", []).append([cid, pid, origin])
     return changes

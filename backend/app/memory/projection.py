@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .attribution import qualify
+from .local import PERSON, names
 from .store import Window, identity
 
 BUCKET = {
@@ -192,14 +193,40 @@ def participant_keys(book_id, row):
         yield identity(book_id, "person", name, label), name
 
 
-def namesake_denial(text):
-    """Require both a shared name and a statement distinguishing the bearers."""
-    return bool(
-        re.search(
-            r"(?:同名|重名)[^。！？；]{0,48}(?:无关|没有关系|毫无关系|不是同一|并非同一|不同人)",
-            text,
-        )
-    )
+NAMESAKE = re.compile(
+    r"(?:同名|重名)[^。！？；;!?\n]{0,48}?(?:无关|没有关系|毫无关系|不是同一|并非同一|不同人)"
+)
+
+
+def namesake_denial(text, name):
+    """A denial must identify this participant, not just occur in the same paragraph."""
+    for match in NAMESAKE.finditer(text):
+        lead = re.split(r"[。！？；;!?，,\n]", text[max(0, match.start() - 60) : match.start()])
+        subject = lead[-1].strip()
+        # Resolve an explicit personal reference only to a unique nearby subject.
+        if (
+            len(lead) > 1
+            and re.fullmatch(
+                r"(?:他|她|此人|这人|这个人)(?:是|只是|其实是|却是)另(?:一)?位", subject
+            )
+            and names(lead[-2].strip()) == [name]
+        ):
+            return True
+        if re.fullmatch(
+            r"(?:(?:这里|此处|文中|眼前|现在|这儿|下文|此时)的)?"
+            + re.escape(name)
+            + r"(?:是|为|乃|只是|虽|虽然|其实是|却是|与.{1,12}|和.{1,12})?(?:另(?:一)?[位个])?",
+            subject,
+        ):
+            return True
+        # A forward introduction points only to the next named subject.
+        if re.search(r"(?:^|换成|换为|改成|改为|写|指|指的是|说的是)另(?:一)?位$", subject):
+            following = text[match.end() : match.end() + 60]
+            if after := re.match(r"[^。！？；;!?，,\n]*[。！？；;!?，,]\s*", following):
+                actor = PERSON.match(following[after.end() :])
+                if actor and actor["name"] == name:
+                    return True
+    return False
 
 
 def continuous_identity(change, original):
@@ -223,7 +250,7 @@ def continuous_identity(change, original):
             if (
                 e["version"] != retained[place]
                 and list(place) not in source.get("distinguished", [])
-                and namesake_denial(e.get("context") or e["quote"])
+                and namesake_denial(e.get("context") or e["quote"], source["name"])
             ):
                 continue
             break

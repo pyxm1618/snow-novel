@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from uuid import UUID
 
 from pydantic import Field
 
@@ -13,7 +12,7 @@ from .models import Artifact
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .session import groups
 from .store import in_book, latest
-from .verification import additional_text, proposition, same_passage
+from .verification import additional_text, coordinates, proposition, same_passage
 
 COMPARE = """意见已经逐条核实，现在只决定已核 ID 的去向，不得改写或新增意见。不要投票、平均分或按长度、位置、重复次数排序。
 先查事实前提与建议方向。跨路对同一事同一时刻，发出、收到、读到、相信要分清。角色得知与读者得知是不同命题。
@@ -283,107 +282,154 @@ def comparable(old, proof, opinion, now):
             return False
     elif old["dimension"] != now["dimension"]:
         return False
-    if not any(same_passage(a, b) for a in old["evidence"] for b in now["evidence"]):
-        return False
-    # A genuinely different, checked counterexample may explain a new evaluation.
-    return not any(additional_text(e, old["counter"] + old["evidence"]) for e in now["counter"])
+    return any(same_passage(a, b) for a in old["evidence"] for b in now["evidence"])
+
+
+REVERSAL_REASON = "同条件下相同依据方向反转，不稳定，需独立复核"
+
+
+async def reversal_records(ctx, run_id):
+    dependency = await latest(ctx, run_id, "dependency", "same_conditions")
+    if not dependency:
+        return {}
+    return {r["current"]: r for r in dependency.payload["reversals"]}
+
+
+async def same_task_editions(ctx, session):
+    """Visit publications, including corrections, newest first. No parent can bypass a later hold."""
+    state = session.state
+    request = same_conditions(state["request"])
+    model = await latest(ctx, session.run_id, "model_revision")
+    revision = model.payload["value"] if model else None
+    stmt = (
+        in_book(ctx, "state")
+        .where(
+            Artifact.payload["kind"].as_string().in_(["review", "rereview"]),
+            Artifact.payload["revision"].as_integer() == state["revision"],
+            Artifact.payload["memory_version"].as_integer() == state["memory_version"],
+            Artifact.payload["policy_ref"].as_string() == state["policy_ref"],
+            Artifact.payload["template"].as_string() == state["template"],
+            Artifact.payload["report_revision"].as_integer() > 0,
+            # A paused job can resume after newer runs have already published.
+            Artifact.scope_id != session.run_id,
+        )
+        .order_by(Artifact.created_at.desc(), Artifact.rev.desc())
+    )
+    for prior in await ctx.db.scalars(stmt):
+        if same_conditions(prior.payload["request"]) != request:
+            continue
+        run_id = prior.scope_id
+        actual = await latest(ctx, run_id, "model_revision")
+        if (actual.payload["value"] if actual else None) != revision:
+            continue
+        edition = prior.payload["report_revision"]
+        reports = list(
+            await ctx.db.scalars(
+                in_book(ctx, "report")
+                .where(Artifact.scope_id == run_id, Artifact.rev.in_([edition, edition - 1]))
+                .order_by(Artifact.rev.desc())
+            )
+        )
+        if len(reports) != min(edition, 2):
+            raise ModelFailure("同条件旧版报告缺失，无法复查稳定性")
+        current = reports[0].payload
+        previous = reports[1].payload if edition > 1 else {}
+        yield run_id, edition, current, previous
+
+
+async def indexed_claims(ctx, run_id, report, previous):
+    # A correction to one claim cannot republish a stale decision on another.
+    before = {f["id"]: f for f in previous.get("findings", [])}
+    current = {f["id"]: f for f in report["findings"]}
+    changed = [f for key, f in current.items() if f != before.get(key)]
+    # A checked withdrawal also ends the old dispute, without approving a new opinion.
+    changed.extend(
+        {**old, "status": "withdrawn"} for key, old in before.items() if key not in current
+    )
+    holds = (
+        await reversal_records(ctx, run_id)
+        if any(f["status"] == "pending" for f in changed)
+        else {}
+    )
+    known = defaultdict(dict)
+    for f in changed:
+        if f["kind"] not in {"keep", "revisit"}:
+            continue
+        hold = holds.get(f["id"]) if f["status"] == "pending" else None
+        if f["status"] not in {"verified", "withdrawn"} and not hold:
+            continue
+        origin = previous if f["status"] == "withdrawn" else report
+        proof = origin.get("basis", {}).get(f["id"], {})
+        for anchor in f["evidence"]:
+            known[paragraph_key(f, anchor)][f["id"]] = (f, proof, hold)
+    return known
+
+
+def compare_claim(item, now, known):
+    """Only the last decision on this claim counts. An omission is not a decision."""
+    related = {
+        identity: previous
+        for anchor in now["evidence"]
+        for identity, previous in known[paragraph_key(now, anchor)].items()
+    }
+    matched = False
+    for old, proof, hold in related.values():
+        if not comparable(old, proof, item, now):
+            continue
+        matched = True
+        if old["status"] == "withdrawn" or (not hold and old["kind"] == now["kind"]):
+            continue
+        # A shortened quotation cannot turn an old passage into a new counterexample.
+        ranges = list(hold.get("ranges", [])) if hold else []
+        for anchor in old["evidence"] + old["counter"]:
+            if (span := coordinates(anchor)) not in ranges:
+                ranges.append(span)
+        if any(additional_text(e, ranges) for e in now["counter"]):
+            continue
+        return True, {"previous": old["id"], "current": now["id"], "ranges": ranges}
+    return matched, None
 
 
 async def repeated_review(session, items, scores):
-    # Compare only after all independent routes have submitted their answers.
-    # No prior decisions or grades are provided to any first-reading call.
+    # Only after all independent routes have submitted. Never send prior decisions to a reader.
     if session.state["kind"] not in {"review", "rereview"}:
         return []
-    async with session.job.context() as ctx:
-        stmt = (
-            in_book(ctx, "state")
-            .where(
-                Artifact.payload["kind"].as_string().in_(["review", "rereview"]),
-                Artifact.payload["revision"].as_integer() == session.state["revision"],
-                Artifact.payload["memory_version"].as_integer() == session.state["memory_version"],
-                Artifact.payload["policy_ref"].as_string() == session.state["policy_ref"],
-                Artifact.payload["report_revision"].as_integer() == 1,
-                Artifact.payload["created_at"].as_string() < session.state["created_at"],
-            )
-            .order_by(Artifact.created_at.desc())
-        )
-        prior = next(
-            (
-                state
-                for state in await ctx.db.scalars(stmt)
-                if same_conditions(state.payload["request"])
-                == same_conditions(session.state["request"])
-            ),
-            None,
-        )
-        if session.state["kind"] == "rereview":
-            parent = await latest(ctx, UUID(session.state["parent_id"]), "state")
-            if (
-                parent
-                and parent.payload["report_revision"]
-                and all(
-                    session.state[k] == parent.payload.get(k)
-                    for k in ("revision", "memory_version", "policy_ref")
-                )
-                and same_conditions(parent.payload["request"])
-                == same_conditions(session.state["request"])
-            ):
-                prior = parent
-        if prior is None:
-            return []
-        previous_model = await latest(ctx, prior.scope_id, "model_revision")
-        actual_model = await latest(ctx, session.run_id, "model_revision")
-        if (previous_model.payload["value"] if previous_model else None) != (
-            actual_model.payload["value"] if actual_model else None
-        ) or prior.payload.get("template") != session.state.get("template"):
-            return []
-        first = await ctx.db.scalar(
-            in_book(ctx, "report").where(
-                Artifact.scope_id == prior.scope_id,
-                Artifact.rev == prior.payload["report_revision"],
-            )
-        )
-        if first is None:
-            raise ModelFailure("同条件旧版报告缺失，无法复查稳定性")
-    known = defaultdict(dict)
-    for f in first.payload["findings"]:
-        if f["status"] == "verified":
-            for anchor in f["evidence"]:
-                known[paragraph_key(f, anchor)][f["id"]] = f
+    waiting = {
+        op.finding.id: (op, op.finding.model_dump(mode="json"))
+        for op in items
+        if op.finding.status == "verified" and op.finding.kind in {"keep", "revisit"}
+    }
     changes = []
-    disputed = []
-    for item in items:
-        f = item.finding
-        if f.status != "verified":
-            continue
-        now = f.model_dump(mode="json")
-        related = {
-            identity: previous
-            for anchor in now["evidence"]
-            for identity, previous in known[paragraph_key(now, anchor)].items()
-        }
-        for old in related.values():
-            proof = first.payload.get("basis", {}).get(old["id"], {})
-            if {old["kind"], f.kind} == {"keep", "revisit"} and comparable(old, proof, item, now):
-                disputed.append(
-                    Dispute(ids=[f.id], reason="同条件下相同依据方向反转，不稳定，需独立复核")
-                )
-                changes.append({"previous": old["id"], "current": f.id})
+    baseline = None
+    async with session.job.context() as ctx:
+        async for run_id, edition, report, previous in same_task_editions(ctx, session):
+            if baseline is None:
+                baseline = str(run_id)
+                old_scores = {a["id"]: a["score"] for a in report["assessments"]}
+            known = await indexed_claims(ctx, run_id, report, previous)
+            for identity, (item, now) in list(waiting.items()):
+                matched, hold = compare_claim(item, now, known)
+                if matched:
+                    del waiting[identity]
+                if hold:
+                    changes.append({**hold, "previous_run": str(run_id), "revision": edition})
+            if not waiting:
                 break
-    old_scores = {a["id"]: a["score"] for a in first.payload["assessments"]}
+    if baseline is None:
+        return []
     await session.record(
         "dependency",
         "same_conditions",
         {
             "stage": "stability",
-            "previous_run": str(prior.scope_id),
+            "previous_run": baseline,
             "reversals": changes,
             "scores": [
                 {"id": a.id, "old": old_scores.get(a.id), "current": a.score} for a in scores
             ],
         },
     )
-    return disputed
+    return [Dispute(ids=[r["current"]], reason=REVERSAL_REASON) for r in changes]
 
 
 async def publish(session, lanes, required_routes, *, revision_order=None, suspended=()):

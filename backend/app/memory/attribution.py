@@ -5,25 +5,22 @@ import re
 from .local import (
     BOUNDARY,
     CHANNEL,
+    CONDITION,
+    CONJECTURE,
     DECIDE,
     EXECUTE,
     MODAL,
+    NEGATION,
+    POSSIBLE_COPY,
+    QUALIFICATION,
     REPORT,
-    RETRACTION,
     SPEECH,
+    object_assertion,
+    object_modality,
     reception_clauses,
+    retraction_status,
 )
 
-NEGATION = re.compile(
-    r"否认|辟谣|并非|压根[没不]|从来[没不]|并[不没]|并未|不是|从未|从不|没有|未曾|不曾|绝非|非由|毫无根据|不属实|纯属虚构"
-    r"|(?:没|未|不|非)(?:由|曾|能|是|亲自|曾经|真正)?(?:"
-    + DECIDE.pattern
-    + "|"
-    + EXECUTE.pattern
-    + ")"
-)
-CONJECTURE = re.compile(r"假设|倘若|若由|或许|猜想|推测|假定|要是|说不定|也许|怀疑|似乎|[?？]")
-CONDITION = re.compile(r"假使|倘使|一旦|只要|除非|倘能|猜测|设想")
 LOCAL_NEGATIVE = re.compile(
     r"(?:并不|并未|没有|没|不曾|从未|尚未|未曾|未|不再|不)(?:亲眼|亲耳)?"
     r"(?=听|读|看见|看到|收到|知道|相信|认定|目睹|得知|察觉)"
@@ -46,9 +43,7 @@ def framing(evidence, source):
     return before, quote, after
 
 
-def retracted(row):
-    if row.get("retracted"):
-        return True
+def following_text(row):
     # Existing immutable batches and short model quotes have a bounded
     # original context. A new, unrelated sentence does not cancel an event.
     e = row["evidence"][0]
@@ -56,14 +51,18 @@ def retracted(row):
     quote = e["quote"]
     left = min(e["start"], 100 if row["source"] == "model" else 60)
     if not context.startswith(quote, left):
-        return False
+        return ""
     tail = context[left + len(quote) :]
     if not BOUNDARY.search(quote):
         end = BOUNDARY.search(tail)
         if not end:
-            return False
+            return ""
         tail = tail[end.end() :]
-    return bool(RETRACTION.match(tail))
+    return tail
+
+
+def retracted(row):
+    return row.get("retracted") or bool(retraction_status(following_text(row)))
 
 
 def decision_status(text):
@@ -176,17 +175,42 @@ def qualify_object(row):
     elif before is None or after is None:
         reason = "引文缺少完整语境，暂不能确认物件状态。"
         modality = "uncertain"
-    elif row["source"] == "model" and any(
-        pattern.search(before + quote + after) for pattern in (SPEECH, NEGATION, MODAL, CONDITION)
-    ):
-        reason = "原句有转述、否定或条件，暂不能确认物件状态。"
-        modality = "uncertain"
     else:
-        return row
+        sentence = before + quote + after
+        assertion = object_assertion(sentence)
+        modality = object_modality(assertion) or row.get("qualification")
+        if not modality and (qualifier := QUALIFICATION.match(following_text(row))):
+            modality = qualifier.lastgroup
+        if not modality:
+            # A legacy local reader may have counted an appended affirmation
+            # as a hedge. Do not upgrade an independent model judgement.
+            if (
+                row["source"] == "local"
+                and assertion != sentence
+                and row.get("modality") == "uncertain"
+                and not POSSIBLE_COPY.search(assertion)
+            ):
+                return dict(row, modality="fact")
+            return row
+        reason = {
+            "hypothesis": "原文涉及疑问、猜测或条件，暂不能确认物件状态。",
+            "negated": "原文否定了这项说法，物件状态仍待核。",
+            "claim": "原文仅有转述或传闻，物件状态仍待核。",
+            "uncertain": "原文涉及回忆或不确定表述，物件状态仍待核。",
+        }[modality]
     return dict(row, modality=modality, state="待核", reason=reason, summary=quote)
 
 
 def qualify(row):
+    if row.get("retracted"):
+        # Older batches attached a counter even when the correction itself
+        # was denied. Keep other witnesses and leave the saved row intact.
+        counters = row.get("counter", [])
+        valid = [e for e in counters if retraction_status(e["quote"]) is not False]
+        if len(valid) != len(counters):
+            row = dict(
+                row, counter=valid, retracted=any(retraction_status(e["quote"]) for e in valid)
+            )
     if row["kind"] == "choice":
         return qualify_choice(row)
     if row["kind"] == "knowledge":

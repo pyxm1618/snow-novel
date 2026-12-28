@@ -23,7 +23,14 @@ from .first_read import Read, ReadPass, Short
 from .grounding import in_scope, restrict_to_cut, verify_ruling
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .proofs import check_prefix, check_whole
-from .publication import Dispute, conflicting_facts, publish, suspend
+from .publication import (
+    REVERSAL_REASON,
+    Dispute,
+    conflicting_facts,
+    publish,
+    reversal_records,
+    suspend,
+)
 from .reading import Locator, ScopeError, citation, reconcile
 from .rubric import align_goal, expected_route_scores
 from .runs import EMPTY_REPORT, target_of
@@ -274,7 +281,26 @@ async def regrade(session, assessment, opinions, task):
     )
 
 
-async def revise(session, report, ruling, replacements, task, target, *, amend):
+async def confirmed_reversals(session, subjects, independent, supported):
+    """Only a grounded, matching blind submission can confirm a suspended direction."""
+    pending = [f for f in subjects if f["status"] == "pending"]
+    if not pending:
+        return set()
+    async with session.job.context() as ctx:
+        holds = await reversal_records(ctx, UUID(session.state["parent_id"]))
+    directions = {f["id"]: f["kind"] for f in independent["findings"]}
+    confirmed = set()
+    for f in pending:
+        if f["id"] not in holds:
+            continue
+        submitted = {directions[m["source"]] for m in independent["matched"][f["id"]]}
+        if f["id"] not in supported or submitted != {f["kind"]}:
+            raise ModelFailure("另审判断或引文不支持维持该方向，保留原争议")
+        confirmed.add(f["id"])
+    return confirmed
+
+
+async def revise(session, report, ruling, replacements, task, target, *, amend, confirmed):
     """Only the reviewed discipline may replace its own answers. Reconcile all lanes."""
     route = target["route"]
     requested = set(ruling.affected_ids) if amend else set()
@@ -283,10 +309,16 @@ async def revise(session, report, ruling, replacements, task, target, *, amend):
     if amend and not selected.intersection(affected):
         raise ModelFailure("裁定没有指向所问路别的意见，原判保留")
     survivors = [original_opinion(report, f) for f in report["findings"] if f["id"] not in affected]
+    for op in survivors:
+        if op.finding.id in confirmed:
+            op.finding.status = "verified"
+            op.finding.reason = ruling.reason
     opinions = [*survivors, *replacements]
     scores = expected_route_scores(session, report["assessments"])
     held = []
     for entry in report.get("disputes", []):
+        if entry["reason"] == REVERSAL_REASON and set(entry["ids"]) <= confirmed:
+            continue
         remaining = [i for i in entry["ids"] if i not in affected]
         if remaining:
             held.append(Dispute(ids=remaining, reason=entry["reason"]))
@@ -310,7 +342,7 @@ async def revise(session, report, ruling, replacements, task, target, *, amend):
         newly_supported = (
             assessment.score is None and not assessment.finding_ids and replacement_ids
         )
-        if not affected.intersection(assessment.finding_ids) and not newly_supported:
+        if not (affected | confirmed).intersection(assessment.finding_ids) and not newly_supported:
             continue
         assessment.finding_ids = [i for i in assessment.finding_ids if i not in affected]
         assessment.finding_ids.extend(replacement_ids)
@@ -464,6 +496,7 @@ async def adjudicate(session, scope, independent=None):
             replacements = await verify_replacements(
                 session, scope, ruling, inputs, rows, receipt, target, old
             )
+    confirmed = set()
     if decision != "unknown":
         required = subjects
         if decision in {"modify", "withdraw"}:
@@ -472,12 +505,16 @@ async def adjudicate(session, scope, independent=None):
                 for f in findings
                 if f["id"] in ruling.affected_ids and f["route"] == target["route"]
             ]
-        await verify_ruling(
+        supported_ids = await verify_ruling(
             session, old, required, independent, ruling, support, replacements, lookup
         )
+        if independent and decision == "uphold":
+            confirmed = await confirmed_reversals(session, subjects, independent, supported_ids)
     amend = decision in {"modify", "withdraw"}
-    if amend or action.get("kind") == "goal":
-        result = await revise(session, old, ruling, replacements, task, target, amend=amend)
+    if amend or confirmed or action.get("kind") == "goal":
+        result = await revise(
+            session, old, ruling, replacements, task, target, amend=amend, confirmed=confirmed
+        )
     if later:
         result["gaps"].append("提交的截止后材料仅作回看，未用于判断此前读者或角色已知的内容")
     score_changes = differences(

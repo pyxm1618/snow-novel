@@ -262,3 +262,4 @@ async def verify_ruling(
         and changed != set(claims)
     ):
         raise ModelFailure("原文不足以改变每项受影响的前提，原判保留")
+    return set(claims) - {link.claim_id for link in result.links if link.relation == "opposes"}

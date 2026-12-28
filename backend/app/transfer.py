@@ -22,7 +22,7 @@ from .auth import current_account
 from .db import sessions
 from .export_text import render_text
 from .models import Head, Material, Staged, Upload, Volume
-from .parser import InvalidText, parse, verify_section
+from .parser import PARSER_VERSION, InvalidText, parse, verify_section
 from .platform import book_context, snapshot
 from .schemas import Input, Operation
 from .writing import Context, changed, check_catalog, receipt, record, upload_info
@@ -92,7 +92,9 @@ async def begin(ctx: Context, body: Start):
     op = await receipt(ctx, body, "import")
     if op.response:
         return upload_info(await load_upload(ctx, UUID(op.response["id"])))
-    upload = Upload(**ctx.scope, **body.model_dump(exclude={"operation_id"}))
+    upload = Upload(
+        **ctx.scope, **body.model_dump(exclude={"operation_id"}), parser_version=PARSER_VERSION
+    )
     ctx.db.add(upload)
     return record(ctx, op, upload_info(upload))
 
