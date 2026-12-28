@@ -46,6 +46,7 @@ const intentField = z.object({
 });
 export const intentSchema = z.object({
   original: str,
+  effective: str.optional(),
   profile_version: z.int().nonnegative(),
   source: str,
   effect: intentField,

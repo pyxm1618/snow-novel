@@ -461,7 +461,10 @@ async def adjudicate(session, scope, independent=None):
         "omitted": len(lookup["omitted"]),
     }
     ruling, receipt = await session.invoke("ruling", "verdict", 0, OBJECTION, inputs, Ruling)
-    check_ruling(ruling.decision, ruling.reason)
+    kinds = {f["kind"] for f in subjects}
+    if ruling.decision == "modify" and ruling.replacement:
+        kinds = {c.kind for c in [ruling.replacement, *ruling.additional_replacements]}
+    check_ruling(ruling.decision, ruling.reason, kinds)
     try:
         support = [citation(loc, rows) for loc in ruling.evidence]
     except ScopeError:

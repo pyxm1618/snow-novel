@@ -80,6 +80,13 @@ export function ReviewStandards({
             {preview.intent.source === "book" ? "书级资料" : "本次输入"} ·
             资料版 {preview.profile_version}
           </small>
+          {preview.intent.effective !== undefined &&
+            preview.intent.effective !== preview.intent.original && (
+              <small>
+                本次生效 ·{" "}
+                {preview.intent.effective || "已清空，不按原目标评价"}
+              </small>
+            )}
           {(["effect", "check"] as const).map((key) => {
             const row = preview.intent[key];
             return (

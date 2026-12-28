@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { SelectPerson } from "./StandardEditor";
 import { ReviewStandards } from "./ReviewStandards";
 import { emptyDraft, type DraftRules } from "./standards";
@@ -128,6 +128,12 @@ export function ReviewForm({
     ...emptyDraft,
     person: start?.person,
   });
+  const previousBookGoal = useRef(profile.goal);
+  useLayoutEffect(() => {
+    if (goal === undefined && previousBookGoal.current !== profile.goal)
+      setDraft((current) => ({ ...current, intent: undefined }));
+    previousBookGoal.current = profile.goal;
+  }, [goal, profile.goal]);
   const {
     fields: reviewFields,
     preview,

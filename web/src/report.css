@@ -94,6 +94,18 @@
 .expandedReport .report > .critique:only-of-type {
   grid-column: 1/-1;
 }
+@media (min-width: 986px) {
+  .expandedReport .report:has(> .critique + .critique + .critique) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: clamp(24px, 2.5vw, 36px);
+  }
+  .expandedReport
+    .report:has(> .critique + .critique + .critique)
+    > .critique
+    > h4 {
+    text-wrap: balance;
+  }
+}
 @media (max-width: 985px) {
   .reviewPanel.hasPrimary {
     width: min(660px, 100%);

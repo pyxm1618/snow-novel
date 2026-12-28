@@ -392,7 +392,7 @@ async def manuscript(ctx, view):
 
 
 async def observations(ctx, view, *, include_scenes=True, condition=None, before_day=None):
-    from .local import complete_frame, extract, needs_frame
+    from .local import complete_frame, extract, followup_locator, needs_frame
 
     if len(view.chapters) > int(view.cut is not None):
         query = (
@@ -434,7 +434,8 @@ async def observations(ctx, view, *, include_scenes=True, condition=None, before
                     from app.platform import chapter
 
                     original = await chapter(ctx, row.chapter_id, row.version)
-                complete_frame(payload, original)
+                    locate = followup_locator(original)
+                complete_frame(payload, original, locate)
             yield payload
     if view.cut:
         # Even a model note anchored before the cutoff may have read the rest of the sentence.

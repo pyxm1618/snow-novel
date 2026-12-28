@@ -170,16 +170,18 @@ def natural_standard(name):
 
 
 def goal_parts(goal, version, choice, source):
-    """Keep the original text and distinguish a suggestion from the author's decision."""
-    effect, checks = [], []
+    """Preserve the original for history. Only the effective goal is used to review."""
+    effect, checks, original_checks = [], [], []
     for clause in re.split(r"[，,；;。\n]+", goal):
         clause = clause.strip()
         if not clause or clause in UNKNOWN:
             continue
         if re.search(r"(?:是否|能否|有没有|只查|核对|检查|[？?])", clause):
             checks.append(clause)
+            original_checks.append(clause)
         elif re.search(r"(?:追读|翻页|追更)", clause) and effect:
             checks.append("读者在这里有什么具体理由继续读下去？")
+            original_checks.append(clause)
         else:
             effect.append(clause)
 
@@ -188,12 +190,26 @@ def goal_parts(goal, version, choice, source):
             return {"text": value.strip(), "source": "author" if value.strip() else "removed"}
         return {"text": suggested, "source": "suggested" if suggested else "unknown"}
 
+    selected_effect = choice.effect if choice else None
+    selected_check = choice.check if choice else None
+    if selected_effect is None and selected_check is None:
+        effective = goal if effect or checks else ""
+    else:
+        # Keeping one side must retain its actual wording, never a generated suggestion.
+        parts = [
+            selected_effect.strip() if selected_effect is not None else "，".join(effect),
+            selected_check.strip() if selected_check is not None else "，".join(original_checks),
+        ]
+        effective = "，".join(value for value in parts if value)
+    if len(effective) > 4000:
+        raise HTTPException(422, "本次生效的阅读效果与核查问题合计超过 4000 字，请缩短")
     return {
         "original": goal,
+        "effective": effective,
         "profile_version": version,
         "source": source,
-        "effect": part("，".join(effect), choice.effect if choice else None),
-        "check": part("；".join(checks), choice.check if choice else None),
+        "effect": part("，".join(effect), selected_effect),
+        "check": part("；".join(checks), selected_check),
     }
 
 
@@ -230,10 +246,12 @@ def suggestions(req, profile, goal):
             f"计划在{platform[:100]}连载，隔次阅读时哪些原文能接回上次的期待？不推定平台规则。",
         )
     if goal.strip() and goal.strip() not in UNKNOWN:
+        # This question can be saved and reused after the goal changes. Only
+        # the live recommendation and frozen goal assessment quote its text.
         add(
             "追读动力" if any(k in goal for k in ("追更", "追读", "翻页")) else "创作意图的表现",
             "本次目标 · " + goal[:90],
-            f"为实现「{goal[:160]}」，原文已提供哪些可观察的变化，还欠缺什么？",
+            "对照本次生效的创作目标，原文已提供哪些可观察的变化，还欠缺什么？",
         )
     return items
 

@@ -1,0 +1,191 @@
+import { expect, test, type Page } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+
+const manuscript = "积雪压低了廊檐，门边的铃铛还在响。她抬头看了看，停在门口。";
+const judgments = [
+  "铃声和迟迟没有跨过门槛的脚步，让人先意识到她在犹豫",
+  "门里的动静能否改变她的选择，读者还缺少判断的依据",
+  "积雪让人看见屋檐的重量，停顿又把这份重量转到了人物身上",
+];
+
+async function openReport(page: Page, count: number) {
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await button("注册新账号").click();
+  await page.getByLabel("账号").fill("test_" + randomUUID());
+  await page.getByLabel("密码").fill(randomUUID());
+  await button("注册并进入书架").click();
+  await button("新书").click();
+  await page.getByLabel("书名").fill("门前的雪");
+  await button("开始写作").click();
+  await page.getByRole("textbox", { name: "小说正文" }).click();
+  await page.keyboard.insertText(manuscript);
+  await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 2");
+  await expect(page.locator(".indexHint")).toContainText("已整理 1 / 1", {
+    timeout: 18000,
+  });
+
+  // Use an unapproved request as the envelope for a synthetic display fixture.
+  await page.route("**/reviews", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    expect(route.request().postDataJSON().allow_model).toBe(false);
+    const report = await (await route.fetch()).json();
+    expect(report.status).toBe("blocked");
+    const root = route.request().url().slice(0, -"/reviews".length);
+    const chapter = await (
+      await page.request.get(root + "/chapters/" + report.chapter_id)
+    ).json();
+    expect(chapter.paragraphs[0].text).toBe(manuscript);
+    const findings = judgments.slice(0, count).map((judgment, i) => ({
+      id: "passage-" + i,
+      judgment,
+      status: "verified",
+      kind: i === 1 ? "revisit" : "keep",
+      route: ["literary", "commercial", "free"][i],
+      dimension: "门前停顿",
+      effect:
+        "门外的声音始终没有停下，人的动作却突然中断，读者会猜测门里有什么。",
+      condition:
+        "若此处想让读者先感到她难以抉择，随后才知道原因，这一层反差才成立。",
+      priority_reason:
+        "这处动作决定读者对开门之后的期待，也影响他们会如何理解下一场对话。",
+      cost: "删掉听见铃声后的停顿，下一次抬头就只交代视线方向，失去犹豫的意味。",
+      alternative: "她也可能只是听见了铃声。",
+      direction: "检查铃声前后脚步的变化。",
+      evidence: [
+        {
+          chapter_id: chapter.id,
+          paragraph_id: chapter.paragraphs[0].id,
+          version: chapter.version,
+          start: 0,
+          end: manuscript.length,
+          quote: manuscript,
+        },
+      ],
+      counter: [],
+      reason: "已核对门口的动作。",
+    }));
+    await route.fulfill({
+      json: {
+        ...report,
+        findings,
+        first_screen: findings.map((f) => f.id),
+        front: findings.map((f) => ({ ...f, quote: manuscript })),
+        report_revision: 1,
+        stage: "published",
+        error: null,
+        status: count ? "complete" : "partial",
+        gaps: count ? [] : ["缺少经核实的判断"],
+      },
+    });
+  });
+  await button("审稿").click();
+  await button("发起审稿").click();
+  const panel = page.locator(".reviewPanel");
+  await expect(panel.locator(".report")).toBeVisible();
+  await expect(panel.locator(".report > .critique")).toHaveCount(count);
+  await page.evaluate(() => document.fonts.ready);
+  return panel;
+}
+
+test("三条完整判断的文字、取舍和操作入口在桌面首屏均可见可点", async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const panel = await openReport(page, 3);
+  const cards = panel.locator(".report > .critique");
+  for (const [width, height] of [
+    [1366, 768],
+    [1440, 900],
+    [1280, 720],
+    [1280, 640],
+    [1024, 768],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await expect
+      .poll(() =>
+        panel.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const fields = [
+            ...el.querySelectorAll<HTMLElement>(
+              ".report > .critique > :is(h3,h4,p), .critique > .citation, .critique > .citation button, .critique > details > summary",
+            ),
+          ];
+          return {
+            top: el.scrollTop,
+            hidden: fields
+              .filter((f) => {
+                const rect = f.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                  rect.x + rect.width / 2,
+                  rect.y + rect.height / 2,
+                );
+                return (
+                  rect.bottom > box.bottom ||
+                  rect.top < box.top ||
+                  rect.left < box.left ||
+                  rect.right > box.right ||
+                  f.scrollWidth > f.clientWidth + 1 ||
+                  f.scrollHeight > f.clientHeight + 1 ||
+                  !hit ||
+                  !f.contains(hit)
+                );
+              })
+              .map((f) => f.innerText),
+          };
+        }),
+      )
+      .toEqual({ top: 0, hidden: [] });
+    await page.screenshot({
+      path: info.outputPath(`review-${width}x${height}.png`),
+    });
+  }
+  await expect(cards.locator("h4")).toHaveText(judgments);
+  const third = cards.last();
+  await panel.getByRole("button", { name: "并排写作" }).click();
+  await expect(panel).not.toHaveClass(/expandedReport/);
+  await expect(cards.locator("h4")).toHaveText(judgments);
+  await panel.getByRole("button", { name: "展开报告" }).click();
+  await expect(third.locator(".discuss summary")).toBeInViewport({ ratio: 1 });
+  await third.locator(".citation button").click();
+  await expect(page.locator(".source mark")).toHaveText(manuscript);
+  await page
+    .locator(".source")
+    .getByRole("button", { name: /落笔处/ })
+    .click();
+  await third.locator(".reasoning summary").click();
+  await expect(third.locator(".reasoning .quote")).toContainText(manuscript);
+  await page.screenshot({ path: info.outputPath("third-evidence.png") });
+  await third.locator(".discuss summary").click();
+  await expect(third.getByLabel("讨论方式")).toHaveValue("challenge");
+  await expect(third.locator("textarea[name=message]")).toBeVisible();
+  await expect(third.locator("input[name=allow_model]")).not.toBeChecked();
+  for (const width of [1024, 768, 390]) {
+    await page.setViewportSize({ width, height: 768 });
+    await expect
+      .poll(() => panel.evaluate((el) => el.scrollWidth - el.clientWidth))
+      .toBe(0);
+    await third.locator("textarea[name=message]").fill("她为什么停下？");
+    await expect(third.getByText("提交追问", { exact: true })).toBeEnabled();
+    await page.screenshot({
+      path: info.outputPath(`third-challenge-${width}.png`),
+    });
+  }
+});
+
+for (const count of [0, 1, 2]) {
+  test(`主判断 ${count} 条时保留原先的报告和取证操作`, async ({ page }) => {
+    const panel = await openReport(page, count);
+    if (!count) {
+      await expect(panel).toContainText("缺少经核实的判断");
+      return;
+    }
+    const cards = panel.locator(".report > .critique");
+    await expect(cards.locator("h4")).toHaveText(judgments.slice(0, count));
+    await cards.last().locator(".reasoning summary").click();
+    await expect(cards.last().locator(".reasoning .quote")).toContainText(
+      manuscript,
+    );
+  });
+}

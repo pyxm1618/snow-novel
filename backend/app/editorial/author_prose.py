@@ -1,8 +1,8 @@
 """Reject explicit contract violations without inferring literary merit from wording."""
 
 import re
-from unicodedata import normalize
 
+from .intent import advice, assertions, compact, opposite_direction
 from .policy import ModelFailure
 
 CONFLICT = "意见标签与明确的取舍建议相反，暂不作定论，请复核"
@@ -19,18 +19,14 @@ FINDING_TEXT = (
 )
 
 # Inspect a normalized copy only. Manuscript coordinates always use the original string.
-SPACE = re.compile(r"[\s\u200b-\u200d\ufeff]+")
 REPLACEMENT = re.compile(
     r"(?:改[为成]|(?:改写|重写|换|替换)(?:原句)?[为成]|写成|写作如下|这样[写改]|"
     r"(?:补上?|补写|加上?|新增|添加|插入|追加)(?:一|这)(?:句|段)|"
-    r"续写|代写|替写|示范正文|(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
-    r"(?:如下|这(?:一句|一段))?[:“‘「『\"'`]|"
+    r"续写|代写|替写|示范正文|(?:替代句|替换句|示范句|示例句|改后原句)(?:是|为)?|(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
+    r"(?:如下|这样|这(?:一句|一段))?[:“‘「『\"'`]|"
+    r'用[“「『"][^”」』"]+[”」』"](?:来|直接)?(?:替代|代替|替换|换掉)(?:原句|原文|这句|此处|这段)|'
     r"(?:留存率|流失率|追读率|阅读转化率)\D{0,5}\d+%"
 )
-
-
-def compact(text):
-    return SPACE.sub("", normalize("NFKC", text))
 
 
 def unsafe_prose(value):
@@ -42,40 +38,6 @@ def unsafe_prose(value):
     if isinstance(value, dict):
         return any(unsafe_prose(v) for k, v in value.items() if k not in {"quote", "context"})
     return False
-
-
-def assertions(text):
-    """A conditional cost, a question or an attributed reading isn't a directive."""
-    prose = re.sub(
-        r"(?:原文|原句|文中|台词)(?:中的?|的|写道)?[“「『][^”」』]+[”」』]", "引文", compact(text)
-    )
-    for sentence in re.split(r"[。!;]|(?<=\?)", prose):
-        if sentence.endswith("?") or sentence.startswith(
-            ("若", "如果", "假如", "倘", "另一种读法")
-        ):
-            continue
-        yield from re.split(r"[,、:]", sentence)
-
-
-SUBJECT = (
-    r"(?:(?:这|那|本|此|该)一?(?:处|句|段|笔|节|项|维度|部分)(?:话|文字|描写|台词)?|原句|整段|这里)"
-)
-CUT = r"(?:删去|删除|删掉|删减|去掉|拿掉|移除|舍弃)"
-AGAINST_KEEP = re.compile(
-    rf"^{SUBJECT}?(?:完全|根本|并)?"
-    rf"(?:(?:不值得|不宜|不该|不应(?:该|当)?|不要|不建议|无需|无须|没(?:有)?必要)(?:再|继续|原样)?(?:保留|留下)|"
-    rf"没(?:有)?保留的必要|"
-    rf"(?:应当|应该|应|建议|请|必须|最好|需要|务必|可以考虑)(?:将|把)?{SUBJECT}?(?:直接|整句|整段|全部)?{CUT}|"
-    rf"(?:直接|整句|整段|全部)?{CUT}{SUBJECT}?$)"
-)
-AGAINST_REVISIT = re.compile(
-    rf"^{SUBJECT}?(?:完全)?(?:不必|无需|不用|没(?:有)?必要)(?:再|重新|任何)?(?:重看|复核|检查|审视|修改|调整)"
-)
-
-
-def opposite_direction(kind, *texts):
-    rule = {"keep": AGAINST_KEEP, "revisit": AGAINST_REVISIT}.get(kind)
-    return rule is not None and any(rule.search(c) for text in texts for c in assertions(text))
 
 
 NO_SCORE = re.compile(
@@ -106,12 +68,22 @@ def checked_score(score, reason, kinds):
     return score, reason
 
 
-def check_ruling(decision, reason):
-    for clause in assertions(reason):
-        if decision in {"modify", "withdraw"} and clause in {"维持原判", "原判不变", "维持原意见"}:
-            raise ModelFailure("裁定结果与维持原判的理由相反，原判保留")
-        if decision == "uphold" and clause in {"撤回原判", "撤销原判", "应当改判", "撤回原意见"}:
-            raise ModelFailure("裁定结果与撤销或修改原判的理由相反，原判保留")
+def check_ruling(decision, reason, kinds):
+    for position in advice(reason):
+        if position.action not in {"uphold", "withdraw", "modify"}:
+            continue
+        if position.affirmative != (decision == position.action) and decision in {
+            "uphold",
+            "withdraw",
+            "modify",
+        }:
+            raise ModelFailure("裁定结果与理由的取舍方向相反，原判保留")
+    if (
+        decision in {"uphold", "modify"}
+        and len(kinds) == 1
+        and opposite_direction(next(iter(kinds)), reason)
+    ):
+        raise ModelFailure("裁定理由与所确认的意见方向相反，原判保留")
 
 
 def check_report(report):

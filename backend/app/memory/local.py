@@ -1,6 +1,7 @@
 """Conservative, free candidates. Ambiguous prose is left for a licensed close reading."""
 
 import re
+from functools import lru_cache
 from uuid import UUID
 
 from app.editorial.policy import digest
@@ -50,8 +51,11 @@ RECALL = re.compile(r"回忆|想起|当初|当年|记得|忆起|那时|曾经|�
 REPORT = re.compile(
     r"谎称|骗称|假称|声称|宣称|自称|撒谎|说谎|谎报|谣传|误传|道听途说|听闻|传闻|谣言|流言|传言|传说|风传|相传|据[说传称闻]|听说|编造|捏造|造谣|诬称|假话|谎话|谎言|杜撰|瞎编|无稽之谈"
 )
+LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
+CONTENT = re.compile(rf"[^{LAYOUT}]")
+RETRACTION_VERSION = 2
 BACK_REFERENCE = (
-    r"^[\s”’」』]*(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上)"
+    rf"^[{LAYOUT}”’」』]*(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上)"
     r"(?:一切|些话|番话|段话|一?句话?|的话|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|的说法|所言|故事|消息)?"
 )
 RETRACTION = re.compile(
@@ -156,7 +160,8 @@ ADDRESS = re.compile(
 CONTACT = re.compile(
     r"当面|面对面|递给|交给|端给|奉茶|递茶|问道|答道|对话|交谈|道谢|鞠躬|向.+行礼|行礼|说[：道]"
 )
-SENTENCE = re.compile(r"[^。！？!?；;]{1,900}(?:[。！？!?；;]+[”」]?)?")
+ENDING = re.compile(r"[。！？!?；;]+[”」]?")
+SENTENCE = re.compile(r"[^。！？!?；;]{1,900}(?:" + ENDING.pattern + r")?")
 BOUNDARY = re.compile(r"[。！？!?；;]")
 
 
@@ -207,7 +212,8 @@ def object_modality(text):
 def needs_frame(row):
     """A short display context need not reach the start of the assertion."""
     if row["kind"] == "object":
-        return "retraction_checked" not in row
+        # Previous batches checked a physical paragraph, even when it was blank.
+        return row.get("retraction_version") != RETRACTION_VERSION
     if row["kind"] != "knowledge" or "sentence_prefix" in row:
         return False
     e = row["evidence"][0]
@@ -216,32 +222,55 @@ def needs_frame(row):
     return e["start"] > 60 and not BOUNDARY.search(e["context"][:60])
 
 
-def attach_retraction(row, chapter, position, start):
-    """Record a directly linked correction or qualification and its original position."""
+def followup_locator(chapter):
+    """Share layout scans for observations ending at the same point of this visible edition."""
     paragraphs = chapter["paragraphs"]
-    if start == len(paragraphs[position]["text"]) and position + 1 < len(paragraphs):
-        position += 1
-        start = 0
-    para = paragraphs[position]
-    text = para["text"][start : start + 120]
+
+    @lru_cache(maxsize=32)
+    def locate(position, start):
+        for index in range(position, len(paragraphs)):
+            para = paragraphs[index]
+            if match := CONTENT.search(para["text"], start):
+                return para, start, match.start()
+            start = 0
+        return None
+
+    return locate
+
+
+def attach_retraction(row, chapter, locate, position, start):
+    """Inspect only the first non-layout text, even if that text is unrelated."""
+    found = locate(position, start)
+    if found is None:
+        return
+    para, start, content = found
+    text = para["text"][content : content + 120]
     if retraction_status(text):
         row["retracted"] = True
     elif row["kind"] == "object" and (qualifier := QUALIFICATION.match(text)):
         row["qualification"] = qualifier.lastgroup
     else:
         return
-    correction = SENTENCE.match(para["text"], start)
+    correction = SENTENCE.match(para["text"], content)
     assert correction is not None
-    witness = anchor(chapter, para, start, correction.end())
-    existing = row.setdefault("counter", [])
+    # Preserve normal indentation. An exceptionally long indent must neither
+    # truncate the predicate nor turn a short quote into an unbounded payload.
+    if correction.end() - start > 900:
+        start = content
+    existing = row.get("counter", [])
+    # A verified model quote may start after some or all of the indentation.
     if not any(
-        e["paragraph_id"] == para["id"] and e["start"] == start and e["end"] == correction.end()
+        e["chapter_id"] == chapter["id"]
+        and e["version"] == chapter["version"]
+        and e["paragraph_id"] == para["id"]
+        and start <= e["start"] <= content
+        and e["end"] == correction.end()
         for e in existing
     ):
-        existing.append(witness)
+        row["counter"] = [*existing, anchor(chapter, para, start, correction.end())]
 
 
-def complete_frame(row, chapter):
+def complete_frame(row, chapter, locate):
     e = row["evidence"][0]
     para = chapter["paragraphs"][row["position"]]
     if para["id"] != e["paragraph_id"] or para["text"][e["start"] : e["end"]] != e["quote"]:
@@ -254,23 +283,29 @@ def complete_frame(row, chapter):
     if row["kind"] != "object":
         return
     # Recheck older framed batches, including references in the next paragraph.
-    row["retraction_checked"] = True
+    row["retraction_version"] = RETRACTION_VERSION
     # Local evidence is normally a whole sentence. A model may cite just
     # its predicate, so first recover the end of that same assertion.
     text = para["text"]
     end = e["end"]
     if not BOUNDARY.search(e["quote"]):
-        stop = BOUNDARY.search(text, end, end + 900)
+        stop = ENDING.search(text, end, end + 900)
         if not stop and len(text) - end > 900:
-            row["sentence_suffix"] = None
-            return
-        end = stop.end() if stop else len(text)
+            # A long run of layout alone cannot hide a clause in this paragraph.
+            following = locate(row["position"], end)
+            if following and following[0]["id"] == para["id"]:
+                row["sentence_suffix"] = None
+                return
+        else:
+            end = stop.end() if stop else len(text)
+    elif BOUNDARY.match(text, end - 1):
+        end = ENDING.match(text, end - 1, end + 900).end()
     row["sentence_suffix"] = text[e["end"] : end]
     comma = max(text.rfind(mark, e["start"], end) for mark in "，,")
     if comma >= e["start"] and retraction_status(text[comma + 1 : end]):
-        attach_retraction(row, chapter, row["position"], comma + 1)
+        attach_retraction(row, chapter, locate, row["position"], comma + 1)
     else:
-        attach_retraction(row, chapter, row["position"], end)
+        attach_retraction(row, chapter, locate, row["position"], end)
 
 
 def day_number(value):
@@ -519,6 +554,7 @@ def cues(text):
 
 
 def extract(chapter):
+    locate = followup_locator(chapter)
     for pos, para in enumerate(chapter["paragraphs"]):
         text = para["text"]
         if not text.strip():
@@ -544,7 +580,7 @@ def extract(chapter):
             for observation in cues(part):
                 left, right = observation.pop("clause", (0, len(part)))
                 if observation["kind"] in {"choice", "knowledge", "alias", "thread"}:
-                    attach_retraction(observation, chapter, pos, sentence.end())
+                    attach_retraction(observation, chapter, locate, pos, sentence.end())
                 record = dict(
                     **observation,
                     **stamp,
@@ -554,7 +590,7 @@ def extract(chapter):
                     ],
                 )
                 if needs_frame(record):
-                    complete_frame(record, chapter)
+                    complete_frame(record, chapter, locate)
                 yield record
 
 

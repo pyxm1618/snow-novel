@@ -141,17 +141,18 @@ async def preview_standards(ctx: Context, request: StandardPreview):
     require_profile(ctx, request.standard_options)
     await validate_identity(ctx, request.standard_options.person, people)
     goal = request.goal if request.goal is not None else profile.get("goal", "")
+    intent = goal_parts(
+        goal,
+        ctx.book.profile_version,
+        request.standard_options.intent,
+        "book" if request.goal is None else "override" if goal else "cleared",
+    )
     return {
-        **resolve_standards(request, catalog, goal, request.criteria),
+        **resolve_standards(request, catalog, intent["effective"], request.criteria),
         "profile_version": ctx.book.profile_version,
-        "intent": goal_parts(
-            goal,
-            ctx.book.profile_version,
-            request.standard_options.intent,
-            "book" if request.goal is None else "override" if goal else "cleared",
-        ),
+        "intent": intent,
         "people": people,
-        "suggestions": suggestions(request, profile, goal),
+        "suggestions": suggestions(request, profile, intent["effective"]),
     }
 
 

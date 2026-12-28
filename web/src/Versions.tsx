@@ -130,6 +130,14 @@ export function SettingsSummary({
       <small>书级资料版本 {settings.profile_version}</small>
       <h3>目标 · {sourceNames[settings.goal_source]}</h3>
       <p>{settings.goal || "未指定"}</p>
+      {settings.intent && settings.intent.original !== settings.goal && (
+        <p>
+          原话 ·{" "}
+          {sourceNames[settings.intent.source as keyof typeof sourceNames]} ·
+          资料版 {settings.intent.profile_version}　
+          {settings.intent.original || "未指定"}
+        </p>
+      )}
       <FrozenRules
         rules={settings.standards}
         changes={settings.changes}

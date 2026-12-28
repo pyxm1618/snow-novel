@@ -19,10 +19,11 @@ def effective_task(req, catalog, base=None, action=None):
     goal = profile.get("goal", "")
     goal_source = "book"
     selection = req.criteria if "criteria" in req.model_fields_set else None
+    prior = previous.get("intent") if previous else None
     if previous:
-        goal_source = previous["goal_source"]
+        goal_source = prior["source"] if prior else previous["goal_source"]
         if goal_source != "book":
-            goal = previous["goal"]
+            goal = prior["original"] if prior else previous["goal"]
         selection = previous.get(
             "criteria_selection",
             None if previous["criteria_source"] == "book" else previous["criteria"],
@@ -30,13 +31,13 @@ def effective_task(req, catalog, base=None, action=None):
     elif "goal" in req.model_fields_set:
         goal = req.goal
         goal_source = "override" if goal else "cleared"
-    if getattr(action, "kind", None) == "goal":
+    changed_goal = getattr(action, "kind", None) == "goal"
+    if changed_goal:
         goal, goal_source = action.message, "feedback"
     if req.standard_options and previous:
         # A feedback change can supersede the parent's original request.
-        prior = previous.get("intent")
         choices = {}
-        if prior and previous["goal"] == goal:
+        if prior and not changed_goal and prior["original"] == goal:
             choices = {
                 key: prior[key]["text"]
                 for key in ("effect", "check")
@@ -53,6 +54,9 @@ def effective_task(req, catalog, base=None, action=None):
         if req.mode != "reader"
         else None
     )
+    if intent and goal != intent["effective"]:
+        goal = intent["effective"]
+        goal_source = "override" if goal else "cleared"
     rules = resolve_standards(req, catalog, goal, selection)
     criteria = rules["criteria"]
     if req.mode == "focused" and not criteria:

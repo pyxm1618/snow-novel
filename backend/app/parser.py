@@ -11,7 +11,19 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 4
+PARSER_VERSION = 5
+TITLE_MARKS = ":：﹕·—–-－【（(．."
+STOPS = "。．｡.？！?!"
+CLAUSES = "，,；;、"
+CLOSERS = "”’」』】）)"
+REFERENCE = re.compile(
+    r"^(?:[里中]的?|的)(?:人|内容|标题|故事|开头|结尾|那|这|写|讲|说|提|有|[，,])"
+    r"|^(?:我|你|您|他|她|读者|作者|编辑|大家|请|怎么|为何|还没|已经).{0,15}"
+    r"(?:读过|翻过|读完|看完|翻了|翻到|读了|读懂|再读|看过|写完|记得|重读|重写)"
+    r"|^(?:等|留到|建议).{0,15}(?:再读|重读|再看)"
+    rf"|^(?:翻|看|读|写)(?:完了|过了|了[几0-9０-９{NUMERALS}]+[遍次回]|到第)"
+)
+MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
 
 
 class InvalidText(ValueError):
@@ -41,6 +53,55 @@ def ordinal(text: str):
     return value + part
 
 
+def title_style(suffix: str):
+    tail = suffix.lstrip()
+    if tail and tail[0] in TITLE_MARKS:
+        return "explicit"
+    if suffix and suffix[0].isspace():
+        return "spaced"
+    return "compact"
+
+
+def title_boundary(suffix, index, previous_title, preceding_line, section_start, before_blank):
+    """Check prose cues first. A break on either side or a repeated layout can mark a title."""
+    style = title_style(suffix)
+    tail = suffix.lstrip()
+    if not tail:
+        return True
+    if tail[0] in CLAUSES + "。｡？！?!" or REFERENCE.match(tail):
+        return False
+    text = tail.lstrip(TITLE_MARKS).strip().rstrip(CLOSERS)
+    stem = text.rstrip(STOPS)
+    punctuated = text != stem
+    if not punctuated and not any(c in tail for c in "。．｡"):
+        return style != "compact" or (len(tail) <= 32 and not any(c in CLAUSES for c in tail))
+    if not any(c.isalnum() for c in stem):
+        return "缺少可识别的题名"
+    if len(stem) > 32:
+        return "题名过长" if style == "explicit" else False
+    if any(c in stem for c in CLAUSES + STOPS):
+        return "题名含分句标点，可能是叙述句"
+    if style == "explicit":
+        return True
+
+    prior = HEADING.match(previous_title)
+    consecutive = prior is not None and ordinal(prior[1]) + 1 == index
+    same_layout = (
+        consecutive
+        and title_style(prior[3]) == style
+        and prior[3].rstrip(CLOSERS).endswith(tuple(STOPS))
+    )
+    if style == "compact":
+        if same_layout or (section_start and (consecutive or (not prior and index == 1))):
+            return True
+        return "章号与题名之间缺少分隔"
+    if section_start or before_blank or (consecutive and text.endswith(("？", "！", "?", "!"))):
+        return True
+    if same_layout and not any(ordinal(m[1]) == index for m in MENTION.finditer(preceding_line)):
+        return True
+    return "前后没有空行，未能确认与前一标题同一格式"
+
+
 def heading(
     line: str,
     previous: int | None,
@@ -49,6 +110,8 @@ def heading(
     version: int = PARSER_VERSION,
     volume_start: bool = False,
     before_blank: bool = False,
+    previous_title: str = "",
+    preceding_line: str = "",
 ) -> tuple[str, int, str, bool] | str | None:
     """Return a heading, a reason to flag an uncertain line, or None for prose."""
     title = line.strip()
@@ -58,6 +121,17 @@ def heading(
     if not match:
         return None
     number, kind, suffix = match.groups()
+    if version >= 5:
+        index = ordinal(number)
+        boundary = title_boundary(
+            suffix, index, previous_title, preceding_line, after_break or volume_start, before_blank
+        )
+        if boundary is not True:
+            return boundary or None
+        mixed = not number.isdecimal() and any(c.isdecimal() for c in number)
+        return kind, index, title, mixed
+
+    # Versions 2–4 must reproduce the exact ranges and flags of interrupted imports.
     tail = suffix.lstrip()
     # A numbered clause within a sentence is not a boundary.
     if tail and tail[0] in "，,。；;、":
@@ -165,13 +239,30 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
             raise InvalidText(f"字节 {byte} 处存在空字符或替换符，请核对原件")
         if len(text) > 1_000_000:
             raise InvalidText(f"字节 {byte} 起单段过长，请分段后重试")
+        before_blank = raw[end : end + 1] in (b"\r", b"\n")
+        if (
+            upload.parser_version >= 5
+            and not before_blank
+            and end < len(raw)
+            and text.lstrip().startswith("第")
+        ):
+            # A line of ordinary or ideographic spaces is a layout break too.
+            following = LINE.match(raw, end).group()
+            try:
+                before_blank = not following.decode(upload.encoding).strip()
+            except UnicodeDecodeError as exc:
+                raise InvalidText(
+                    f"字节 {end + exc.start} 处无法按 {upload.encoding} 解码"
+                ) from None
         found = heading(
             text,
             previous,
             after_break,
             version=upload.parser_version,
             volume_start=kind == "卷",
-            before_blank=raw[end : end + 1] in (b"\r", b"\n"),
+            before_blank=before_blank,
+            previous_title=title if previous is not None else "",
+            preceding_line=paragraphs[-1]["text"] if paragraphs else "",
         )
         after_break = not text.strip()
         if isinstance(found, tuple):

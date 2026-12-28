@@ -92,3 +92,67 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
     limited = await run_queue(client, path, requested.json())
     assert limited["status"] == "complete" and not limited["gaps"]
     assert "远雷" not in str(provider.calls)
+
+
+async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
+    manuscript, provider
+):
+    client, path, _ = manuscript
+    first_text = "雨声微弱。钟楼里还藏着一封信。"
+    _, view = await publish_text(
+        client,
+        path,
+        (
+            "第一章 雾起。\n\n"
+            + first_text
+            + "\n第二章 雾散。\n\n守门人找到了密信。\n第三章 雾尽。\n\n谜底揭晓。"
+        ),
+    )
+    first, second, last = view["chapters"]
+    assert not view["imports"][0]["warnings"]
+    original = (await client.get(path + "/chapters/" + first["id"])).json()
+    blank, visible = original["paragraphs"]
+    assert blank["text"] == "" and visible["text"] == first_text
+    answer = provider.answer
+
+    def quote_visible_text(name, payload, system):
+        result = answer(name, payload, system)
+        if name == "Impression":
+            row = next(p for p in payload["core"] if p["text"].strip())
+            result["effects"][0]["source"] = {
+                "ref": row["ref"],
+                "start": row["start"],
+                "quote": row["text"][:5],
+            }
+        return result
+
+    provider.answer = quote_visible_text
+    for cut in [None, 5]:
+        provider.calls.clear()
+        options = {"end": {"paragraph_id": visible["id"], "offset": cut}} if cut else {}
+        result = await client.post(
+            path + "/reviews",
+            json=command(
+                scope="chapter",
+                context="prefix",
+                mode="reader",
+                chapter_id=first["id"],
+                version=1,
+                **options,
+            ),
+        )
+        assert result.status_code == 200, result.text
+        review = await run_queue(client, path, result.json())
+        assert review["status"] == "complete", review
+        trace = (await client.get(f"{path}/reviews/{review['run_id']}/trace")).json()
+        assert {p["chapter_id"] for p in trace["target"]} == {first["id"]}
+        assert trace["context"] == [first["id"]]
+        assert trace["target"][-1]["end"] == (cut or len(first_text))
+        assert review["simulation"]["evidence"][0]["paragraph_id"] == visible["id"]
+        assert [call[0] for call in provider.calls] == ["Impression"]
+        core = provider.calls[0][1]["core"]
+        assert [row["text"] for row in core] == ["", first_text[:cut]]
+        assert all(
+            word not in str(provider.calls)
+            for word in (second["id"], last["id"], "雾散", "守门人", "谜底揭晓")
+        )
