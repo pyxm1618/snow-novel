@@ -229,19 +229,34 @@ export function Workspace({
   function reviewScope(
     scope: ReviewStart["scope"],
     subject?: string,
+    person?: import("./memory").Person,
     selection?: Selection,
   ) {
     resumeAfterClose.current = null;
     setLookup(undefined);
     setFocus(false);
-    setReview({ scope, subject, selection });
+    setReview({
+      scope,
+      subject,
+      selection,
+      person:
+        person && !person.ambiguous
+          ? {
+              id: person.id,
+              name: person.name,
+              kind: "memory",
+              label: person.faction || "人物档案",
+            }
+          : undefined,
+    });
     setSidebar("review");
   }
   function choose(intent: SelectionAction, selection: Selection) {
     setSelected(selection);
     setFind(false);
     if (intent === "search") showLookup("综合", selection.text);
-    if (intent === "review") reviewScope("selection", undefined, selection);
+    if (intent === "review")
+      reviewScope("selection", undefined, undefined, selection);
     if (intent === "hook") setModal("hook");
   }
   function jump(evidence: Evidence, excerptOnly = false) {

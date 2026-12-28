@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pydantic import Field
 
 from .assessment import ReviewLane
+from .author_prose import CONFLICT, opposite_direction
 from .contracts import Contract
 from .first_read import Short
 from .models import Artifact
@@ -98,7 +99,15 @@ def reconcile_selection(answer, group):
         p["impact"] == "core" and p["id"] in first for p in eligible
     ):
         raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
-    return Ranking(first, reasons, answer.disputes)
+    # A placement cannot reverse the candidate it nominates, even if no
+    # dispute was declared. Let the usual suspension logic pause its grades.
+    conflicts = [
+        Dispute(ids=[p["id"]], reason=CONFLICT)
+        for p in eligible
+        if opposite_direction(p.get("kind"), reasons[p["id"]])
+    ]
+    held = {d.ids[0] for d in conflicts}
+    return Ranking([i for i in first if i not in held], reasons, [*answer.disputes, *conflicts])
 
 
 async def rank(session, route, opinions, nominated=(), scores=()):

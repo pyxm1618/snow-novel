@@ -574,7 +574,7 @@ export function Lookup(props: LookupProps) {
                 <p>{person.summary}</p>
                 <button
                   className="green"
-                  onClick={() => props.review("character", person.name)}
+                  onClick={() => props.review("character", person.name, person)}
                 >
                   审阅人物 ↗
                 </button>

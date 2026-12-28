@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app.models import Upload
+from app.models import Staged, Upload
 from app.platform import Job, chapter, enqueue, manifest
 
 from .contracts import Feedback, Followup, Grant, ReviewRequest
@@ -354,6 +354,21 @@ async def freeze(ctx, req: ReviewRequest, feedback: Feedback | None = None):
             await check_evidence(ctx, req, catalog, feedback)
     except ScopeError as exc:
         raise HTTPException(409 if "版本已更新" in str(exc) else 422, str(exc)) from None
+    if req.scope != "outline" and "import_gaps" not in catalog and not req.end:
+        # Never pass later chapter numbers, text or byte positions into a narrower reading.
+        issues = await ctx.db.scalars(
+            select(Staged.chapter_id)
+            .join(Upload, Upload.id == Staged.upload_id)
+            .where(
+                Staged.owner_id == ctx.owner_id,
+                Staged.book_id == ctx.book_id,
+                Upload.status == "ready",
+                Staged.parts["boundary_issue"].as_boolean().is_(True),
+            )
+        )
+        visible = set(allowed)
+        if any(str(chapter_id) in visible for chapter_id in issues):
+            catalog["import_gaps"] = ["当前范围的分章或编号仍有疑点，请核对导入记录"]
     return {"catalog": catalog, "target": target, "context": allowed}
 
 

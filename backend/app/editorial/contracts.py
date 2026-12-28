@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from app.schemas import Standard, StandardName, StandardPerson
+
 Text = Annotated[str, StringConstraints(min_length=1, max_length=2000, strip_whitespace=True)]
 Index = Annotated[int, Field(strict=True, ge=0)]
 Version = Annotated[int, Field(strict=True, ge=1)]
@@ -59,17 +61,52 @@ class Grant(Contract):
     max_tokens: int = Field(default=200000, strict=True, gt=0, le=10**10)
 
 
+ScopeName = Literal[
+    "chapter",
+    "selection",
+    "volume",
+    "book",
+    "range",
+    "character",
+    "storyline",
+    "outline",
+]
+
+
+class IntentChoice(Contract):
+    effect: str | None = Field(default=None, max_length=4000)
+    check: str | None = Field(default=None, max_length=4000)
+
+
+class StandardOptions(Contract):
+    profile_version: Index
+    person: StandardPerson | None = None
+    intent: IntentChoice | None = None
+    edits: list[Standard] = Field(default_factory=list, max_length=24)
+    removals: list[StandardName] = Field(default_factory=list, max_length=24)
+
+    @model_validator(mode="after")
+    def distinct_edits(self):
+        names = [c.dimension for c in self.edits] + self.removals
+        if len(names) != len(set(names)):
+            raise ValueError("同一标准不能重复编辑或同时移除")
+        return self
+
+
+class StandardPreview(Contract):
+    scope: ScopeName
+    mode: Literal["full", "focused"]
+    subject: str = Field(default="", max_length=120)
+    goal: str | None = Field(default=None, max_length=4000)
+    chapter_type: str = Field(default="", max_length=200)
+    criteria: list[Text] | None = Field(default=None, max_length=24)
+    standard_options: StandardOptions
+    revision: Index
+    memory_version: Index
+
+
 class ReviewRequest(Grant):
-    scope: Literal[
-        "chapter",
-        "selection",
-        "volume",
-        "book",
-        "range",
-        "character",
-        "storyline",
-        "outline",
-    ]
+    scope: ScopeName
     mode: Literal["full", "focused", "reader"] = "full"
     context: Literal["target", "prefix", "book"] = "prefix"
     reader_profile: Literal["general", "plot", "emotion", "mystery"] = "general"
@@ -85,6 +122,7 @@ class ReviewRequest(Grant):
     chapter_type: str = Field(default="", max_length=200)
     goal: str = Field(default="", max_length=4000)
     criteria: list[Text] = Field(default_factory=list, max_length=24)
+    standard_options: StandardOptions | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def check_scope(self):
@@ -105,7 +143,9 @@ class ReviewRequest(Grant):
         if self.scope in {"character", "storyline"} and not self.subject.strip():
             raise ValueError("请指定人物或故事线")
         if self.mode == "reader" and (
-            self.scope not in {"chapter", "selection"} or self.context == "book"
+            self.scope not in {"chapter", "selection"}
+            or self.context == "book"
+            or self.standard_options
         ):
             raise ValueError("模拟读者只可读至指定的章、选段末尾")
         if self.mode == "focused" and "criteria" in self.model_fields_set and not self.criteria:
@@ -245,7 +285,11 @@ class EffectiveSettings(Contract):
     goal: str
     goal_source: Literal["book", "override", "cleared", "feedback"]
     criteria: list[str]
-    criteria_source: Literal["book", "override", "cleared"]
+    criteria_source: Literal["book", "character", "override", "cleared"]
+    standards: list[dict] = Field(default_factory=list)
+    changes: list[dict] = Field(default_factory=list)
+    criteria_selection: list[str] | None = None
+    intent: dict | None = None
 
 
 class Front(Contract):

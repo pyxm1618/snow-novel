@@ -6,7 +6,8 @@ from pydantic import Field
 
 from .contracts import Assessment, CheckItem, Contract
 from .first_read import Short
-from .policy import ModelFailure, digest
+from .policy import ModelFailure
+from .standards import standard_id
 
 CHAPTER_ITEMS = ("专名", "标点", "重复与错漏字", "人物动机", "时间与物件", "规则", "伏笔与故事线")
 
@@ -32,12 +33,16 @@ def dimensions(session, route):
     return list(dict.fromkeys([*expected, *session.request.criteria]))
 
 
-def standard_id(route, name):
-    return "criterion." + digest([route, name])[:24]
-
-
 def rubric(session, route):
     role = session.state["focus"]["perspective"] if route == "independent" else route
+    rules = session.state["settings"].get("standards")
+    if rules is not None:
+        active = {s["dimension"]: s for s in rules if s["route"] == role}
+        expected = dimensions(session, route)
+        if not set(expected) <= set(active):
+            raise ModelFailure("冻结的审阅标准与本次路别不一致，请核对版本")
+        return [{k: v for k, v in active[name].items() if k != "person"} for name in expected]
+    # Existing, already queued reviews retain their original wire contract.
     return [
         {"id": standard_id(role, name), "dimension": name} for name in dimensions(session, route)
     ]

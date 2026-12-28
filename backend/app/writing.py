@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import Current
 from .db import Session
+from .editorial.standards import versioned_profile
 from .models import Book, Edition, Head, Material, Receipt, Upload, Volume
 from .platform import (
     BookContext,
@@ -137,7 +138,7 @@ async def update_profile(body: UpdateProfile, ctx: Context):
                 "profile_version": ctx.book.profile_version,
             },
         )
-    ctx.book.profile = body.profile.model_dump()
+    ctx.book.profile = await versioned_profile(ctx, body.profile)
     ctx.book.profile_version += 1
     ctx.db.add(Material(**ctx.scope, version=ctx.book.profile_version, profile=ctx.book.profile))
     await changed(ctx, "profile")

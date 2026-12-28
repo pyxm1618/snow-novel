@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 
 const button = (page: Page, name: string) =>
   page.getByRole("button", { name, exact: true });
@@ -44,6 +44,11 @@ test("中文合成事件、保存、历史恢复、查找与审稿授权", async
   await page.keyboard.insertText("巷口有人收起伞。𠀀🌙");
   await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 2");
   await expect(prose(page)).toContainText("雨落在桥头");
+  // A saved chapter and its finished index are separate publications. Submit
+  // the selection request only after this fixture's single chapter is indexed.
+  await expect(page.locator(".indexHint")).toContainText("已整理 1 / 1 章", {
+    timeout: 18000,
+  });
   await page.screenshot({ path: info.outputPath("writing.png") });
   await page.keyboard.press("Meta+f");
   await page.getByLabel("查找本章").fill("𠀀🌙");
@@ -51,7 +56,20 @@ test("中文合成事件、保存、历史恢复、查找与审稿授权", async
   await expect(page.getByLabel("选段工具")).toBeVisible();
   await button(page, "审选段").click();
   await expect(page.getByText("𠀀🌙", { exact: true })).toBeVisible();
+  const sent = page.waitForResponse(
+    (r) => r.url().endsWith("/reviews") && r.request().method() === "POST",
+  );
   await button(page, "发起审稿").click();
+  const blocked = await sent;
+  expect(blocked.status()).toBe(200);
+  expect(blocked.request().postDataJSON()).toMatchObject({
+    scope: "selection",
+    allow_model: false,
+  });
+  expect(await blocked.json()).toMatchObject({
+    status: "blocked",
+    usage: { calls: 0 },
+  });
   await expect(page.locator(".reviewPanel")).toContainText("尚未获准");
   await page.screenshot({ path: info.outputPath("blocked.png") });
   await button(page, "关闭审稿").click();
@@ -62,6 +80,101 @@ test("中文合成事件、保存、历史恢复、查找与审稿授权", async
   await button(page, "恢复为新版本").click();
   await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 3");
   await expect(prose(page)).not.toContainText("桥头");
+});
+test("整理版在审稿提交时更新，旧请求被拒且未授权时不会自行重提", async ({
+  page,
+}, info) => {
+  await book(page);
+  await save(page, "雨声仍未停。", 2);
+  await expect(page.locator(".indexHint")).toContainText("已整理 1 / 1 章", {
+    timeout: 18000,
+  });
+  await button(page, "审稿").click();
+  const panel = page.locator(".reviewPanel");
+  const requests: {
+    allow_model: boolean;
+    revision: number;
+    memory_version: number;
+  }[] = [];
+  await page.route("**/reviews", async (route) => {
+    const req = route.request();
+    if (req.method() !== "POST") return route.continue();
+    const body = req.postDataJSON();
+    requests.push(body);
+    if (requests.length === 1) {
+      const root = req.url().slice(0, -"/reviews".length);
+      const correction = await page.request.post(root + "/memory/correct", {
+        headers: { "X-Snow-Novel": "1" },
+        data: {
+          kind: "person",
+          action: "create",
+          name: "听雨客",
+          operation_id: randomUUID(),
+          revision: body.revision,
+          base_version: body.memory_version,
+        },
+      });
+      expect(correction.status()).toBe(200);
+    }
+    await route.continue();
+  });
+  const submitted = () =>
+    page.waitForResponse(
+      (r) => r.url().endsWith("/reviews") && r.request().method() === "POST",
+    );
+  const first = submitted();
+  await button(page, "发起审稿").click();
+  const conflict = await first;
+  expect(conflict.status()).toBe(409);
+  expect(conflict.headers()["x-review-reselect"]).toBe("required");
+  expect(await conflict.json()).toMatchObject({
+    detail: "作品目录、正文、目标或记忆已变化，请刷新并重新选择审阅范围",
+  });
+  await expect(panel).toContainText("重新选择审阅范围");
+  await expect(button(page, "发起审稿")).toBeEnabled();
+  await expect(panel.locator("[name=allow_model]")).not.toBeChecked();
+  expect(requests).toHaveLength(1);
+  const history = await page.request.get(conflict.url());
+  expect(history.status()).toBe(200);
+  expect(await history.json()).toEqual([]);
+  const submittedBeforeSecondClick = requests.length;
+  const second = submitted();
+  await button(page, "发起审稿").click();
+  const blocked = await second;
+  expect(blocked.status()).toBe(200);
+  expect(await blocked.json()).toMatchObject({
+    status: "blocked",
+    usage: { calls: 0 },
+  });
+  expect(requests).toHaveLength(2);
+  expect(requests[1].revision).toBe(requests[0].revision);
+  expect(requests[1].memory_version).toBeGreaterThan(
+    requests[0].memory_version,
+  );
+  expect(requests.every((r) => r.allow_model === false)).toBe(true);
+  await expect(panel).toContainText("尚未获准");
+  await writeFile(
+    info.outputPath("review-reselection.json"),
+    JSON.stringify({
+      first: {
+        status: conflict.status(),
+        detail: (await conflict.json()).detail,
+      },
+      submittedBeforeSecondClick,
+      runCountBeforeSecondClick: (await history.json()).length,
+      second: {
+        status: blocked.status(),
+        state: (await blocked.json()).status,
+        calls: (await blocked.json()).usage.calls,
+      },
+      inputs: requests.map(({ revision, memory_version, allow_model }) => ({
+        revision,
+        memory_version,
+        allow_model,
+      })),
+    }),
+    { flag: "wx" },
+  );
 });
 test("断网存本机、重新连线、双会话冲突不覆盖", async ({ page, browser }) => {
   const creds = await book(page);

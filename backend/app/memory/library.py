@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from app.platform import Job
 
+from .models import Entry
 from .projection import projection
 from .store import consent, corrections, coverage, entry, observations, scoped, versions
 
@@ -11,6 +12,20 @@ from .store import consent, corrections, coverage, entry, observations, scoped, 
 async def load(ctx, view, *, before_day=None):
     changes = [] if view.restricted else await corrections(ctx, view)
     rows = [r async for r in observations(ctx, view, include_scenes=False, before_day=before_day)]
+    if view.restricted and any(r["kind"] == "goal" for r in rows):
+        # A prefix cannot import private author edits. Only suppress the exact
+        # edition-specific observation IDs, without replaying any later text.
+        dismissed = set(
+            await ctx.db.scalars(
+                select(Entry.payload["id"].as_string()).where(
+                    scoped(ctx, Entry),
+                    Entry.kind == "correct",
+                    Entry.payload["kind"].as_string() == "goals",
+                    Entry.payload["action"].as_string() == "dismiss",
+                )
+            )
+        )
+        rows = [r for r in rows if r["kind"] != "goal" or r["id"] not in dismissed]
     return projection(view, rows, changes)
 
 

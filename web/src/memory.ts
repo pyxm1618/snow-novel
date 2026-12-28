@@ -115,7 +115,11 @@ export interface MemoryProps {
   memory: Memory;
   jump: (e: Evidence, excerptOnly?: boolean) => void;
   correct: (changes: object) => Promise<void>;
-  review: (scope: "character" | "storyline", subject: string) => void;
+  review: (
+    scope: "character" | "storyline",
+    subject: string,
+    person?: Person,
+  ) => void;
   close: () => void;
 }
 export interface RelationProps extends MemoryProps {

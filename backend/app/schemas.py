@@ -1,7 +1,14 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 
 def nonblank(text: str):
@@ -55,6 +62,49 @@ class Reorder(CatalogChange):
     chapters: list[OrderedChapter]
 
 
+StandardText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=2000, pattern=r"^[^\x00]+$"),
+]
+StandardName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=280, pattern=r"^[^\x00\r\n]+$"
+    ),
+]
+
+
+class StandardPerson(Input):
+    kind: Literal["author", "memory"]
+    id: UUID
+    name: StandardName
+    label: StandardName
+
+
+class Standard(Input):
+    dimension: StandardName
+    question: StandardText
+    positive_signs: StandardText
+    negative_signs: StandardText
+    anchors: dict[Literal["6", "8", "10"], StandardText]
+
+    @model_validator(mode="after")
+    def anchors_complete(self):
+        if len(self.anchors) != 3:
+            raise ValueError("请分别填写 6、8、10 分的评分依据")
+        return self
+
+
+class SavedStandard(Standard):
+    person: StandardPerson | None = None
+    version: int = Field(default=1, ge=1, strict=True)
+
+    def key(self):
+        return (
+            (self.person.kind, self.person.id, self.dimension) if self.person else (self.dimension,)
+        )
+
+
 class Profile(Input):
     goal: Notes = ""
     outline: Notes = ""
@@ -63,6 +113,21 @@ class Profile(Input):
     audience: Notes = ""
     characters: Notes = ""
     criteria: Notes = ""
+    standards: list[SavedStandard] | None = Field(
+        default=None, max_length=240, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def unique_standards(self):
+        items = self.standards or []
+        if len({s.key() for s in items}) != len(items):
+            raise ValueError("同一作用对象的标准名称不能重复")
+        identities = {}
+        for item in items:
+            p = item.person
+            if p and identities.setdefault((p.kind, p.id), p) != p:
+                raise ValueError("同一人物标识对应了不同人物")
+        return self
 
 
 class UpdateProfile(Operation):

@@ -16,6 +16,7 @@ from .assessment import (
     bind,
     check_candidates,
 )
+from .author_prose import check_ruling, checked_score
 from .contracts import Contract, Evidence, Finding, Verdict
 from .discovery import find_sources, standards
 from .editions import differences
@@ -267,8 +268,9 @@ async def regrade(session, assessment, opinions, task):
         },
         Regrade,
     )
-    assessment.score = grade.score
-    assessment.reason = grade.reason
+    assessment.score, assessment.reason = checked_score(
+        grade.score, grade.reason, {f["kind"] for f in linked}
+    )
     await session.record(
         "seal",
         "ruling.rescore." + assessment.id,
@@ -459,6 +461,7 @@ async def adjudicate(session, scope, independent=None):
         "omitted": len(lookup["omitted"]),
     }
     ruling, receipt = await session.invoke("ruling", "verdict", 0, OBJECTION, inputs, Ruling)
+    check_ruling(ruling.decision, ruling.reason)
     try:
         support = [citation(loc, rows) for loc in ruling.evidence]
     except ScopeError:

@@ -22,10 +22,8 @@ RULES = {
         "create": "source target label visibility summary motive cost evidence",
         "edit": "label visibility summary motive cost",
     },
-    **{
-        k: {"edit": COMMON, "create": COMMON}
-        for k in ["knowledge", "world", "events", "alerts", "goals"]
-    },
+    **{k: {"edit": COMMON, "create": COMMON} for k in ["knowledge", "world", "events", "alerts"]},
+    "goals": {"edit": COMMON, "create": COMMON, "dismiss": ""},
     "hook": {
         "create": "title summary evidence",
         "edit": "title summary planned_chapter_id thread_id deadline",
@@ -131,6 +129,14 @@ def validate_patch(lib, body, fields):
         current = lib.bucket(kind).get(key)
     if action != "create" and not current:
         raise HTTPException(404, "原记录已不在当前书稿，请刷新资料")
+    if action == "dismiss":
+        require(
+            current["kind"] == "实写推断" and current["source"] in {"local", "model"},
+            "只能移除系统根据正文推断的目标",
+        )
+        # Bind the dismissal to the immutable inference, even when an earlier
+        # author correction changed the visible evidence or removed the quote.
+        current = next(r for r in lib.rows if r["kind"] == "goal" and r["id"] == key)
     if action in {"merge", "split"}:
         ids = fields.get("ids") or fields.get("event_ids") or []
         require(ids and len(set(ids)) == len(ids) and key not in ids, "请选择不同的原始记录")
@@ -322,6 +328,12 @@ def replay(lib, owners, *, alerts):
             lib.retire(change)
             continue
         item = table[key]
+        if action == "dismiss":
+            if kind == "goals" and item["kind"] == "实写推断":
+                del table[key]
+            else:
+                lib.retire(change)
+            continue
         if action in {"partial", "paid"}:
             item["state"] = action
             item["evidence"] = anchors(item["evidence"] + fields.pop("evidence"))

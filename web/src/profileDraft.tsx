@@ -14,6 +14,7 @@ import {
   type Profile,
 } from "./api";
 import { useTask } from "./ui";
+import { profileForSave } from "./standards";
 
 function useProfileEditor(catalog: Catalog) {
   const [profile, setProfile] = useState(catalog.profile);
@@ -45,15 +46,27 @@ function useProfileEditor(catalog: Catalog) {
   }
   function save(refresh: () => Promise<Catalog>) {
     return task.run(async () => {
+      const submitted = profileForSave(saved.profile, profile);
       const receipt = await api(
         bookPath(catalog.id) + "/profile",
         bookSchema,
-        { operation_id: operation(), base_version: saved.version, profile },
+        {
+          operation_id: operation(),
+          base_version: saved.version,
+          profile: submitted,
+        },
         "PUT",
       );
       if (receipt.id !== catalog.id || receipt.profile_version <= saved.version)
         throw new Error("资料保存回执与当前作品或版本不符，请核查");
-      setSaved({ profile, version: receipt.profile_version });
+      setSaved({ profile: submitted, version: receipt.profile_version });
+      if (submitted !== profile) {
+        setProfile((current) =>
+          current === profile
+            ? submitted
+            : { ...current, standards: submitted.standards },
+        );
+      }
       setSubmitted(true);
       await refresh();
     });

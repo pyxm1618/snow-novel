@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from app.platform import ExternalUncertain, Job, Stale
 
 from .assessment import evaluate, score
+from .author_prose import check_report
 from .contracts import Review, ReviewRequest
 from .discussion import adjudicate, compare_editions
 from .editions import public_front
@@ -192,6 +193,7 @@ async def commit(session, report):
     report["source_permissions"] = permissions
     report["verification"] = "complete" if state["kind"] == "verify" else "none"
     public_front(report)
+    check_report(report)
     result = "partial" if report["gaps"] else "complete"
     # Enforce the same public contract here as at the HTTP boundary.
     Review.model_validate(

@@ -18,6 +18,7 @@ import {
 } from "./review";
 import { Notice } from "./ui";
 import { profiles } from "./ReviewForm";
+import { FrozenRules } from "./StandardDetails";
 
 export function ScoreChanges({ items }: { items: ScoreChange[] }) {
   return (
@@ -112,6 +113,7 @@ export function VerdictScores({
 
 const sourceNames = {
   book: "沿用书级",
+  character: "人物与全书",
   override: "本次覆盖",
   feedback: "讨论后更新",
   cleared: "本次清空",
@@ -128,6 +130,11 @@ export function SettingsSummary({
       <small>书级资料版本 {settings.profile_version}</small>
       <h3>目标 · {sourceNames[settings.goal_source]}</h3>
       <p>{settings.goal || "未指定"}</p>
+      <FrozenRules
+        rules={settings.standards}
+        changes={settings.changes}
+        intent={settings.intent}
+      />
       <h3>标准 · {sourceNames[settings.criteria_source]}</h3>
       {settings.criteria.length ? (
         settings.criteria.map((c, i) => <p key={i}>{c}</p>)

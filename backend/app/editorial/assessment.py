@@ -1,12 +1,19 @@
 """Separate source discovery, candidate numbering, evidence checks and scoring."""
 
-import re
 from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import Field, StrictBool, ValidationError, model_validator
 
 from .anchors import verify_boundaries
+from .author_prose import (
+    CONFLICT,
+    FINDING_TEXT,
+    UNSAFE,
+    checked_score,
+    opposite_direction,
+    unsafe_prose,
+)
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .discovery import (
     compare_scenes,
@@ -186,17 +193,6 @@ class ReviewLane:
     count: int = 0
 
 
-def unsafe_direction(candidate):
-    prose = f"{candidate.judgment} {candidate.direction} {candidate.effect} {candidate.cost}"
-    return bool(
-        re.search(
-            r"(?:改(?:写)?为|替换成|续写|示范正文|改成|改写示例)\s*[：:“「\"]|"
-            r"(?:留存率|流失率|追读率|阅读转化率)\D{0,5}\d+\s*[%％]",
-            prose,
-        )
-    )
-
-
 def bind(identity, route, candidate, core, sources, gaps, req):
     references = [*core, *sources]
     support = [citation(loc, references) for loc in candidate.evidence]
@@ -209,8 +205,8 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         raise ScopeError("意见没有依据目标原文")
     if any(f.source >= len(support) for f in candidate.premises):
         raise ScopeError("事实前提未绑定有效引文")
-    if unsafe_direction(candidate):
-        raise ScopeError("禁止替写或推测真实平台数据")
+    if unsafe_prose(candidate.model_dump()):
+        raise ScopeError(UNSAFE)
     if candidate.kind == "conflict" and (
         len({(e.chapter_id, e.paragraph_id, e.start, e.end) for e in support}) < 2
         or len(candidate.premises) < 2
@@ -243,6 +239,8 @@ def bind(identity, route, candidate, core, sources, gaps, req):
                 break
     if candidate.kind == "question":
         pending = "尚待核实的疑问"
+    if opposite_direction(candidate.kind, *(getattr(candidate, k) for k in FINDING_TEXT)):
+        pending = CONFLICT
     values = candidate.model_dump(
         exclude={
             "premises",
@@ -281,6 +279,8 @@ def apply_check(opinion, checked):
         return "建议涉及代写或无依据预测，已移除"
     if checked.verdict == "withdrawn":
         f.status = "withdrawn"
+    elif opposite_direction(f.kind, checked.reason):
+        f.status, f.reason = "pending", CONFLICT
     elif (
         checked.verdict != "supported"
         or checked.checked_extent != opinion.extent
@@ -628,6 +628,8 @@ async def score(session, lane, shortlist):
         score = grade.score if grade else None
         ids = grade.finding_ids if grade else []
         reason = grade.reason if grade else "；".join(lane.gaps) or "没有已核实的本路依据，暂不评分"
+        kinds = {op.finding.kind for op in shortlist if op.finding.id in ids}
+        score, reason = checked_score(score, reason, kinds)
         if (
             not set(ids) <= applicable
             or len(set(ids)) != len(ids)

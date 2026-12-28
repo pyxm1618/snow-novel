@@ -565,3 +565,129 @@ test("选段与切换审读模式不放大额度，新书与新账号不复用�
   await expect(limit).toHaveValue("200000");
   await expect(approve).not.toBeChecked();
 });
+
+test("按章型推荐可改标准，分别保留原话和核查问题，改动撤销授权", async ({
+  page,
+}, info) => {
+  await start(page);
+  await command(page, "大纲与目标");
+  for (const [label, value] of Object.entries({
+    创作目标: "慢热，写出等待，但也希望读者追更",
+    题材: "悬疑",
+    目标读者: "推理读者",
+    连载平台: "某连载站",
+    自定评价标准: "视角\n人物动机",
+  })) {
+    await page.getByLabel(label, { exact: true }).fill(value);
+  }
+  await button(page, "保存目标与大纲").click();
+  await expect(button(page, "已保存 · 版本 1")).toBeVisible();
+  await button(page, "关闭查书").click();
+  await button(page, "审稿").click();
+  const panel = page.locator(".reviewPanel");
+  const auth = panel.locator("[name=allow_model]");
+  const chapter = panel.locator("[name=chapter_type]");
+  await chapter.fill("悬念铺垫");
+  await expect(panel.locator(".recommendRules")).toContainText("首次读到");
+  await expect(panel.locator(".recommendRules")).toContainText("某连载站");
+  await chapter.fill("卷末揭晓");
+  await expect(panel.locator(".recommendRules")).toContainText("先前承诺");
+  const intent = panel.locator(".goalParts");
+  await intent.getByRole("button", { name: "修改" }).first().click();
+  await intent.getByLabel("希望的阅读效果").fill("让人留意没有等来的回应");
+  await button(page, "确认修改").click();
+  await expect(intent).toContainText("作者确认");
+  await intent.getByRole("button", { name: "移除" }).last().click();
+  await expect(intent).toContainText("本次已移除");
+  await auth.check();
+  await panel.getByRole("button", { name: "加入本次" }).first().click();
+  await expect(auth).not.toBeChecked();
+  await expect(panel.locator("[name=criteria]")).toHaveValue(
+    "视角\n人物动机\n卷末揭晓的作用",
+  );
+  await panel.getByText(/逐项核对与保存/).click();
+  await panel.getByRole("button", { name: "编辑与保存" }).first().click();
+  await page.getByLabel("要核对的问题").fill("本次只看视角移动的依据");
+  await button(page, "用于本次").click();
+  const delta = panel.locator(".standardChanges");
+  await expect(delta).toContainText("本次只看视角移动的依据");
+  await expect(delta.locator("del").first()).toContainText("谁能感知");
+  await page.screenshot({ path: info.outputPath("scope-review.png") });
+  const pending = page.waitForResponse(
+    (r) => r.url().endsWith("/reviews") && r.request().method() === "POST",
+  );
+  await button(page, "发起审稿").click();
+  const review = await (await pending).json();
+  expect(review.settings.intent.original).toContain("慢热");
+  expect(review.settings.intent.effect.text).toBe("让人留意没有等来的回应");
+  expect(review.settings.intent.check.source).toBe("removed");
+  expect(review.settings.criteria).toEqual([
+    "视角",
+    "人物动机",
+    "卷末揭晓的作用",
+  ]);
+  expect(review.usage.calls).toBe(0);
+  await panel.getByText(/本次目标与标准/).click();
+  await expect(panel).toContainText("本次只看视角移动的依据");
+  await button(page, "范围与标准").click();
+  await expect(panel.locator("[name=criteria]")).toHaveValue("视角\n人物动机");
+  await panel.getByLabel("审读方式").selectOption("reader");
+  await expect(
+    panel.locator(".goalParts,.recommendRules,.rulesPanel"),
+  ).toHaveCount(0);
+});
+
+test("本书和同名人物分别保存标准，修改大纲后仍能单独移除", async ({ page }) => {
+  await start(page);
+  await button(page, "审稿").click();
+  const panel = page.locator(".reviewPanel");
+  const text = panel.locator("[name=criteria]");
+  const openFirst = async () => {
+    const advanced = panel.getByText(/逐项核对与保存/);
+    if (!(await panel.getByLabel("添加标准名称").isVisible()))
+      await advanced.click();
+    await panel.getByRole("button", { name: "编辑与保存" }).first().click();
+  };
+  await text.fill("人物动机");
+  await openFirst();
+  await page.getByLabel("标准作用范围").selectOption("book");
+  await page.getByLabel("要核对的问题").fill("这个决定是否有前因？");
+  await button(page, "保存全书标准").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await panel.getByLabel("审读对象").selectOption("character");
+  await panel.getByLabel("人物名").fill("闻川");
+  await panel.getByText("指定另一位同名人物").click();
+  await panel.getByLabel("人物区分说明").fill("南城船主");
+  await button(page, "指定此人").click();
+  await openFirst();
+  await page.getByLabel("标准作用范围").selectOption("character");
+  await page.getByLabel("要核对的问题").fill("他是否知道停航的代价？");
+  await button(page, "保存人物标准").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(panel).toContainText("他是否知道停航的代价？");
+  await button(page, "关闭审稿").click();
+  await command(page, "大纲与目标");
+  await page
+    .getByLabel("构思或大纲与出场条件", { exact: true })
+    .fill("港口将封航。");
+  await button(page, "保存目标与大纲").click();
+  await expect(button(page, "已保存 · 版本 3")).toBeVisible();
+  await button(page, "关闭查书").click();
+  await button(page, "审稿").click();
+  await panel.getByLabel("审读对象").selectOption("character");
+  await panel.getByLabel("人物名").fill("闻川");
+  const people = panel.getByLabel("人物身份");
+  await expect(people).toContainText("南城船主");
+  await expect(panel.locator(".rulesPanel")).not.toContainText("停航的代价");
+  await people.selectOption({ index: 1 });
+  await expect(panel.locator(".rulesPanel")).toContainText("停航的代价");
+  await openFirst();
+  await page.getByLabel("标准作用范围").selectOption("character");
+  page.once("dialog", (d) => d.accept());
+  await button(page, "移除已存标准").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(panel.locator(".rulesPanel")).toContainText(
+    "这个决定是否有前因？",
+  );
+  await expect(panel.locator(".rulesPanel")).not.toContainText("停航的代价");
+});

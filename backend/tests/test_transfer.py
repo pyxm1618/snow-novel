@@ -332,6 +332,152 @@ async def test_period_ending_headings_keep_chapter_order_original_and_edits(auth
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
+async def test_numbering_exceptions_do_not_swallow_standalone_headings(author):
+    client, book, _ = author
+    text = (
+        "\ufeff第一卷 海风。\r\n第一回：夜航。\r天将破晓。\n\n第三章 靠岸。\n人群散去。\n"
+        "\n第３章：靠岸。\r\n船空了。\r\n\r\n第二回·抵达。\n夜深。\n"
+        "第一百零2章——新岁。\n雨停。\n第二卷 空卷\n第三卷 新地\n"
+        "第一章 回家。\n灯火。\n\n第二章：回家。\n潮声。\n第四卷 待续"
+    )
+    upload, view = await publish_text(client, book, text)
+    expected = [
+        "第一回：夜航。",
+        "第三章 靠岸。",
+        "第３章：靠岸。",
+        "第二回·抵达。",
+        "第一百零2章——新岁。",
+        "第一章 回家。",
+        "第二章：回家。",
+    ]
+    assert [c["title"] for c in view["chapters"]] == expected
+    assert [v["title"] for v in view["volumes"]] == [
+        "第一卷 海风。",
+        "第二卷 空卷",
+        "第三卷 新地",
+        "第四卷 待续",
+    ]
+    assert [c["volume_id"] for c in view["chapters"]] == (
+        [view["volumes"][0]["id"]] * 5 + [view["volumes"][2]["id"]] * 2
+    )
+    info = view["imports"][0]
+    assert info["parser_version"] == 4 and info["chapter_count"] == 7
+    warnings = info["warnings"]
+    assert len(warnings) == 5
+    assert sum("缺章" in w for w in warnings) == sum("重号" in w for w in warnings) == 2
+    assert any("混用" in w and "102" in w for w in warnings)
+    for title in expected[1:5]:
+        byte = text.encode().index(title.encode())
+        assert any(f"字节 {byte} 处" in warning for warning in warnings)
+    replay = await client.post(upload + "/publish", json={"catalog_version": 0})
+    assert replay.json() == info
+    snapshot = await assert_exports(client, book, text)
+    assert [c["title"] for c in snapshot["chapters"]] == expected
+    assert (await client.get(upload + "/original")).content == text.encode()
+
+
+async def test_first_title_and_uncertain_boundaries_keep_prose_and_source_locations(author):
+    client, book, _ = author
+    prose = [
+        "第七章，读过几遍了？",
+        "第八章，请慢点读！",
+        "第二章怎么读懂？",
+        "第三章等到夜里再读！",
+        "我在纸页上写了第二章：离别。",
+    ]
+    uncertain = ["第二章 雪停。", "第三章：过河，天晴。"]
+    lines = ["第一章 启程。", *prose, uncertain[0], "黎明。", "", uncertain[1], "日落。"]
+    text = "\r\n".join(lines)
+    upload, view = await publish_text(client, book, text)
+    assert [c["title"] for c in view["chapters"]] == [lines[0]]
+    warnings = view["imports"][0]["warnings"]
+    assert len(warnings) == len(uncertain)
+    for title, issue, reason in zip(uncertain, warnings, ["空行", "标点"], strict=True):
+        assert f"字节 {text.encode().index(title.encode())} 处疑似章标题" in issue
+        assert reason in issue and "正文" in issue
+    snapshot = await assert_exports(client, book, text)
+    assert [p["text"] for p in snapshot["chapters"][0]["paragraphs"]] == lines[1:]
+    assert (await client.get(upload + "/original")).content == text.encode()
+
+
+def test_period_boundaries_preserve_old_stage_versions_and_byte_intervals():
+    from app.models import Upload
+    from app.parser import parse, verify_section
+
+    raw = "第一卷 山\n\n第一章：黎明。\n光。\n\n第二章：黎明。\n云。".encode()
+    for version, titles in [
+        (2, ["卷首正文"]),
+        (3, ["卷首正文"]),
+        (4, ["第一章：黎明。", "第二章：黎明。"]),
+    ]:
+        upload = Upload(
+            owner_id=uuid4(),
+            book_id=uuid4(),
+            filename="旧页.txt",
+            size=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            parser_version=version,
+            encoding="utf-8",
+        )
+        warnings = []
+        rows = list(parse(raw, upload, warnings))
+        assert [r.title for r in rows if r.chapter_id] == titles
+        assert [r.model_dump() for r in rows] == [r.model_dump() for r in parse(raw, upload, [])]
+        if version < 4:
+            assert len(warnings) == 2 and all("旧版" in w for w in warnings)
+            assert all(set(r.parts) == {"body_start", "endings", "kind"} for r in rows)
+        else:
+            assert not warnings
+        cursor = 0
+        for row in rows:
+            assert row.start_byte == cursor and row.parser_version == version
+            verify_section(raw, row, upload.encoding)
+            cursor = row.end_byte
+        assert cursor == len(raw)
+
+
+async def test_resume_after_parser_upgrade_keeps_the_first_hundred_staged_ranges(
+    author, monkeypatch
+):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app import transfer
+
+    client, book, _ = author
+    text = "第一章 夜\n云。\n\n第二章 林间。\n雨。\n\n第四章：晴日。\n雾。\n"
+    text += "".join(f"第{i}回 雪\n风。\n" for i in range(3, 104))
+    raw = text.encode()
+    original = transfer.stage_batch
+    staged = []
+
+    async def interrupt(request, item, rows, source):
+        await original(request, item, rows, source)
+        staged.extend((r.parser_version, r.start_byte, r.end_byte, r.digest) for r in rows)
+        raise SQLAlchemyError("test restart after staging")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transfer, "PARSER_VERSION", 3)
+        patch.setattr(transfer, "stage_batch", interrupt)
+        upload, _ = await start(client, book, raw)
+        assert (await client.put(upload + "/chunks/0", content=raw)).status_code == 200
+        failed = await client.post(upload + "/publish", json={"catalog_version": 0})
+        assert failed.status_code == 503
+    assert len(staged) == 100 and transfer.PARSER_VERSION == 4
+    for version, start_byte, end_byte, digest in staged:
+        assert version == 3 and hashlib.sha256(raw[start_byte:end_byte]).hexdigest() == digest
+    reply = await client.post(upload + "/publish", json={"catalog_version": 0})
+    assert reply.status_code == 200
+    assert reply.json()["parser_version"] == 3 and reply.json()["chapter_count"] == 103
+    assert any("旧版" in warning for warning in reply.json()["warnings"])
+    assert (
+        await client.post(upload + "/publish", json={"catalog_version": 0})
+    ).json() == reply.json()
+    snapshot = await assert_exports(client, book, text)
+    assert snapshot["chapters"][1]["title"] == "第二章 林间。"
+    assert "第四章：晴日。" in [p["text"] for p in snapshot["chapters"][1]["paragraphs"]]
+    assert (await client.get(upload + "/original")).content == raw
+
+
 async def test_period_ending_prose_and_numbering_warnings_are_preserved(author):
     client, book, _ = author
     prose = [

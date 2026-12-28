@@ -411,6 +411,7 @@ export function ReviewPanel({
           key={JSON.stringify([
             start?.scope,
             start?.subject,
+            start?.person?.id,
             start?.selection?.start,
             start?.selection?.end,
           ])}
@@ -418,6 +419,7 @@ export function ReviewPanel({
           chapter={chapter}
           start={start}
           invalidateApproval={invalidateApproval}
+          refresh={refresh}
           tokenLimit={tokenLimit}
           setTokenLimit={setTokenLimit}
           send={send}

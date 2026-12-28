@@ -1,4 +1,9 @@
 import { useLayoutEffect, useState } from "react";
+import { SelectPerson } from "./StandardEditor";
+import { ReviewStandards } from "./ReviewStandards";
+import { emptyDraft, type DraftRules } from "./standards";
+import { useStandards } from "./useStandards";
+import { Notice } from "./ui";
 import { chapterName, type Catalog, type Chapter } from "./api";
 import { scopes, type ReviewStart, type Send } from "./review";
 import type { Selection } from "./text";
@@ -7,11 +12,13 @@ export const defaultTokenLimit = "200000";
 type Budget = { tokenLimit: string; setTokenLimit: (value: string) => void };
 export function Grant({
   verify = false,
+  awaitingRules = false,
   budget,
   catalog,
   purpose,
 }: {
   verify?: boolean;
+  awaitingRules?: boolean;
   budget?: Budget;
   catalog: Catalog;
   purpose: string;
@@ -23,7 +30,7 @@ export function Grant({
         {purpose} · 书稿版 {catalog.revision} · 整理版 {catalog.memory_version}
       </small>
       <label>
-        <input type="checkbox" name="allow_model" />{" "}
+        <input type="checkbox" name="allow_model" disabled={awaitingRules} />{" "}
         允许本次将选中原文、查证范围、目标与标准、补充材料及异议交由服务端配置的
         DeepSeek 处理，可能产生费用。
       </label>
@@ -81,6 +88,7 @@ export function ReviewForm({
   chapter,
   start,
   invalidateApproval,
+  refresh,
   tokenLimit,
   setTokenLimit,
   send,
@@ -91,6 +99,7 @@ export function ReviewForm({
   chapter?: Chapter;
   start?: ReviewStart;
   invalidateApproval: () => void;
+  refresh: () => Promise<Catalog>;
   send: Send;
   busy: boolean;
   selection?: Selection;
@@ -114,7 +123,32 @@ export function ReviewForm({
   const [subject, setSubject] = useState(start?.subject ?? "");
   const profile = catalog.profile;
   const [goal, setGoal] = useState<string>();
-  const [standards, setStandards] = useState<string>();
+  const [chapterType, setChapterType] = useState("");
+  const [draft, setDraft] = useState<DraftRules>({
+    ...emptyDraft,
+    person: start?.person,
+  });
+  const {
+    fields: reviewFields,
+    preview,
+    error,
+    loading,
+    retry,
+  } = useStandards(
+    catalog,
+    scope,
+    mode,
+    subject,
+    chapterType,
+    goal,
+    draft,
+    refresh,
+  );
+  const awaitingRules = !reader && !preview;
+  function selectSubject(value: string) {
+    setSubject(value);
+    setDraft(emptyDraft);
+  }
   // Programmatic resets change the effective request without an input event.
   useLayoutEffect(invalidateApproval, [
     invalidateApproval,
@@ -126,7 +160,8 @@ export function ReviewForm({
     limit,
     subject,
     goal,
-    standards,
+    draft,
+    chapterType,
   ]);
   const audience = profile.audience + profile.genre;
   const recommend = /推理|悬疑/.test(audience)
@@ -140,14 +175,11 @@ export function ReviewForm({
     scope === "range" ? catalog.chapters.find((c) => c.id === first)! : chapter;
   return (
     <form
-      className="stack"
+      className="stack reviewBrief"
       onSubmit={(e) => {
         e.preventDefault();
         const fields = new FormData(e.currentTarget);
-        const criteria = String(fields.get("criteria") ?? "")
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean);
+        if (awaitingRules) return;
         send("", {
           ...grant(e.currentTarget),
           scope,
@@ -167,11 +199,7 @@ export function ReviewForm({
           ...(["character", "storyline"].includes(scope) ? { subject } : {}),
           ...(reader
             ? { reader_profile: fields.get("reader_profile") }
-            : {
-                ...(standards !== undefined ? { criteria } : {}),
-                chapter_type: fields.get("chapter_type"),
-                ...(goal !== undefined ? { goal: goal.trim() } : {}),
-              }),
+            : reviewFields),
         });
       }}
     >
@@ -181,6 +209,8 @@ export function ReviewForm({
           value={scope}
           onChange={(e) => {
             const value = e.target.value as typeof scope;
+            if (scope === "character" || value === "character")
+              selectSubject("");
             setScope(value);
             setContext(recommendContext(value));
             if (!["chapter", "selection"].includes(value) && reader)
@@ -262,9 +292,19 @@ export function ReviewForm({
           <input
             required
             value={subject}
-            onChange={(e) => setSubject(e.target.value)}
+            onChange={(e) => selectSubject(e.target.value)}
           />
         </label>
+      )}
+      {scope === "character" && subject.trim() && (
+        <SelectPerson
+          subject={subject}
+          selected={draft.person}
+          people={preview?.people ?? []}
+          choose={(person) =>
+            setDraft({ ...emptyDraft, person, intent: draft.intent })
+          }
+        />
       )}
       <label>
         审读方式
@@ -315,7 +355,13 @@ export function ReviewForm({
         <>
           <label>
             章型
-            <input name="chapter_type" placeholder="如铺垫、转折或收束" />
+            <input
+              name="chapter_type"
+              maxLength={200}
+              value={chapterType}
+              onChange={(e) => setChapterType(e.target.value)}
+              placeholder="如铺垫、转折或收束"
+            />
           </label>
           <label>
             本次创作目标
@@ -323,7 +369,10 @@ export function ReviewForm({
               name="goal"
               maxLength={4000}
               value={goal ?? profile.goal}
-              onChange={(e) => setGoal(e.target.value)}
+              onChange={(e) => {
+                setGoal(e.target.value);
+                setDraft({ ...draft, intent: undefined });
+              }}
             />
           </label>
           {goal === undefined ? (
@@ -331,36 +380,39 @@ export function ReviewForm({
           ) : (
             <div className="spread">
               <small>{goal.trim() ? "本轮覆盖目标" : "本轮清空目标"}</small>
-              <button type="button" onClick={() => setGoal(undefined)}>
+              <button
+                type="button"
+                onClick={() => {
+                  setGoal(undefined);
+                  setDraft({ ...draft, intent: undefined });
+                }}
+              >
                 恢复书级目标
               </button>
             </div>
           )}
-          <label>
-            评价标准 · 每行一项
-            <textarea
-              name="criteria"
-              required={mode === "focused"}
-              value={standards ?? profile.criteria}
-              onChange={(e) => setStandards(e.target.value)}
-              placeholder={
-                mode === "focused"
-                  ? "写下要检查的具体问题"
-                  : "留空时结合题材、读者和章型判断"
-              }
-            />
-          </label>
-          {standards === undefined ? (
-            <small>沿用书级标准。修改仅对本轮生效。</small>
-          ) : (
-            <div className="spread">
-              <small>
-                {standards.trim() ? "本轮覆盖标准" : "本轮清空标准"}
-              </small>
-              <button type="button" onClick={() => setStandards(undefined)}>
-                恢复书级标准
+          <ReviewStandards
+            catalog={catalog}
+            refresh={refresh}
+            draft={draft}
+            preview={preview}
+            focused={mode === "focused"}
+            change={setDraft}
+            invalidateApproval={invalidateApproval}
+          />
+          {loading && <small>正在核对本次标准…</small>}
+          {error && (
+            <Notice>
+              {error}
+              <button
+                type="button"
+                onClick={() => {
+                  void retry();
+                }}
+              >
+                重新核对
               </button>
-            </div>
+            </Notice>
           )}
           <small>
             {[profile.genre, profile.platform, profile.audience]
@@ -371,12 +423,13 @@ export function ReviewForm({
       )}
       <Grant
         catalog={catalog}
+        awaitingRules={awaitingRules}
         purpose={
           reader ? "模拟阅读" : mode === "focused" ? "专项审阅" : "综合审阅"
         }
         budget={{ tokenLimit, setTokenLimit }}
       />
-      <button disabled={busy} className="primary">
+      <button disabled={busy || awaitingRules} className="primary">
         {reader ? "开始模拟阅读" : "发起审稿"}
       </button>
     </form>

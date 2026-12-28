@@ -16,6 +16,7 @@ from .contracts import (
     Rereview,
     Review,
     ReviewRequest,
+    StandardPreview,
     Summary,
     Verify,
 )
@@ -31,9 +32,17 @@ from .runs import (
     receipts,
     remember,
     replay,
+    require_consented_snapshot,
     require_current,
     status,
     target_of,
+)
+from .standards import (
+    available_people,
+    goal_parts,
+    resolve_standards,
+    suggestions,
+    validate_identity,
 )
 from .store import append, in_book, latest, now, records
 
@@ -111,11 +120,49 @@ async def trace(ctx: Context, run_id: UUID):
     }
 
 
+def require_profile(ctx, options):
+    if options and options.profile_version != ctx.book.profile_version:
+        raise HTTPException(
+            409, "标准所依据的资料版本已变化，请重新核对", headers={"X-Review-Reselect": "required"}
+        )
+
+
+@router.post("/standards-preview")
+async def preview_standards(ctx: Context, request: StandardPreview):
+    require_consented_snapshot(request, ctx.book.revision, ctx.book.memory_version)
+    require_profile(ctx, request.standard_options)
+    profile = ctx.book.profile
+    catalog = {"profile": profile, "profile_version": ctx.book.profile_version}
+    people = (
+        await available_people(ctx, request.subject.strip()) if request.scope == "character" else []
+    )
+    await ctx.lock()
+    require_consented_snapshot(request, ctx.book.revision, ctx.book.memory_version)
+    require_profile(ctx, request.standard_options)
+    await validate_identity(ctx, request.standard_options.person, people)
+    goal = request.goal if request.goal is not None else profile.get("goal", "")
+    return {
+        **resolve_standards(request, catalog, goal, request.criteria),
+        "profile_version": ctx.book.profile_version,
+        "intent": goal_parts(
+            goal,
+            ctx.book.profile_version,
+            request.standard_options.intent,
+            "book" if request.goal is None else "override" if goal else "cleared",
+        ),
+        "people": people,
+        "suggestions": suggestions(request, profile, goal),
+    }
+
+
 @router.post("", response_model=Review)
 async def start(ctx: Context, request: ReviewRequest):
     previous = await replay(ctx, "new", request)
     if previous:
         return await detail(ctx, previous)
+    require_profile(ctx, request.standard_options)
+    if request.standard_options:
+        await validate_identity(ctx, request.standard_options.person)
     run_id = await create(ctx, request, kind="reader" if request.mode == "reader" else "review")
     return await remember(ctx, "new", request, run_id)
 
@@ -205,6 +252,9 @@ async def rereview(ctx: Context, run_id: UUID, command: Rereview):
         memory_version=catalog["memory_version"],
         **endpoints,
     )
+    if req.standard_options:
+        await validate_identity(ctx, req.standard_options.person)
+        req.standard_options.profile_version = catalog["profile_version"]
     result = await create(
         ctx, req, kind="reader" if req.mode == "reader" else "rereview", parent_id=run_id, base=base
     )

@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.platform import Job, Stale
 
 from . import gateway
+from .author_prose import UNSAFE, unsafe_prose
 from .contracts import Contract, ReviewRequest
 from .policy import ModelBlocked, ModelFailure, Rate, digest, packed
 from .runs import change, lookup, purpose_for
@@ -129,6 +130,11 @@ class Session:
                 },
             )
             raise ModelFailure("模型答卷未通过结构核验，已保留失败记录") from None
+        # Draft candidates are checked individually at binding so one bad
+        # suggestion cannot discard valid siblings. Guard other replies before
+        # any of their text reaches a trace, preview or revision.
+        if unsafe_prose(validated.model_dump(exclude={"candidates"})):
+            raise ModelFailure(UNSAFE)
         return validated, receipt
 
 

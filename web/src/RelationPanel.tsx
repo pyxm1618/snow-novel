@@ -534,7 +534,9 @@ export default function RelationPanel(props: Props) {
                   拆回人物
                 </button>
               )}
-              <button onClick={() => props.review("character", person.name)}>
+              <button
+                onClick={() => props.review("character", person.name, person)}
+              >
                 审阅人物 ↗
               </button>
             </div>

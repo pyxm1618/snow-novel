@@ -65,16 +65,30 @@ async function importGraphBook(page: Page) {
   });
   await button(page, "导入并分章").click();
   await expect.poll(() => path).not.toEqual("");
-  const current = async () =>
-    memorySchema.parse(
-      await page.evaluate(
-        async (url) =>
-          (await fetch(url, { headers: { "X-Snow-Novel": "1" } })).json(),
-        path,
-      ),
-    );
+  const read = () =>
+    page.evaluate(async (url) => {
+      const response = await fetch(url, { headers: { "X-Snow-Novel": "1" } });
+      return { status: response.status, body: await response.json() };
+    }, path);
+  const checked = ({ status, body }: { status: number; body: unknown }) => {
+    expect(status, "读取关系图的全书快照").toBe(200);
+    return memorySchema.parse(body);
+  };
+  const current = async () => checked(await read());
   await expect
-    .poll(async () => (await current()).progress.done, { timeout: 17000 })
+    .poll(
+      async () => {
+        const result = await read();
+        // The queue may publish a newer edition during this initial snapshot.
+        if (
+          result.status === 409 &&
+          result.body?.detail === "查阅期间书稿或证据已更新，请按最新版本重查"
+        )
+          return undefined;
+        return checked(result).progress.done;
+      },
+      { timeout: 17000 },
+    )
     .toBe(12);
   const snapshot = await current();
   expect(snapshot.model_enabled).toBe(false);

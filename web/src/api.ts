@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { savedStandard } from "./standards";
 
 const uuid = z.uuid(),
   str = z.string(),
@@ -17,7 +18,7 @@ const entrySchema = volumeSchema.extend({
   volume_id: uuid.nullable(),
   version: num,
 });
-export const profileSchema = z.object({
+const profileText = z.object({
   goal: str,
   outline: str,
   genre: str,
@@ -25,6 +26,9 @@ export const profileSchema = z.object({
   audience: str,
   characters: str,
   criteria: str,
+});
+export const profileSchema = profileText.extend({
+  standards: savedStandard.array().optional(),
 });
 export const importSchema = z.object({
   id: uuid,
@@ -83,7 +87,7 @@ export const evidenceSchema = z.object({
 export const okSchema = z.object({ ok: z.literal(true) });
 export type User = z.infer<typeof userSchema>;
 export type Catalog = z.infer<typeof catalogSchema>;
-export type Profile = z.infer<typeof profileSchema>;
+export type Profile = z.infer<typeof profileText>;
 export type Entry = z.infer<typeof entrySchema>;
 export type Chapter = z.infer<typeof chapterSchema>;
 export type Body = z.infer<typeof bodySchema>;

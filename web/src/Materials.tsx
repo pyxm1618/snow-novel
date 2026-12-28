@@ -23,6 +23,7 @@ export interface MaterialsProps extends Omit<
   review: (
     scope: "outline" | "character" | "storyline",
     subject?: string,
+    person?: Memory["people"][number],
   ) => void;
   refresh: () => Promise<Catalog>;
   chapter: Chapter;
@@ -48,11 +49,17 @@ export function Outline(props: PlanProps) {
   const { profile, base, update, save, task, success, dirty } =
     useProfileDraft();
   const [scope, setScope] = useState("");
+  const [goalPage, setGoalPage] = useState(0);
   const goals = memory?.goals.filter((g) =>
-    scope.startsWith("person:")
-      ? g.person_id === scope.slice(7)
-      : !g.person_id && (g.chapter_id ?? "") === scope,
+    !scope && g.kind === "实写推断"
+      ? true
+      : scope.startsWith("person:")
+        ? g.person_id === scope.slice(7)
+        : !g.person_id && (g.chapter_id ?? "") === scope,
   );
+  const pageSize = 24;
+  const pages = Math.ceil((goals?.length ?? 0) / pageSize);
+  const page = Math.max(0, Math.min(goalPage, pages - 1));
   const correct = props.correct;
   return (
     <>
@@ -135,7 +142,10 @@ export function Outline(props: PlanProps) {
           <select
             aria-label="对照范围"
             value={scope}
-            onChange={(e) => setScope(e.target.value)}
+            onChange={(e) => {
+              setScope(e.target.value);
+              setGoalPage(0);
+            }}
           >
             <option value="">全书</option>
             {memory?.people.map((p) => (
@@ -152,16 +162,34 @@ export function Outline(props: PlanProps) {
               </option>
             ))}
           </select>
+          {pages > 1 && (
+            <nav className="wrap" aria-label="目标与推断分页">
+              <button disabled={!page} onClick={() => setGoalPage(page - 1)}>
+                上一页
+              </button>
+              <span>
+                {page + 1} / {pages}
+              </span>
+              <button
+                disabled={page + 1 === pages}
+                onClick={() => setGoalPage(page + 1)}
+              >
+                下一页
+              </button>
+            </nav>
+          )}
           {correct &&
-            goals?.map((g) => (
-              <RecordCard
-                key={g.id}
-                {...props}
-                correct={correct}
-                kind="goals"
-                item={g}
-              />
-            ))}
+            goals
+              ?.slice(page * pageSize, (page + 1) * pageSize)
+              .map((g) => (
+                <RecordCard
+                  key={g.id}
+                  {...props}
+                  correct={correct}
+                  kind="goals"
+                  item={g}
+                />
+              ))}
           {!goals?.length && (
             <p>
               {catalog.chapters.length
@@ -240,6 +268,37 @@ export function EditRecord({ kind, item, correct, scope }: RecordProps) {
     </details>
   );
 }
+function DismissInference({
+  item,
+  correct,
+}: Pick<RecordProps, "correct"> & { item: MemoryRecord }) {
+  const dismissal = useTask();
+  return (
+    <>
+      <button
+        type="button"
+        disabled={dismissal.busy}
+        onClick={() => {
+          if (
+            confirm(
+              `移除这条实写推断“${item.title}”？正文和你填写的目标、大纲都会保留。`,
+            )
+          )
+            void dismissal.run(() =>
+              correct({
+                kind: "goals",
+                id: item.id,
+                action: "dismiss",
+              }),
+            );
+        }}
+      >
+        {dismissal.busy ? "正在移除…" : "移除推断"}
+      </button>
+      <Notice>{dismissal.error}</Notice>
+    </>
+  );
+}
 export function RecordCard(props: RecordProps & { item: MemoryRecord }) {
   const { item } = props;
   return (
@@ -258,6 +317,9 @@ export function RecordCard(props: RecordProps & { item: MemoryRecord }) {
         </>
       ) : null}
       <EditRecord {...props} />
+      {props.kind === "goals" && item.kind === "实写推断" && (
+        <DismissInference item={item} correct={props.correct} />
+      )}
     </article>
   );
 }

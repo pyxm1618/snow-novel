@@ -5,7 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .attribution import qualify
-from .local import PERSON, names
+from .local import IMPLICIT_RECOVERY, PERSON, RECOVERY, names
 from .store import Window, identity
 
 BUCKET = {
@@ -368,6 +368,15 @@ def automatic(lib, owners):
     for row in lib.rows:
         k = row["kind"]
         if k in {"person", "scene", "analysis"}:
+            continue
+        if (
+            k == "object"
+            and row["source"] == "local"
+            and IMPLICIT_RECOVERY.fullmatch(row["name"])
+            and RECOVERY.search(row["evidence"][0]["quote"])
+        ):
+            # Immutable older readers sometimes promoted a bare time/adverbial
+            # clause to an object. Keep the source rule and its witness.
             continue
         key = row["id"]
         name = row["name"]

@@ -3,39 +3,66 @@
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from .contracts import EffectiveSettings, ReviewRequest
+from .contracts import EffectiveSettings, IntentChoice, ReviewRequest
 from .policy import ModelFailure
+from .standards import goal_parts, resolve_standards
 
 FRONT_LIMITS = {"judgment": 32, "effect": 42, "condition": 42, "priority_reason": 42, "cost": 42}
 
 
 def effective_task(req, catalog, base=None, action=None):
+    # Preserve the submitted command for idempotent replay after normalization.
+    req = req.model_copy(deep=True)
     previous = (base or {}).get("settings")
     profile = catalog["profile"]
 
-    def resolve(field):
-        fallback = profile.get(field, "")
-        if field == "criteria":
-            fallback = list(dict.fromkeys(x.strip() for x in fallback.splitlines() if x.strip()))
-        if previous:
-            source = previous[field + "_source"]
-            return (fallback if source == "book" else previous[field]), source
-        if field not in req.model_fields_set:
-            return fallback, "book"
-        value = getattr(req, field)
-        return value, "override" if value else "cleared"
-
-    goal, goal_source = resolve("goal")
-    criteria, criteria_source = resolve("criteria")
-    if req.mode == "focused" and not criteria:
-        raise HTTPException(422, "专项审稿须指定标准，当前书级标准为空")
+    goal = profile.get("goal", "")
+    goal_source = "book"
+    selection = req.criteria if "criteria" in req.model_fields_set else None
+    if previous:
+        goal_source = previous["goal_source"]
+        if goal_source != "book":
+            goal = previous["goal"]
+        selection = previous.get(
+            "criteria_selection",
+            None if previous["criteria_source"] == "book" else previous["criteria"],
+        )
+    elif "goal" in req.model_fields_set:
+        goal = req.goal
+        goal_source = "override" if goal else "cleared"
     if getattr(action, "kind", None) == "goal":
         goal, goal_source = action.message, "feedback"
+    if req.standard_options and previous:
+        # A feedback change can supersede the parent's original request.
+        prior = previous.get("intent")
+        choices = {}
+        if prior and previous["goal"] == goal:
+            choices = {
+                key: prior[key]["text"]
+                for key in ("effect", "check")
+                if prior[key]["source"] in {"author", "removed"}
+            }
+        req.standard_options.intent = IntentChoice(**choices) if choices else None
+    intent = (
+        goal_parts(
+            goal,
+            catalog["profile_version"],
+            req.standard_options.intent if req.standard_options else None,
+            goal_source,
+        )
+        if req.mode != "reader"
+        else None
+    )
+    rules = resolve_standards(req, catalog, goal, selection)
+    criteria = rules["criteria"]
+    if req.mode == "focused" and not criteria:
+        raise HTTPException(422, "专项审稿须指定标准，当前书级标准为空")
     changed = previous and (
         previous["goal"] != goal
         or previous["criteria"] != criteria
         or previous["goal_source"] != goal_source
-        or previous["criteria_source"] != criteria_source
+        or previous["criteria_source"] != rules["criteria_source"]
+        or previous.get("standards") != rules["standards"]
     )
     settings = EffectiveSettings(
         version=previous["version"] + int(bool(changed)) if previous else 1,
@@ -43,8 +70,16 @@ def effective_task(req, catalog, base=None, action=None):
         goal=goal,
         goal_source=goal_source,
         criteria=criteria,
-        criteria_source=criteria_source,
+        criteria_source=rules["criteria_source"],
+        criteria_selection=selection,
+        standards=rules["standards"],
+        changes=rules["changes"],
+        intent=intent,
     )
+    # Sending the preview's version fence alone must not split stability history.
+    options = req.standard_options
+    if options and not (options.person or options.edits or options.removals or options.intent):
+        req.standard_options = None
     try:
         request = ReviewRequest.model_validate(
             {**req.model_dump(), "goal": goal, "criteria": criteria}

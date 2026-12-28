@@ -110,6 +110,14 @@ def standards(session, route):
     if route != "free" and req.scope != "outline":
         common["plan_only"] = profile.get("outline", "")
         common["author_character_notes"] = profile.get("characters", "")
+    if route != "free" and (intent := session.state["settings"].get("intent")):
+        confirmed = {
+            key: intent[key]["text"]
+            for key in ("effect", "check")
+            if intent[key]["source"] == "author"
+        }
+        if confirmed:
+            common["author_requests_to_verify"] = confirmed
     if route == "free":
         common["criteria"] = []
         common["book_criteria"] = ""

@@ -2,7 +2,9 @@
 
 import re
 from collections import defaultdict
+from typing import NamedTuple
 
+from .attribution import framing
 from .line_plan import explicit_change, intention
 from .projection import anchors
 
@@ -59,8 +61,9 @@ def world(lib):
                     "事件时间有不确定区间，无法认定必然超期。",
                     [item],
                 )
+    original = {r["id"]: r for r in lib.rows if r["kind"] == "object"}
     for chain in states.values():
-        object_history(lib, chain, rules)
+        object_history(lib, chain, rules, original)
 
 
 def story_day(event):
@@ -70,7 +73,102 @@ def story_day(event):
     return None
 
 
-def object_history(lib, chain, rules):
+class ObjectReference(NamedTuple):
+    # Empty scope is a bare noun. None means that identity is unresolved.
+    scope: str | None
+    unique: bool = False
+    continuing: bool = False
+
+
+CLASSIFIER = r"[枚块柄只张个件面盏方口本把座对套]"
+UNIQUE = re.compile(rf"唯一(?:的)?(?:[这那]?一?{CLASSIFIER})?$")
+INDEFINITE = re.compile(rf"(?:[一二三四五六七八九十两几数0-9]+|另){CLASSIFIER}$")
+
+
+def object_reference(item, source):
+    """Use the noun phrase of this assertion, never arbitrary words elsewhere in evidence."""
+    unknown = ObjectReference(None)
+    if (
+        not item["evidence"]
+        or item.get("quantity", 1) != 1
+        or item.get("condition")
+        or item.get("exception")
+    ):
+        return unknown
+    witness = item["evidence"][0]
+    before, quote, after = framing(witness, item["source"])
+    if source["evidence"][0] == witness:
+        before = source.get("sentence_prefix", before)
+        after = source.get("sentence_suffix", after)
+    if before is None or after is None:
+        return unknown
+    title = item["title"]
+    sentence = before + quote + after
+    if sentence.count(title) != 1:
+        return unknown
+    prefix, suffix = sentence.split(title)
+    clauses = re.split(r"[，,。：:；;！？!?]", prefix)
+    lead = re.split(r"把|将|(?:摔碎|击碎|砸碎|烧毁|毁掉|焚毁|销毁)了?", clauses[-1])[-1].strip()
+    lead = re.sub(r"^第[零一二三四五六七八九十百两0-9]+[天日]", "", lead)
+    unique = UNIQUE.search(lead)
+    if unique:
+        lead = lead[: unique.start()]
+    elif "唯一" in lead or INDEFINITE.search(lead):
+        return unknown
+    pointer = re.search(rf"(?:这|那|同一|原来那|此前那){CLASSIFIER}?$", lead)
+    if pointer:
+        lead = lead[: pointer.start()]
+    scope = lead.removesuffix("的")
+    # A detached place phrase can still limit “唯一” to one room or one household.
+    if not scope and len(clauses) > 1 and re.search(r"(?:里|内|中|上|家|院|府|库)$", clauses[-2]):
+        scope = clauses[-2].removeprefix("在")
+    owner = item.get("owner")
+    if owner and scope and owner not in scope:
+        return unknown
+    if re.search(r"^(?:他|她|它|某|别人|另一|自己|本人)|同名|新买|新制|新换|仿制|复制|赝品", scope):
+        return unknown
+    continuing = bool(pointer or re.match(r"仍|依旧|依然|一直", suffix))
+    return ObjectReference(scope or owner or "", bool(unique), continuing)
+
+
+def object_claims(chain, original):
+    """A short model excerpt and its enclosing local claim are one witness."""
+    claims = {}
+    refs = {}
+    for item in chain:
+        key = item["id"]
+        source = original[key]
+        ref = object_reference(item, source)
+        # Only collapse the same state at the same position of this edition.
+        # Unknown frames and author edits retain their independent evidence.
+        occurrence = key
+        prefix = source.get("sentence_prefix")
+        if prefix is not None and not item.get("author_corrected"):
+            quote = item["evidence"][0]
+            occurrence = (
+                quote["chapter_id"],
+                quote["version"],
+                quote["paragraph_id"],
+                quote["start"] - len(prefix),
+                item.get("state"),
+                item.get("modality"),
+                story_day(item),
+            )
+        if occurrence in claims:
+            previous = claims[occurrence]["id"]
+            prior = refs[previous]
+            scopes = {prior.scope, ref.scope} - {""}
+            if None in scopes or len(scopes) > 1:
+                refs[previous] = ObjectReference(None)
+            elif scopes:
+                refs[previous] = prior._replace(scope=next(iter(scopes)))
+            continue
+        claims[occurrence] = item
+        refs[key] = ref
+    return list(claims.values()), refs
+
+
+def object_history(lib, chain, rules, original):
     """Use only exact story days to establish order. Keep narrative anchors intact."""
     title = chain[0]["title"]
     relevant = [
@@ -78,40 +176,77 @@ def object_history(lib, chain, rules):
         for rule in rules
         if title in rule["summary"] or any(title in e["quote"] for e in rule["evidence"])
     ]
+    chain, refs = object_claims(chain, original)
     uncertain = [r for r in chain if r.get("modality") != "fact"]
     facts = [r for r in chain if r.get("modality") == "fact" and r.get("state")]
     sequence = {r["id"]: i for i, r in enumerate(facts)}
     repairs = [r for r in facts if r["state"] == "restored"]
+    scopes = {ref.scope for ref in refs.values() if ref.scope}
+    if len(scopes) == 1:
+        # “城里唯一的铜锁…铜锁仍然完好” can continue the sole named chain.
+        for key, ref in refs.items():
+            if ref.scope == "" and ref.continuing:
+                refs[key] = ref._replace(scope=next(iter(scopes)))
+
+    def applicable(records, scope):
+        if not scope:
+            return records
+        return [r for r in records if refs[r["id"]].scope in {scope, "", None}]
+
     # One chronological scan for established days, plus the written order
     # for pairs involving an unknown day. Never sort an unknown into a date.
     dated = [r for r in facts if story_day(r) is not None]
     priority = {"destroyed": 0, "intact": 1, "restored": 2}
     dated.sort(key=lambda r: (story_day(r), priority.get(r["state"], 3)))
     for events, known in ((dated, True), (facts, False)):
-        destruction = None
+        destroyed = {}
         for item in events:
+            current = refs[item["id"]]
+            scope = current.scope
             if item["state"] == "destroyed":
-                destruction = item
+                destroyed.pop(scope, None)
+                destroyed[scope] = item
                 continue
+            if not destroyed:
+                continue
+            # An interleaved namesake cannot replace the matching witness.
+            destruction = destroyed.get(scope) or next(reversed(destroyed.values()))
+            prior = refs[destruction["id"]]
+            same_scope = scope is not None and scope == prior.scope
             if item["state"] == "restored":
-                if not known or (destruction and story_day(destruction) < story_day(item)):
-                    destruction = None
+                if (same_scope or (scope == "" and len(destroyed) == 1)) and (
+                    not known or story_day(destruction) < story_day(item)
+                ):
+                    destroyed.pop(prior.scope)
                 continue
-            if item["state"] != "intact" or not destruction:
+            if item["state"] != "intact":
                 continue
             first, last = story_day(destruction), story_day(item)
             if not known and first is not None and last is not None:
                 continue
             before, after = sequence[destruction["id"]], sequence[item["id"]]
-            if any(story_day(r) is None and before < sequence[r["id"]] < after for r in repairs):
+
+            pair_scope = scope if same_scope else None
+            possible_repairs = applicable(repairs, pair_scope)
+            if any(
+                story_day(r) is None and before < sequence[r["id"]] < after
+                for r in possible_repairs
+            ):
                 continue
-            alternatives = [
-                *uncertain,
-                *relevant,
-                *(r for r in repairs if story_day(r) in {None, first, last}),
-            ]
             ordered = known and first < last
-            unique = any("唯一" in e["quote"] for e in evidence([item, destruction]))
+            alternatives = [
+                *applicable(uncertain, pair_scope),
+                *relevant,
+                # A dated repair with an unresolved owner could explain the
+                # discrepancy even when it cannot clear a particular chain.
+                *(
+                    r
+                    for r in possible_repairs
+                    if (day := story_day(r)) in {None, first, last}
+                    or (ordered and first < day < last)
+                ),
+            ]
+            unique = same_scope and (prior.unique or current.unique)
             confirmed = ordered and unique and not alternatives
             description = (
                 f"按故事日，第 {first} 天写毁坏，第 {last} 天写完好。"

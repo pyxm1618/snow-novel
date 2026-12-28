@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { effectiveStandard, intentSchema, standardChange } from "./standards";
 import { evidenceSchema } from "./api";
 import type { Selection } from "./text";
 const str = z.string(),
@@ -145,7 +146,10 @@ const settings = z.object({
   goal: str,
   goal_source: z.enum(["book", "override", "cleared", "feedback"]),
   criteria: str.array(),
-  criteria_source: z.enum(["book", "override", "cleared"]),
+  criteria_source: z.enum(["book", "character", "override", "cleared"]),
+  standards: effectiveStandard.array().optional(),
+  changes: standardChange.array().optional(),
+  intent: intentSchema.nullish(),
 });
 const checks = z.array(
   z.object({
@@ -280,6 +284,7 @@ export type Finding = z.infer<typeof finding>;
 export type ReviewStart = {
   scope: keyof typeof scopes;
   subject?: string;
+  person?: import("./standards").PersonRef;
   selection?: Selection;
 };
 export type Send = (action: string, body: object) => void;

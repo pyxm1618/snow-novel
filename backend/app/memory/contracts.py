@@ -77,7 +77,17 @@ class Patch(Edit):
         "thread_event",
     ]
     action: Literal[
-        "edit", "create", "merge", "split", "follow", "open", "restore", "defer", "partial", "paid"
+        "edit",
+        "create",
+        "merge",
+        "split",
+        "follow",
+        "open",
+        "restore",
+        "defer",
+        "partial",
+        "paid",
+        "dismiss",
     ]
     id: UUID | None = None
     title: Title | None = None

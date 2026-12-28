@@ -51,20 +51,20 @@ REPORT = re.compile(
     r"谎称|骗称|假称|声称|宣称|自称|撒谎|说谎|谎报|谣传|误传|道听途说|听闻|传闻|谣言|流言|传言|传说|风传|相传|据[说传称闻]|听说|编造|捏造|造谣|诬称|假话|谎话|谎言|杜撰|瞎编|无稽之谈"
 )
 BACK_REFERENCE = (
-    r"^[\s”’」』]*(?:这|那|以上|上述|前述|刚才|先前|前面|方才)"
-    r"(?:一切|些话|番话|段话|句话|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|的说法|所言|故事|消息)?"
+    r"^[\s”’」』]*(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上)"
+    r"(?:一切|些话|番话|段话|一?句话?|的话|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|的说法|所言|故事|消息)?"
 )
 RETRACTION = re.compile(
     BACK_REFERENCE
     + r"(?=只|全|均|都|不过|却|已|根本|是|纯|其实|并|完全|原来|乃|系|由|被|确|实|绝|决|非|不|未|从未|没有)"
-    r"(?P<lead>[^，,。！？；;!?\n]{0,64}?)(?:不是事实|并非事实|谎|造谣|假话|失实|假消息|假的|捏造|杜撰|编造|瞎编|虚构|不实|不属实|否认|辟谣|无稽)"
+    r"(?P<lead>[^，,。！？；;!?\n]{0,64}?)(?:(?:不是|并非|非)(?:事实|真话|真的)|不真(?:实)?|谎|造谣|假话|失实|假消息|假的|捏造|杜撰|编造|瞎编|虚构|不实|不属实|否认|辟谣|无稽)"
 )
 QUALIFICATION = re.compile(
     BACK_REFERENCE + r"(?:全|都|也|仅|只|不过|还|仍|其实|纯|仅仅){0,4}(?:是|属)"
     r"(?:一种|一个|一则|一句|一番|一场)?(?:[^，,。！？；;!?\n]{1,8}的)?"
     r"(?:(?P<hypothesis>猜想|猜测|推测|揣测|假设|设想)|(?P<claim>传言|传闻|流言|谣传|谣言))"
 )
-DENIED_PREDICATE = re.compile(r"非(?!常)|不是|不曾|没有|未|不属|算不上")
+DENIED_PREDICATE = re.compile(r"非(?!常)|不是|不曾|没有|未|不属|算不上|绝不")
 SPEECH = re.compile(REPORT.pattern + r"|说[道：:“过]|称[道：:“]|以为|“|「")
 MODAL = re.compile(
     r"未曾|不曾|没有|并非|没能|并未|尚未|不是|从未|绝非|没被|若是|假如|如果|似乎|可能|或许|也许|仿佛|打算"
@@ -108,13 +108,30 @@ NEGATION = re.compile(
 CONJECTURE = re.compile(r"假设|倘若|若由|或许|猜想|推测|假定|要是|说不定|也许|怀疑|似乎|[?？]")
 CONDITION = re.compile(r"假使|倘使|一旦|只要|除非|倘能|猜测|设想")
 OBJECT_HYPOTHESIS = re.compile(r"假如|如果|若是|是否|究竟|难道|莫非|[吗么呢][。！!\s”」]*$")
-OBJECT_DENIAL = re.compile(r"是假的|属虚构|失实|被推翻|遭驳斥|并不成立|毫无依据")
+RECOVERY = re.compile(r"修复|修好|粘好|重铸|复原|恢复原状")
+STATE_CHANGE = (
+    r"摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|完好无损|完好如初|完整无缺|"
+    rf"完好|无损|完整|{RECOVERY.pattern}"
+)
+OBJECT_DENIAL = re.compile(
+    r"是假的|属虚构|失实|被推翻|遭驳斥|并不成立|毫无依据"
+    rf"|(?:没|未|不)(?:被)?(?:{STATE_CHANGE}|唯一)"
+)
 POSSIBLE_COPY = re.compile(r"仿制|复制|赝品|假货|另一|替身")
 OBJECT = re.compile(
-    r"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来)([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并没有|一直){0,4}(摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|完好无损|完好如初|完整无缺|完好|无损|完整|修复|修好|粘好|重铸|复原|恢复原状|位于|放在|藏在|落在|留在|归于|属于)"
+    r"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来)([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
+    rf"({STATE_CHANGE}|位于|放在|藏在|落在|留在|归于|属于)"
+)
+# A temporal clause or a predicate without a subject is not a noun.
+IMPLICIT_RECOVERY = re.compile(
+    r"(?:[\u3400-\u9fff0-9]{1,10}(?:时候|之际|以后|之后|之时|时|后))?"
+    r"(?:便|就|才)?(?:将|会|能|可|又|已|已经|可以|将会)?(?:自动|自行)?"
 )
 DESTRUCTION = re.compile(
-    r"(?:摔碎|击碎|砸碎|烧毁|毁掉|焚毁|销毁)(?:了)?(?:那|这|一)?(?:枚|块|柄|只|张|个|件)?([\u3400-\u9fff]{2,6})(?=[，。！？；\s]|$)"
+    r"(?<!被)(?:摔碎|击碎|砸碎|烧毁|毁掉|焚毁|销毁)了?+"
+    r"(?![在于成为的后]|[一二三四五六七八九十两几数0-9]+[次遍下片半])"
+    r"(?:[\u3400-\u9fff]{0,8}?唯一的?)?(?:那|这|一)?(?:枚|块|柄|只|张|个|件)?"
+    r"([\u3400-\u9fff]{2,6})(?=[，。！？；\s]|$)"
 )
 RULE = re.compile(
     r"不得|禁止|严禁|只有.+才|凡是|必须|除非|例外|可以免|方可|否则|期限|时辰内|日内|天内|规定|规矩|约定|暗号|意味着|表示撤"
@@ -172,6 +189,10 @@ def object_assertion(text):
 
 def object_modality(text):
     # A question about a rumour or a denial does not establish either one.
+    if re.search(
+        rf"(?:会|可以|能|想要?|试图|准备|险些|差一点|差点)(?:自动|自行)?(?:{STATE_CHANGE})", text
+    ):
+        return "hypothesis"
     if any(p.search(text) for p in (CONJECTURE, CONDITION, OBJECT_HYPOTHESIS)):
         return "hypothesis"
     if NEGATION.search(text) or OBJECT_DENIAL.search(text):
@@ -186,7 +207,7 @@ def object_modality(text):
 def needs_frame(row):
     """A short display context need not reach the start of the assertion."""
     if row["kind"] == "object":
-        return "sentence_suffix" not in row
+        return "retraction_checked" not in row
     if row["kind"] != "knowledge" or "sentence_prefix" in row:
         return False
     e = row["evidence"][0]
@@ -232,6 +253,8 @@ def complete_frame(row, chapter):
     row["sentence_prefix"] = parts[-1] if not start or len(parts) > 1 else None
     if row["kind"] != "object":
         return
+    # Recheck older framed batches, including references in the next paragraph.
+    row["retraction_checked"] = True
     # Local evidence is normally a whole sentence. A model may cite just
     # its predicate, so first recover the end of that same assertion.
     text = para["text"]
@@ -292,6 +315,43 @@ def reception_clauses(text):
         start = boundary.end()
     if start < len(text):
         yield start, len(text)
+
+
+def object_cues(text):
+    # A transitive destruction verb points at its following noun, not the actor.
+    targets = {m.start(): m[1] for m in DESTRUCTION.finditer(text)}
+    objects = [
+        (m[1], m[2])
+        for m in OBJECT.finditer(text)
+        if m.start(2) not in targets
+        and not (
+            RECOVERY.fullmatch(m[2]) and IMPLICIT_RECOVERY.fullmatch(text[m.start(1) : m.start(2)])
+        )
+    ]
+    objects.extend((name, "毁坏") for name in targets.values())
+    for raw, verb in objects:
+        name = re.split(r"将|把|那|这|枚|块|只|张|唯一|柄|件|的|个|一(?:面|盏|方|口|本)", raw)[-1]
+        if len(name) < 2 or SKIP.match(name):
+            continue
+        state = (
+            "intact"
+            if re.search("完好|无损|完整", verb)
+            else "restored"
+            if RECOVERY.fullmatch(verb)
+            else "located"
+            if re.search("在|位于|归于|属于", verb)
+            else "destroyed"
+        )
+        assertion = object_assertion(text)
+        modality = object_modality(assertion) or (
+            "uncertain" if POSSIBLE_COPY.search(assertion) else "fact"
+        )
+        yield {
+            "kind": "object",
+            "name": name,
+            "state": state,
+            "modality": modality,
+        }
 
 
 def cues(text):
@@ -367,31 +427,7 @@ def cues(text):
                 "state": state,
                 "channel": method,
             }
-    objects = [(m[1], m[2]) for m in OBJECT.finditer(text)]
-    objects.extend((x[1], "毁坏") for x in DESTRUCTION.finditer(text))
-    for raw, verb in objects:
-        name = re.split(r"将|把|那|这|枚|块|只|张|唯一|柄|件|的|个", raw)[-1]
-        if len(name) < 2 or SKIP.match(name):
-            continue
-        state = (
-            "intact"
-            if re.search("完好|无损|完整", verb)
-            else "restored"
-            if re.search("修|粘好|重铸|复原|恢复", verb)
-            else "located"
-            if re.search("在|位于|归于|属于", verb)
-            else "destroyed"
-        )
-        assertion = object_assertion(text)
-        modality = object_modality(assertion) or (
-            "uncertain" if POSSIBLE_COPY.search(assertion) else "fact"
-        )
-        yield {
-            "kind": "object",
-            "name": name,
-            "state": state,
-            "modality": modality,
-        }
+    yield from object_cues(text)
     for transfer in TRANSFER.finditer(text):
         giver, count, name, owner = transfer.groups()
         quantity = day_number("第" + count + "天") if count else None
