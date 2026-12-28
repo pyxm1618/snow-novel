@@ -1,0 +1,167 @@
+"""A second editor sees neutral questions, never a first editor's answer."""
+
+from .policy import ModelFailure
+
+
+def coordinates(e):
+    return {k: e[k] for k in ("chapter_id", "version", "paragraph_id", "start", "end")}
+
+
+def proposition(fact):
+    # A proposition does not include whether it held or which sentence proved it.
+    return {k: fact[k] for k in ("subject", "predicate", "object", "time", "channel")}
+
+
+def blind_focus(report, target):
+    named_grade = "finding_ids" in target
+    ids = set(target["finding_ids"] if named_grade else [target["id"]])
+    questions = []
+    origins = []
+    for item in report["findings"]:
+        if item["id"] not in ids:
+            continue
+        basis = report.get("basis", {}).get(item["id"])
+        if not basis or item["route"] != target["route"]:
+            continue
+        origins.append(item["id"])
+        questions.append(
+            {
+                "dimension": item["dimension"],
+                "perspective": basis["perspective"],
+                "extent": basis["extent"],
+                "objects": [proposition(f) for f in basis["facts"]],
+                "anchors": [coordinates(e) for e in item["evidence"]],
+                "cut": basis.get("cut"),
+            }
+        )
+    grades = [
+        a
+        for a in report["assessments"]
+        if a["route"] == target["route"]
+        and (a["id"] == target["id"] if named_grade else target["id"] in a["finding_ids"])
+    ]
+    return {
+        "perspective": target["route"],
+        "dimensions": [a["dimension"] for a in grades],
+        "named_grade": named_grade,
+        "questions": questions,
+        "count": len(ids),
+        "origins": origins,
+    }
+
+
+def neutral_questions(focus, scope, request):
+    if not focus["questions"] or len(focus["questions"]) != focus["count"]:
+        raise ModelFailure("另审缺少可核对的原题对象或证据锚点，原判保留")
+    refs = {(r.chapter_id, r.version, r.paragraph_id): r for r in scope.context}
+    tasks = []
+    for item in focus["questions"]:
+        ranges = []
+        for anchor in item["anchors"]:
+            row = refs.get((anchor["chapter_id"], anchor["version"], anchor["paragraph_id"]))
+            if not row or anchor["start"] < row.start or anchor["end"] > row.end:
+                raise ModelFailure("另审原题已越过可查范围，原判保留")
+            ranges.append({"ref": row.ref, "start": anchor["start"], "end": anchor["end"]})
+        tasks.append({**item, "anchors": ranges})
+    return {
+        "route": focus["perspective"],
+        "dimensions": focus["dimensions"],
+        "scope": request.scope,
+        "context": request.context,
+        "questions": tasks,
+        "end": {"ref": scope.target[-1].ref, "offset": scope.target[-1].end},
+    }
+
+
+def overlaps(a, b):
+    return (
+        all(a[k] == b[k] for k in ("chapter_id", "version", "paragraph_id"))
+        and a["start"] < b["end"]
+        and b["start"] < a["end"]
+    )
+
+
+def answers(question, opinion, basis):
+    if basis["perspective"] != question["perspective"] or basis["extent"] != question["extent"]:
+        return False
+    if question["cut"] != basis.get("cut"):
+        return False
+    if question["dimension"] != opinion["dimension"]:
+        return False
+    objects = [proposition(f) for f in basis["facts"]]
+    if question["objects"]:
+        # The same event may be disproved by testimony in a different paragraph.
+        return all(key in objects for key in question["objects"])
+    return any(overlaps(a, e) for a in question["anchors"] for e in opinion["evidence"])
+
+
+def verify_submission(focus, report):
+    if report["gaps"] or not report["first_screen"]:
+        raise ModelFailure(
+            "另审未完成，保留原判。" + "。".join(report["gaps"] or ["缺少已核实判断"])
+        )
+    matched = {}
+    for origin, question in zip(focus["origins"], focus["questions"], strict=True):
+        matches = {
+            op["id"]
+            for op in report["findings"]
+            if op["status"] == "verified" and answers(question, op, report["basis"][op["id"]])
+        }
+        if not matches:
+            raise ModelFailure("另审没有核实原题的对象、视角、时间与维度，原判保留")
+        if focus["named_grade"] and not any(
+            a["dimension"] in focus["dimensions"]
+            and a["score"] is not None
+            and matches.intersection(a["finding_ids"])
+            for a in report["assessments"]
+        ):
+            raise ModelFailure("另审未提交所问评分的同题依据，原判保留")
+        # Only the citations backing the matching facts are transferable.
+        citations = []
+        for op in report["findings"]:
+            if op["id"] not in matches:
+                continue
+            facts = report["basis"][op["id"]]["facts"]
+            for index, ref in enumerate(op["evidence"]):
+                original_facts = [
+                    n
+                    for n, key in enumerate(question["objects"])
+                    if any(proposition(f) == key and f["source"] == index for f in facts)
+                ]
+                if question["objects"]:
+                    if not original_facts:
+                        continue
+                elif not any(overlaps(a, ref) for a in question["anchors"]):
+                    continue
+                citations.append({"source": op["id"], "evidence": ref, "facts": original_facts})
+        if not citations:
+            raise ModelFailure("另审原题没有可追溯的同题引文，原判保留")
+        matched[origin] = citations
+    return matched
+
+
+def words_in_interval(reference, start, end):
+    """Compare the omitted interval only. A punctuation edit belongs to another version."""
+    from unicodedata import category
+
+    text = reference["quote"][start - reference["start"] : end - reference["start"]]
+    return any(not c.isspace() and not category(c).startswith("P") for c in text)
+
+
+def same_passage(a, b):
+    if not overlaps(a, b):
+        return False
+    if (a["start"], a["end"]) == (b["start"], b["end"]):
+        return True
+    return words_in_interval(a, max(a["start"], b["start"]), min(a["end"], b["end"]))
+
+
+def additional_text(reference, known):
+    """Remove all already cited ranges before testing for newly supplied content."""
+    cursor = reference["start"]
+    ranges = sorted((item["start"], item["end"]) for item in known if overlaps(item, reference))
+    for left, right in ranges:
+        if cursor < left and words_in_interval(reference, cursor, left):
+            return True
+        cursor = max(cursor, right)
+    return cursor < reference["end"] and words_in_interval(reference, cursor, reference["end"])

@@ -1,0 +1,216 @@
+"""Qualify assertions on replay, including immutable observations from earlier readers."""
+
+import re
+
+from .local import (
+    BOUNDARY,
+    CHANNEL,
+    DECIDE,
+    EXECUTE,
+    MODAL,
+    REPORT,
+    RETRACTION,
+    SPEECH,
+    reception_clauses,
+)
+
+NEGATION = re.compile(
+    r"否认|辟谣|并非|压根[没不]|从来[没不]|并[不没]|并未|不是|从未|从不|没有|未曾|不曾|绝非|非由|毫无根据|不属实|纯属虚构"
+    r"|(?:没|未|不|非)(?:由|曾|能|是|亲自|曾经|真正)?(?:"
+    + DECIDE.pattern
+    + "|"
+    + EXECUTE.pattern
+    + ")"
+)
+CONJECTURE = re.compile(r"假设|倘若|若由|或许|猜想|推测|假定|要是|说不定|也许|怀疑|似乎|[?？]")
+CONDITION = re.compile(r"假使|倘使|一旦|只要|除非|倘能|猜测|设想")
+LOCAL_NEGATIVE = re.compile(
+    r"(?:并不|并未|没有|没|不曾|从未|尚未|未曾|未|不再|不)(?:亲眼|亲耳)?"
+    r"(?=听|读|看见|看到|收到|知道|相信|认定|目睹|得知|察觉)"
+)
+PERCEIVED = {"read", "heard", "witnessed", "believed", "misbelief", "guess", "corrected", "knows"}
+
+
+def framing(evidence, source):
+    """Recover the local reporting clause around a short quote, never the next sentence."""
+    quote = evidence["quote"]
+    context = evidence.get("context") or quote
+    left = min(evidence["start"], 100 if source == "model" else 60)
+    if not context.startswith(quote, left):
+        # A model window can start partway through the paragraph.
+        left = context.find(quote)
+        if left < 0 or context.find(quote, left + 1) >= 0:
+            return "", quote, ""
+    before = BOUNDARY.split(context[:left])[-1]
+    after = BOUNDARY.split(context[left + len(quote) :], 1)[0]
+    return before, quote, after
+
+
+def retracted(row):
+    if row.get("retracted"):
+        return True
+    # Existing immutable batches and short model quotes have a bounded
+    # original context. A new, unrelated sentence does not cancel an event.
+    e = row["evidence"][0]
+    context = e.get("context", "")
+    quote = e["quote"]
+    left = min(e["start"], 100 if row["source"] == "model" else 60)
+    if not context.startswith(quote, left):
+        return False
+    tail = context[left + len(quote) :]
+    if not BOUNDARY.search(quote):
+        end = BOUNDARY.search(tail)
+        if not end:
+            return False
+        tail = tail[end.end() :]
+    return bool(RETRACTION.match(tail))
+
+
+def decision_status(text):
+    if NEGATION.search(text):
+        return "negated", "原句含否定，未据此认定决定者或执行者。"
+    predicate = DECIDE.search(text) or EXECUTE.search(text)
+    lead = text[: predicate.start()] if predicate else text
+    if SPEECH.search(text) or re.search("说|转述|称是|告诉|断言|据报|冒称|回忆|记得|想起", lead):
+        return "claim", "原句含传闻或说法，尚不能证明本人作出了选择。"
+    if (
+        MODAL.search(text)
+        or CONJECTURE.search(text)
+        or re.search(r"(?:要求|打算让|请|希望|想让).{1,6}(?:" + DECIDE.pattern + ")", text)
+    ):
+        return "hypothesis", "原句涉及假设、意图或疑问，实际选择待核。"
+    return None
+
+
+def qualify_choice(row):
+    status = None
+    for e in row["evidence"]:
+        text = e["quote"] if row["source"] == "local" else "".join(framing(e, row["source"]))
+        if status := decision_status(text):
+            break
+    if retracted(row):
+        status = "negated", "紧随原句的更正指向前述说法，实际决定者待核。"
+    if not status:
+        modality = row.get("modality", "uncertain" if row["source"] == "model" else "fact")
+        if modality != "fact" or row.get("state") in {"uncertain", "mention", "claim", "negated"}:
+            status = (
+                modality if modality != "fact" else "uncertain",
+                "现有依据不足以确认实际选择。",
+            )
+        else:
+            return row
+    # Preserve the scene, candidate participants and verbatim evidence for
+    # inspection. Only the attribution of a real decision is withdrawn.
+    people = list(dict.fromkeys([*row.get("people", []), row.get("decider"), row.get("executor")]))
+    return dict(
+        row,
+        state="mention" if status[0] == "claim" else "uncertain",
+        modality=status[0],
+        reason=status[1],
+        people=[p for p in people if p],
+        decider="",
+        executor="",
+        summary=row["evidence"][0]["quote"],
+    )
+
+
+def qualify_knowledge(row):
+    if row.get("state") not in PERCEIVED:
+        return row
+    before, quote, after = framing(row["evidence"][0], row["source"])
+    before = row.get("sentence_prefix", before)
+    if before is None:
+        return dict(row, state="uncertain", reason="缺少完整句首，无法判断这句话的适用条件。")
+    subject = row["subject"]
+    # Old local indexes and model excerpts can span two different recipients.
+    # Only a contiguous, uniquely attributable clause can reach the role.
+    clauses = list(reception_clauses(quote))
+    if len(clauses) > 1:
+        matches = [(l, r) for l, r in clauses if subject in quote[l:r]]
+        if len(matches) != 1:
+            return dict(row, state="uncertain", reason="复句中无法确定消息的持有者。")
+        left, right = matches[0]
+        before += quote[:left]
+        quote = quote[left:right]
+        e = row["evidence"][0]
+        witness = dict(e, start=e["start"] + left, end=e["start"] + right, quote=quote)
+        row = dict(row, evidence=[witness, *row["evidence"][1:]], summary=quote)
+    if before.endswith(("而", "但", "却", "然而", "但是", "同时", "随后", "，", ",", "并且")):
+        # A preceding recipient may have missed a message independently.
+        # Remove only that local negation, never a reporting or conditional
+        # frame governing all the recipients in the same sentence.
+        before = LOCAL_NEGATIVE.sub("", before)
+    location = quote.find(subject)
+    start = location + len(subject) if location != -1 else 0
+    verb = CHANNEL.search(quote, start)
+    prefix = before + quote[: verb.start() if verb else start]
+    if verb and verb.lastgroup == "withdrawn":
+        return dict(row, state="withdrawn", channel=verb[0], reason="原文写明信念已改变。")
+    # The contents may themselves describe a rumour or an untrue belief.
+    # Check the asserted reception, not whether the contents are true.
+    if (
+        retracted(row)
+        or SPEECH.search(prefix)
+        or NEGATION.search(prefix)
+        or MODAL.search(prefix)
+        or CONJECTURE.search(prefix)
+        or CONDITION.search(prefix)
+        or re.search("纯属|只是|全是|谣言|谎言|流言|讹传", after)
+        and REPORT.search(after)
+        or re.search("遭否认|被否认|不属实|是假的", after)
+        or prefix.endswith(("不", "未", "没", "不再", "不曾", "不肯", "拒绝"))
+        or (verb and verb.lastgroup not in PERCEIVED)
+        or row.get("modality") in {"negated", "hypothesis", "claim"}
+    ):
+        return dict(row, state="uncertain", reason="获知这一说法的渠道或真实性待核。")
+    return row
+
+
+def qualify_object(row):
+    before, quote, after = framing(row["evidence"][0], row["source"])
+    before = row.get("sentence_prefix", before)
+    after = row.get("sentence_suffix", after)
+    if retracted(row):
+        reason = "后续原文明示撤回这条说法，物件状态仍待核。"
+        modality = "negated"
+    elif before is None or after is None:
+        reason = "引文缺少完整语境，暂不能确认物件状态。"
+        modality = "uncertain"
+    elif row["source"] == "model" and any(
+        pattern.search(before + quote + after) for pattern in (SPEECH, NEGATION, MODAL, CONDITION)
+    ):
+        reason = "原句有转述、否定或条件，暂不能确认物件状态。"
+        modality = "uncertain"
+    else:
+        return row
+    return dict(row, modality=modality, state="待核", reason=reason, summary=quote)
+
+
+def qualify(row):
+    if row["kind"] == "choice":
+        return qualify_choice(row)
+    if row["kind"] == "knowledge":
+        return qualify_knowledge(row)
+    if row["kind"] == "object":
+        return qualify_object(row)
+    if row["kind"] == "thread" and row.get("state") in {"pause", "action"}:
+        text = "".join(framing(row["evidence"][0], row["source"]))
+        if (
+            retracted(row)
+            or REPORT.search(text)
+            or MODAL.search(text)
+            or NEGATION.search(text)
+            or re.search(r"(?:未|不再|不|没)(?:恢复|重启|继续|暂停|开始|暂缓)", text)
+            or row.get("modality") in {"claim", "negated", "hypothesis"}
+        ):
+            return dict(row, state="mention", reason="只定位到说法，暂停或推进尚未证实。")
+    if (
+        row["kind"] == "alias"
+        and row.get("state") == "explicit"
+        and (
+            retracted(row)
+            or any(REPORT.search("".join(framing(e, row["source"]))) for e in row["evidence"])
+        )
+    ):
+        return dict(row, state="candidate")
+    return row

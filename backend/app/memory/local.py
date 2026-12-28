@@ -1,0 +1,475 @@
+"""Conservative, free candidates. Ambiguous prose is left for a licensed close reading."""
+
+import re
+from uuid import UUID
+
+from app.editorial.policy import digest
+
+from .store import Extraction
+
+
+def anchor(chapter, para, start, end, *, context=True):
+    text = para["text"]
+    if not 0 <= start < end <= len(text):
+        raise ValueError("引文不在已读段落内")
+    return {
+        "chapter_id": chapter["id"],
+        "version": chapter["version"],
+        "paragraph_id": para["id"],
+        "start": start,
+        "end": end,
+        "quote": text[start:end],
+        "context": text[max(0, start - 60) : end + 60] if context else "",
+    }
+
+
+# These are cues for candidate spans, never a dictionary of characters from a manuscript.
+NAME = r"[\u3400-\u9fff·]{2,4}?"
+LEAD = r"(?:^|[，,；。！？：:、“”\s])(?:后来|原来|当时|其实|此时|于是|随后|直到|那天|当天|只见|却见|据说|据传|传言|传闻)?"
+PERSON = re.compile(
+    LEAD
+    + rf"(?P<name>{NAME})(?=(?:曾|又|已|才|也|仍|却|还|终于|从未|没有|不再|并不|并未|不曾|未曾|不|没|未|私下|当众|亲自|亲耳|亲眼|当面|忽然|故意|悄悄)*+"
+    r"(?:决定|定计|下令|拍板|负责|执行|出手|选择|提出|拒绝|答应|喊|说|告诉|听|看见|看到|目睹|瞥见|看着|相信|深信|确信|误信|误以为|知道|得知|认出|发现|问|答道|低声|递|端|接过|拉住|跑|走|站|坐|转身|回到|写信|读|收到|收信|撒谎|谎称|骗称|声称|假称|宣称|自称|以为|信任|怀疑|提防|欺骗|摇头|点头|解释|回忆|想起|对|向|把|将|从|拿|取|笑|哭|推|敲|想要|发誓|立誓|打算|望|抬|叫|本名|又名|原名|别名|绰号|化名|就是))"
+)
+SKIP = re.compile(
+    r"^(?:他|她|我|你|谁|有人|大家|众人|他们|这里|如今|那时|第二|第[一二三四五六七八九十]+|这时|那天|今日|昨日|不会|没有|不是|然而|可是|如果|只要|原来|其实|[一二三四五六七八九十]+天)"
+)
+ALIAS = re.compile(
+    LEAD
+    + rf"({NAME})[，, ]?(?:的)?(本名|原名|真名|化名|又名|别名|绰号|人称|也叫|又称|就是)(?:叫|是|为)?[“「]?({NAME})(?=[”」，、。！？；\s]|$)"
+)
+MENTION = re.compile(rf"(?:提到|谈起|说起|想起|回忆起|听说|提起|记得)({NAME})(?=[，。！？、；]|$)")
+RELATION = re.compile(
+    LEAD
+    + rf"({NAME})(?:对|向)?(当众|公开|私下|暗中|表面上)?(?:仍然|开始|转而|不再|终于|依旧|仍|却|又)?(信任|相信|怀疑|提防|戒备|背叛|喜欢|爱慕|讨厌|保护|依赖|畏惧|追随|欺骗|原谅|憎恨|疏远)({NAME})(?=[，。！？；的\s]|$)"
+)
+DAY = re.compile(
+    r"第([0-9一二三四五六七八九十百零两]+)(?:天|日)|初[一二三四五六七八九十]|[零一二三四五六七八九十百两0-9]+(?:年|月|天|日|时辰)(?:前|后)?|次日|昨日|当天|当晚|此后|从前"
+)
+RECALL = re.compile(r"回忆|想起|当初|当年|记得|忆起|那时|曾经|昔日|往日")
+REPORT = re.compile(
+    r"谎称|骗称|假称|声称|宣称|自称|撒谎|说谎|谎报|谣传|误传|道听途说|听闻|传闻|谣言|流言|传言|传说|风传|相传|据[说传称闻]|听说|编造|捏造|造谣|诬称|假话|谎话|谎言|杜撰|瞎编|无稽之谈"
+)
+RETRACTION = re.compile(
+    r"^[\s”’」』]*(?:这|那|以上|上述|前述|刚才|先前|前面|方才)"
+    r"(?:一切|些话|番话|段话|句话|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|的说法|所言|故事|消息)?"
+    r"(?:只|全|均|都|不过|却|已|根本|是|纯|其实|并|完全|原来|乃|系|由|被|确|实)"
+    r"[^。！？；\n]{0,64}(?:谎|造谣|假话|失实|假消息|假的|捏造|杜撰|编造|瞎编|虚构|不实|不属实|否认|辟谣|无稽)"
+)
+SPEECH = re.compile(REPORT.pattern + r"|说[道：:“过]|称[道：:“]|以为|“|「")
+MODAL = re.compile(
+    r"未曾|不曾|没有|并非|没能|并未|尚未|不是|从未|绝非|没被|若是|假如|如果|似乎|可能|或许|也许|仿佛|打算"
+)
+CHANNELS = (
+    (
+        "missed",
+        r"(?:没有|没|不曾|并未|从未|未曾|未)(?:听清|听见|听到|听|看见|看到|收到|读到|读)|听不见|不知道|不知情|退信|退回",
+    ),
+    ("probe", r"试探|套话"),
+    ("lie", r"骗称|谎称|撒谎|故意说谎|假称"),
+    ("misbelief", r"误以为|误信|误认|错以为"),
+    ("forgotten", r"遗忘|忘记|忘了"),
+    ("corrected", r"才明白|这才知道|终于明白|得知真相|纠正"),
+    ("guess", r"猜想|怀疑|推测|猜测|以为"),
+    ("withdrawn", r"不再(?:深信|相信|认定|确信)"),
+    ("believed", r"深信|相信|认定|确信"),
+    ("read", r"读到|读完|读了|看完了信|拆信读"),
+    ("heard", r"听见|听到|听清|听说|获悉|得知"),
+    ("witnessed", r"亲眼(?:看见|看到)?|看见|看到|目睹|见到|瞥见"),
+    ("received", r"收到|接到|接过"),
+    ("sent", r"发出|寄出|派人传|送出|写信"),
+    ("claim", r"说|声称|告诉|宣称|自称"),
+    ("knows", r"知道|明白"),
+)
+CHANNEL = re.compile("|".join(f"(?P<{state}>{pattern})" for state, pattern in CHANNELS))
+CLAUSE_BREAK = re.compile(
+    r"[，,；;。！？!?]|然而|可是|但是|却|但|而且|而|只是|同时|随后|另外|殊不知|其实|实际上|背地里"
+    r"|(?:并且|并|也|又|还)(?=.{0,6}(?:听|看见|看到|知道|读到|相信|收到))"
+)
+DECIDE = re.compile(r"定计|决定|拍板|下令|作主|选择|提出方案|做主|定下|拿主意|出的主意|制定计划")
+EXECUTE = re.compile(r"出手|动手|执行|照办|照做|实施|出面|领命|遵命")
+OBJECT = re.compile(
+    r"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来)([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并没有|一直){0,4}(摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|完好无损|完好如初|完整无缺|完好|无损|完整|修复|修好|粘好|重铸|复原|恢复原状|位于|放在|藏在|落在|留在|归于|属于)"
+)
+DESTRUCTION = re.compile(
+    r"(?:摔碎|击碎|砸碎|烧毁|毁掉|焚毁|销毁)(?:了)?(?:那|这|一)?(?:枚|块|柄|只|张|个|件)?([\u3400-\u9fff]{2,6})(?=[，。！？；\s]|$)"
+)
+RULE = re.compile(
+    r"不得|禁止|严禁|只有.+才|凡是|必须|除非|例外|可以免|方可|否则|期限|时辰内|日内|天内|规定|规矩|约定|暗号|意味着|表示撤"
+)
+COMMIT = re.compile(
+    r"(发誓|立誓|誓要|誓言|决心|决意|一定要|必须要|目标是|要去|想要|打算|承诺|答应|约定|再提起|又提起|再次提起|提到|谈起|提及|说起|提起|重提|暂缓|暂停|搁置|终于完成|完成了|实现了|开始|恢复|重启|重新启动|继续推进|继续)([^，,。！？；：”\s]{2,30})"
+)
+HOOK = re.compile(
+    r"究竟|到底是|为何|为什么|谁是|是谁|何时|总有一天|早晚会|迟早会|答应|发誓|约定|保证|承诺|留下线索|伏笔|谜团|身份不明|下落不明|尚未揭晓|真相大白|兑现了"
+)
+COST = re.compile(r"代价|失去|牺牲|放弃|承担|受伤|赔上|付出|耗尽|冒险")
+RECIPIENT = re.compile(
+    rf"(?:向|对)({NAME})(?=行礼|说|问|喊|道谢|奉茶|鞠躬|递)|(?:递给|交给|端给|送给)({NAME})(?=[，。！？；]|$)"
+)
+TRANSFER = re.compile(
+    LEAD
+    + rf"({NAME})(?:把|将)(?:那|这)?([零一二三四五六七八九十两0-9]+)?(?:把|枚|张|件|只|盏|块|包)?([\u3400-\u9fff]{{1,8}}?)(?:交给|递给|转交给|送给)({NAME})(?=[，。！？；]|$)"
+)
+ADDRESS = re.compile(
+    r"(?:称呼|唤|喊|叫|改口叫|称为)(?:了(?:声|一声)?|一声|他|她)?[“「]?([\u3400-\u9fff]{1,5})(?=[”」，。！？；]|$)"
+)
+CONTACT = re.compile(
+    r"当面|面对面|递给|交给|端给|奉茶|递茶|问道|答道|对话|交谈|道谢|鞠躬|向.+行礼|行礼|说[：道]"
+)
+SENTENCE = re.compile(r"[^。！？!?；;]{1,900}(?:[。！？!?；;]+[”」]?)?")
+BOUNDARY = re.compile(r"[。！？!?；;]")
+
+
+def needs_frame(row):
+    """A short display context need not reach the start of the assertion."""
+    if row["kind"] == "object":
+        return "sentence_suffix" not in row
+    if row["kind"] != "knowledge" or "sentence_prefix" in row:
+        return False
+    e = row["evidence"][0]
+    if not e.get("context"):
+        return e["start"] > 0
+    return e["start"] > 60 and not BOUNDARY.search(e["context"][:60])
+
+
+def attach_retraction(row, chapter, position, start):
+    """Only a visible, immediately following correction can retract this statement."""
+    paragraphs = chapter["paragraphs"]
+    if start == len(paragraphs[position]["text"]) and position + 1 < len(paragraphs):
+        position += 1
+        start = 0
+    para = paragraphs[position]
+    if RETRACTION.match(para["text"][start : start + 120]):
+        correction = SENTENCE.match(para["text"], start)
+        assert correction is not None
+        witness = anchor(chapter, para, start, correction.end())
+        existing = row.setdefault("counter", [])
+        if not any(
+            e["paragraph_id"] == para["id"] and e["start"] == start and e["end"] == correction.end()
+            for e in existing
+        ):
+            existing.append(witness)
+        row["retracted"] = True
+
+
+def complete_frame(row, chapter):
+    e = row["evidence"][0]
+    para = chapter["paragraphs"][row["position"]]
+    if para["id"] != e["paragraph_id"] or para["text"][e["start"] : e["end"]] != e["quote"]:
+        raise ValueError("整理引文与所属段落或版本不符")
+    # Do not reconstruct a frame from an arbitrary tail of a longer sentence.
+    start = max(0, e["start"] - 900)
+    prior = para["text"][start : e["start"]]
+    parts = BOUNDARY.split(prior)
+    row["sentence_prefix"] = parts[-1] if not start or len(parts) > 1 else None
+    if row["kind"] != "object":
+        return
+    # Local evidence is normally a whole sentence. A model may cite just
+    # its predicate, so first recover the end of that same assertion.
+    text = para["text"]
+    end = e["end"]
+    if not BOUNDARY.search(e["quote"]):
+        stop = BOUNDARY.search(text, end, end + 900)
+        if not stop and len(text) - end > 900:
+            row["sentence_suffix"] = None
+            return
+        end = stop.end() if stop else len(text)
+    row["sentence_suffix"] = text[e["end"] : end]
+    comma = max(text.rfind(mark, e["start"], end) for mark in "，,")
+    if comma >= e["start"] and RETRACTION.match(text[comma + 1 : end]):
+        attach_retraction(row, chapter, row["position"], comma + 1)
+    else:
+        attach_retraction(row, chapter, row["position"], end)
+
+
+def day_number(value):
+    match = re.fullmatch(r"第(.+?)[天日]", value)
+    if not match:
+        return None
+    token = match[1].replace("两", "二")
+    if token.isdecimal():
+        return int(token) if len(token) <= 8 else None
+    digits = "零一二三四五六七八九"
+    if not re.fullmatch(r"[一二三四五六七八九]?十?[一二三四五六七八九]?", token):
+        return None
+    if "十" in token:
+        left, right = token.split("十")
+        return digits.index(left or "一") * 10 + digits.index(right or "零")
+    return digits.index(token) if len(token) == 1 else None
+
+
+def names(text):
+    return list(
+        dict.fromkeys(m["name"] for m in PERSON.finditer(text) if not SKIP.match(m["name"]))
+    )
+
+
+def channel(text):
+    # The governing verb wins. A speaker saying they saw something establishes
+    # a claim, while hearing a claim establishes hearing it.
+    if found := CHANNEL.search(text):
+        return found.lastgroup, found[0]
+    return None
+
+
+def reception_clauses(text):
+    start = 0
+    for boundary in CLAUSE_BREAK.finditer(text):
+        if boundary[0] in {"并且", "并", "也", "又", "还", "却"} and not CHANNEL.search(
+            text, start, boundary.start()
+        ):
+            continue
+        if boundary.start() > start:
+            yield start, boundary.start()
+        start = boundary.end()
+    if start < len(text):
+        yield start, len(text)
+
+
+def cues(text):
+    """All cues refer to a single bounded original passage, with no inferred witnesses."""
+    people = names(text)
+    recall = bool(RECALL.search(text))
+    hypothetical = bool(MODAL.search(text))
+    voiced = bool(SPEECH.search(text))
+    mode = (
+        "recall"
+        if recall
+        else "uncertain"
+        if hypothetical
+        else "mention"
+        if voiced
+        else "appearance"
+    )
+    if alias := ALIAS.search(text):
+        left, marker, right = alias.groups()
+        object_name = re.match(r"^(?:这|那|一)?(?:枚|盏|只|辆|件|把|柄|张|块)(.+)$", left)
+        if object_name:
+            left = object_name[1]
+        if marker in {"原名", "本名", "真名"}:
+            left, right = right, left
+        if left != right and not SKIP.search(left) and not hypothetical:
+            yield {
+                "kind": "alias",
+                "name": left,
+                "target": right,
+                "category": "物件" if object_name else "人物",
+                "state": "candidate" if voiced or marker == "就是" else "explicit",
+            }
+    for name in people:
+        yield {"kind": "person", "name": name, "state": mode}
+    for mention in MENTION.finditer(text):
+        if len(mention[1]) <= 3 and not re.match(
+            "夺|寻|找|拿|前往|这|此|离开|自己|他|她|当时", mention[1]
+        ):
+            yield {"kind": "person", "name": mention[1], "state": "recall" if recall else "mention"}
+    for relation in RELATION.finditer(text):
+        who, access, label, other = relation.groups()
+        # Believing a proposition does not establish that its object is a person.
+        if label == "相信" and other not in people:
+            continue
+        if who != other and not SKIP.match(who) and not SKIP.match(other):
+            if "不再" in relation[0]:
+                label = "不再" + label
+            yield {
+                "kind": "relation",
+                "name": label,
+                "subject": who,
+                "target": other,
+                "visibility": access or "未明",
+                "state": mode,
+            }
+    for start, end in reception_clauses(text):
+        part = text[start:end]
+        part_names = names(part)
+        if not part_names:
+            continue
+        person = part_names[0]
+        if message := channel(part[part.index(person) + len(person) :]):
+            state, method = message
+            if state in {"heard", "read", "witnessed", "received", "knows"} and MODAL.search(
+                part[: part.index(method)]
+            ):
+                state = "uncertain"
+            yield {
+                "kind": "knowledge",
+                "clause": (start, end),
+                "name": person + "·" + method,
+                "subject": person,
+                "state": state,
+                "channel": method,
+            }
+    objects = [(m[1], m[2]) for m in OBJECT.finditer(text)]
+    objects.extend((x[1], "毁坏") for x in DESTRUCTION.finditer(text))
+    for raw, verb in objects:
+        name = re.split(r"将|把|那|这|枚|块|只|张|唯一|柄|件|的|个", raw)[-1]
+        if len(name) < 2 or SKIP.match(name):
+            continue
+        state = (
+            "intact"
+            if re.search("完好|无损|完整", verb)
+            else "restored"
+            if re.search("修|粘好|重铸|复原|恢复", verb)
+            else "located"
+            if re.search("在|位于|归于|属于", verb)
+            else "destroyed"
+        )
+        uncertain = (
+            voiced
+            or hypothetical
+            or recall
+            or bool(re.search("仿制|复制|赝品|假货|另一|替身", text))
+        )
+        yield {
+            "kind": "object",
+            "name": name,
+            "state": state,
+            "modality": "uncertain" if uncertain else "fact",
+        }
+    for transfer in TRANSFER.finditer(text):
+        giver, count, name, owner = transfer.groups()
+        quantity = day_number("第" + count + "天") if count else None
+        yield {
+            "kind": "object",
+            "name": name,
+            "owner": owner,
+            "before": giver,
+            "after": owner,
+            "people": [giver, owner],
+            "state": "transferred",
+            **({"quantity": quantity} if quantity is not None else {}),
+            "modality": "uncertain" if voiced or hypothetical or recall else "fact",
+        }
+    if RULE.search(text):
+        yield {
+            "kind": "rule",
+            "name": text[:42],
+            "state": "例外" if re.search("除非|例外|免除", text) else "待核规则",
+        }
+    goals = list(COMMIT.finditer(text))
+    for goal in goals:
+        verb, title = goal.groups()
+        state = (
+            "pause"
+            if verb in {"暂停", "搁置", "暂缓"}
+            else "mention"
+            if re.search("提|谈起|说起", verb)
+            else "payoff"
+            if re.search("完成|实现", verb)
+            else "action"
+            if verb in {"开始", "恢复", "重启", "重新启动", "继续推进", "继续"}
+            else "advance"
+        )
+        yield {
+            "kind": "thread",
+            "name": title,
+            "state": state,
+            "people": people,
+            "goal": title,
+            "category": "候选线",
+            **({"clause": goal.span()} if len(goals) > 1 else {}),
+        }
+    if HOOK.search(text):
+        yield {
+            "kind": "hook",
+            "name": text[:50],
+            "state": "planted" if "真相大白" not in text else "advanced",
+        }
+    decision = DECIDE.search(text)
+    execution = EXECUTE.search(text)
+    if decision or execution or COST.search(text) or CONTACT.search(text) or ADDRESS.search(text):
+
+        def actor(match):
+            if not match:
+                return ""
+            fragment = re.split(r"[，,；。！？：]", text[: match.start()])[-1]
+            direct = re.search(
+                r"(?:由|是|让|叫|请|^)([\u3400-\u9fff]{2,4}?)(?:亲自|本人|最后|来|仍|才|又|最终|先|负责|只管|负责最后|却|已|独自)?$",
+                fragment,
+            )
+            if direct and not SKIP.match(direct[1]):
+                return direct[1]
+            return next((name for name in people if name in fragment), "")
+
+        who, how = actor(decision), actor(execution)
+        addr = ADDRESS.search(text)
+        if recipient := RECIPIENT.search(text):
+            people.append(recipient[1] or recipient[2])
+        yield {
+            "kind": "choice"
+            if decision or execution
+            else "contact"
+            if CONTACT.search(text) or addr
+            else "event",
+            "name": "选择与执行"
+            if decision or execution
+            else "交谈与称呼"
+            if CONTACT.search(text) or addr
+            else "代价",
+            "people": list(dict.fromkeys([p for p in [*people, who, how] if p])),
+            "decider": who,
+            "executor": how,
+            "address": addr[1] if addr else "",
+            "opportunity": "unknown",
+            "state": mode,
+            "cost": text[:100] if COST.search(text) else "",
+        }
+
+
+def extract(chapter):
+    for pos, para in enumerate(chapter["paragraphs"]):
+        text = para["text"]
+        if not text.strip():
+            continue
+        # An untagged paragraph is still an observable passage; retain its complete range.
+        yield {
+            "kind": "scene",
+            "name": "场景",
+            "position": pos,
+            "opportunity": "unknown",
+            "end": len(text),
+            "evidence": [anchor(chapter, para, 0, min(48, len(text)), context=False)],
+        }
+        for sentence in SENTENCE.finditer(text):
+            part = sentence[0]
+            dates = list(DAY.finditer(part))
+            stamp = {}
+            if len(dates) == 1:
+                date = dates[0]
+                stamp["story_time"] = date[0]
+                if (number := day_number(date[0])) is not None:
+                    stamp["story_order"] = number
+            for observation in cues(part):
+                left, right = observation.pop("clause", (0, len(part)))
+                if observation["kind"] in {"choice", "knowledge", "alias", "thread"}:
+                    attach_retraction(observation, chapter, pos, sentence.end())
+                record = dict(
+                    **observation,
+                    **stamp,
+                    position=pos,
+                    evidence=[
+                        anchor(chapter, para, sentence.start() + left, sentence.start() + right)
+                    ],
+                )
+                if needs_frame(record):
+                    complete_frame(record, chapter)
+                yield record
+
+
+def local_batch(chapter, run_id: UUID):
+    records = list(extract(chapter))
+    paras = chapter["paragraphs"]
+    return Extraction(
+        chapter["id"],
+        chapter["version"],
+        "local",
+        run_id,
+        records,
+        {
+            "paragraphs": len(paras),
+            "codepoints": sum(len(p["text"]) for p in paras),
+            "scenes": sum(r["kind"] == "scene" for r in records),
+            "source_hash": digest([[p["id"], p["text"]] for p in paras]),
+        },
+    )

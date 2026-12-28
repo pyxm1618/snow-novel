@@ -1,0 +1,381 @@
+"""Linear scans over concrete witnesses, with separate counterexamples and unknowns."""
+
+import re
+from collections import defaultdict
+
+from .line_plan import explicit_change, intention
+from .projection import anchors
+
+
+def evidence(records):
+    return anchors(e for record in records for e in record.get("evidence", []))
+
+
+def flag(lib, category, title, summary, support, counter=(), reason="", scope_id=None):
+    quotes = evidence(support)
+    against = evidence(counter)
+    if not quotes:
+        return
+    key = lib.key("alert", category, title, [r["id"] for r in [*support, *counter]])
+    lib.bucket("alerts")[key] = {
+        "id": key,
+        "kind": category,
+        "title": title,
+        "summary": summary,
+        "evidence": quotes,
+        "counter": against,
+        "reason": reason,
+        "chapter_id": quotes[-1]["chapter_id"],
+        "source": "comparison",
+        "scope_id": scope_id,
+    }
+
+
+def world(lib):
+    states = defaultdict(list)
+    rules = []
+    for item in lib.bucket("world").values():
+        if item["kind"] == "rule":
+            rules.append(item)
+        elif item["kind"] == "object":
+            states[item["scope_id"]].append(item)
+        if item.get("due") is not None:
+            due = item["due"]
+            low = item.get("earliest", item.get("story_order"))
+            high = item.get("latest", item.get("story_order"))
+            if low is not None and low > due:
+                flag(
+                    lib,
+                    "doubt",
+                    "核对书内期限 · " + item["title"],
+                    f"可确定的最早时间为第 {low} 天，已晚于第 {due} 天。需核对起算点和例外。",
+                    [item],
+                )
+            elif high is None or high > due:
+                flag(
+                    lib,
+                    "doubt",
+                    "时间区间待核 · " + item["title"],
+                    "事件时间有不确定区间，无法认定必然超期。",
+                    [item],
+                )
+    for chain in states.values():
+        object_history(lib, chain, rules)
+
+
+def story_day(event):
+    day = event.get("story_order")
+    if event.get("earliest", day) == event.get("latest", day) == day:
+        return day
+    return None
+
+
+def object_history(lib, chain, rules):
+    """Use only exact story days to establish order. Keep narrative anchors intact."""
+    title = chain[0]["title"]
+    relevant = [
+        rule
+        for rule in rules
+        if title in rule["summary"] or any(title in e["quote"] for e in rule["evidence"])
+    ]
+    uncertain = [r for r in chain if r.get("modality") != "fact"]
+    facts = [r for r in chain if r.get("modality") == "fact" and r.get("state")]
+    sequence = {r["id"]: i for i, r in enumerate(facts)}
+    repairs = [r for r in facts if r["state"] == "restored"]
+    # One chronological scan for established days, plus the written order
+    # for pairs involving an unknown day. Never sort an unknown into a date.
+    dated = [r for r in facts if story_day(r) is not None]
+    priority = {"destroyed": 0, "intact": 1, "restored": 2}
+    dated.sort(key=lambda r: (story_day(r), priority.get(r["state"], 3)))
+    for events, known in ((dated, True), (facts, False)):
+        destruction = None
+        for item in events:
+            if item["state"] == "destroyed":
+                destruction = item
+                continue
+            if item["state"] == "restored":
+                if not known or (destruction and story_day(destruction) < story_day(item)):
+                    destruction = None
+                continue
+            if item["state"] != "intact" or not destruction:
+                continue
+            first, last = story_day(destruction), story_day(item)
+            if not known and first is not None and last is not None:
+                continue
+            before, after = sequence[destruction["id"]], sequence[item["id"]]
+            if any(story_day(r) is None and before < sequence[r["id"]] < after for r in repairs):
+                continue
+            alternatives = [
+                *uncertain,
+                *relevant,
+                *(r for r in repairs if story_day(r) in {None, first, last}),
+            ]
+            ordered = known and first < last
+            unique = any("唯一" in e["quote"] for e in evidence([item, destruction]))
+            confirmed = ordered and unique and not alternatives
+            description = (
+                f"按故事日，第 {first} 天写毁坏，第 {last} 天写完好。"
+                if ordered
+                else "两处分别写毁坏和完好，先后仍需核实。"
+            )
+            flag(
+                lib,
+                "conflict" if confirmed else "doubt",
+                title + " · 毁坏后又完好" if ordered else title + " · 毁坏与完好待核",
+                description + "请对照是否同一件、有无修复、复制或例外。",
+                [destruction, item],
+                alternatives,
+                "明确了唯一性和先后。"
+                if confirmed
+                else "同名、行文先后或未核例外不足以单独证明穿帮。",
+            )
+
+
+def lines(lib, order):
+    outline = lib.view.profile.get("outline", "")
+    sentences = re.split("[。！；;\n]", outline) if outline else ()
+    states = {
+        c["id"]: c
+        for c in lib.changes
+        if c["kind"] == "thread" and "state" in c["fields"] and c not in lib.history
+    }
+    for thread in lib.bucket("thread").values():
+        events = thread["events"]
+        events.sort(key=lambda e: order.get(e.get("chapter_id"), -1))
+        if not events:
+            continue
+        mentions = []
+        last = None
+        pause = None
+        for event in events:
+            kind = event["kind"]
+            if kind == "pause":
+                pause = event
+                mentions = []
+            elif kind == "mention":
+                mentions.append(event)
+            else:
+                if kind in {"consequence", "payoff"} and not last:
+                    flag(
+                        lib,
+                        "doubt",
+                        thread["title"] + " · 回查中间行动",
+                        "先见到结果，尚未定位使结果成立的行动或消息。请核对是否有意省略或稍后补叙。",
+                        [*mentions, event],
+                        scope_id=thread["id"],
+                    )
+                pause = None
+                last = event
+                mentions = []
+        plan, basis = intention(sentences, thread["title"], lib.view)
+        edit = states.get(thread["id"])
+        override = explicit_change(edit["fields"]["state"]) if edit else None
+        if edit and override and (at := edit.get("state_at")):
+            latest = pause or last
+            if latest and order.get(latest.get("chapter_id"), -1) > order.get(at, -1):
+                override = edit = None
+        if not edit:
+            thread["state"] = (
+                "暂停" if pause else "已兑现" if last and last["kind"] == "payoff" else "待核"
+            )
+        references = ([pause or last] if pause or last else []) + mentions
+        resumed = (
+            last
+            and last["kind"] == "action"
+            and any(explicit_change(e["quote"]) == "resume" for e in last["evidence"])
+        )
+        planned = plan == "pause" and not resumed
+        if override == "pause" or (not override and (pause or planned)):
+            reason = (
+                "作者将本线标为暂停。"
+                if override == "pause"
+                else "正文事件记录了暂停。"
+                if pause
+                else f"大纲安排为“{basis}”。计划与正文进展需分开核对。"
+            )
+            flag(
+                lib,
+                "plan",
+                thread["title"] + " · 有暂停依据",
+                "恢复时读者可能需要重新辨认此前的承诺，仅凭间隔不足以认定遗忘。",
+                references,
+                scope_id=thread["id"],
+                reason=reason,
+            )
+        elif len(mentions) >= 2:
+            reason = "核对实质变化及有意的留白，仅限列出的场景。"
+            if plan == "unknown":
+                reason += "大纲未明确暂停的适用范围或条件，请核对本段安排。"
+            elif plan == "resume":
+                reason += f"大纲安排为“{basis}”，实际变化以正文为准。"
+            flag(
+                lib,
+                "doubt",
+                thread["title"] + " · 多次提及后发生了什么",
+                "这几处重申目标，尚未查到新的选择、信息或代价。若读者已明白目标，再提可能只延长等待；也可核对情绪是否在加深。",
+                references,
+                scope_id=thread["id"],
+                reason=reason,
+            )
+        elif plan == "unknown":
+            flag(
+                lib,
+                "doubt",
+                thread["title"] + " · 计划范围待核",
+                "目前无法确认暂停或恢复安排是否适用于这些场景。",
+                references,
+                scope_id=thread["id"],
+                reason=f"请核对大纲中“{basis}”的适用范围。",
+            )
+        if thread.get("source") != "author" and events[-1].get("source") == "author":
+            thread["summary"] = events[-1]["summary"]
+    for h in lib.bucket("hook").values():
+        planned = h.get("planned_chapter_id")
+        if h["reminder"] != "normal" or h["state"] == "paid":
+            continue
+        if planned and order.get(planned, len(order)) < len(order) - 1:
+            flag(
+                lib,
+                "plan",
+                h["title"] + " · 已过拟回收章",
+                "已过作者指定的回收位置，现有证据尚未标明全部兑现。请核对是否继续留白。",
+                [h],
+                reason="仅对照章节计划，不把章节数当作故事时间。",
+            )
+
+
+def choices(lib, volumes):
+    cases = defaultdict(list)
+    contacts = defaultdict(list)
+    by_id = {}
+    for person in lib.bucket("person").values():
+        for name in [person["name"], *person["aliases"]]:
+            by_id.setdefault(name, []).append(person)
+
+    def canonical(name):
+        matches = by_id.get(name, [])
+        return matches[0]["name"] if len(matches) == 1 else name
+
+    for row in lib.bucket("events").values():
+        if row["kind"] not in {"choice", "contact"}:
+            continue
+        people = {canonical(p) for p in row.get("people", [])}
+        if row.get("executor"):
+            people.add(canonical(row["executor"]))
+        if row.get("decider"):
+            people.add(canonical(row["decider"]))
+        if row["kind"] == "choice":
+            for p in sorted(people):
+                cases[p].append(row)
+        else:
+            # Keep the actual encounter even when the old form of address is absent.
+            contacts[tuple(sorted(people))].append(row)
+    for person, group in cases.items():
+        observed = []
+        self_chosen = []
+        others = []
+        unknown = []
+        no_chance = []
+        decisions = {}
+        for row in group:
+            who = canonical(row.get("decider"))
+            if row.get("opportunity") == "none":
+                no_chance.append(row)
+                continue
+            if not who or not row["evidence"] or row.get("state") in {"uncertain", "mention"}:
+                unknown.append(row)
+                continue
+            # A shorter model quote can overlap the local witness. They are
+            # one decision, even when the two records have different IDs.
+            first = row["evidence"][0]
+            key = (first["chapter_id"], first["version"], first["paragraph_id"], who)
+            end = decisions.get(key, -1)
+            decisions[key] = max(end, first["end"])
+            if first["start"] < end:
+                continue
+            if who == person:
+                self_chosen.append(row)
+            else:
+                others.append(row)
+                if canonical(row.get("executor")) == person:
+                    observed.append(row)
+        if len(others) < 2 and not (self_chosen and others):
+            continue
+        book_volumes = {volumes.get(r.get("chapter_id")) for r in [*others, *self_chosen]}
+        label = "跨卷选择" if len(book_volumes) > 1 else "选择与执行"
+        decision_names = "、".join(dict.fromkeys(canonical(r["decider"]) for r in others))
+        effect = (
+            f"这些场景中由{decision_names}作决定。能定位{person}执行的有 {len(observed)} 处。"
+            "若此处要写其独立承担，读者可能只看见执行，难以看见取舍。"
+        )
+        if self_chosen:
+            effect += f"另有 {len(self_chosen)} 处由{person}决断，不能概括成一直被动；要核对行动前后和揭示时点。"
+        reason = (
+            f"需核对当时能否拒绝及谁付出代价。另有 {len(unknown)} 处不明、"
+            f"{len(no_chance)} 处没有选择机会，均不算被动。"
+        )
+        flag(lib, "personality", f"{person} · {label}", effect, others, self_chosen, reason)
+        for profile in by_id.get(person, []):
+            if profile["name"] == person:
+                profile["analysis"].append(next(reversed(lib.bucket("alerts").values())))
+    for people, group in contacts.items():
+        if len(people) < 2:
+            continue
+        earlier = next((i for i, r in enumerate(group) if r.get("address")), None)
+        if earlier is None:
+            continue
+        later = group[earlier + 1 :]
+        omitted = [r for r in later if not r.get("address") and r.get("opportunity") != "none"]
+        if omitted:
+            flag(
+                lib,
+                "personality",
+                "与".join(people) + " · 称呼变化",
+                f"前文曾称“{group[earlier]['address']}”，后列 {len(omitted)} 处接触未定位同样称呼。"
+                "礼数可能仍在，亲近感却有变化。也须核对是否转为远景或间接叙述。",
+                [group[earlier], *omitted],
+                [r for r in later if r.get("address")],
+            )
+
+
+def plan_appearances(lib):
+    from .local import day_number
+
+    outline = lib.view.profile.get("outline", "")
+    if not outline:
+        return
+    mentions = defaultdict(list)
+    for row in lib.rows:
+        if row["kind"] == "person":
+            mentions[(row["chapter_id"], row["name"])].append(row)
+    for sentence in re.split("[。！？\n]", outline):
+        target = re.search(r"第([0-9一二三四五六七八九十]+)章", sentence)
+        if not target or not re.search("出场|登场|现身|露面", sentence):
+            continue
+        number = day_number("第" + target[1] + "天")
+        if not number or number > len(lib.view.chapters):
+            continue
+        cid = lib.view.chapters[number - 1]["id"]
+        for person in lib.bucket("person").values():
+            labels = [person["name"], *person["aliases"]]
+            if not any(label in sentence for label in labels):
+                continue
+            rows = [row for label in labels for row in mentions.get((cid, label), ())]
+            if rows and all(row.get("state") in {"recall", "mention"} for row in rows):
+                flag(
+                    lib,
+                    "plan",
+                    person["name"] + " · 计划出场待核",
+                    f"大纲安排在目录第 {number} 章出场。原句只定位到提及或回忆，请核对是否已有当场行动。",
+                    rows,
+                    reason="此项仅对照作者大纲，不能据此认定穿帮。",
+                    scope_id=person["id"],
+                )
+
+
+def compare(lib):
+    order = {c["id"]: i for i, c in enumerate(lib.view.chapters)}
+    world(lib)
+    lines(lib, order)
+    plan_appearances(lib)
+    choices(lib, {c["id"]: c["volume_id"] for c in lib.view.chapters})

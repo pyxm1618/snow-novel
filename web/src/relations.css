@@ -1,0 +1,498 @@
+.net {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(325px, 29vw, 540px);
+  grid-template-rows: 60px minmax(0, 1fr) 86px;
+  background: var(--paper);
+  padding: 0 20px;
+  font: 18px/1.65 var(--serif);
+}
+.netBar,
+.netTime {
+  grid-column: 1/-1;
+  align-items: center;
+  display: flex;
+  gap: 22px;
+}
+.netBar {
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  z-index: 10;
+}
+.netBar > div,
+.netHead > div {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.netBar button,
+.netHead nav,
+.netTime > button {
+  white-space: nowrap;
+}
+.netBar span,
+.netHead span,
+.netHead > div > button,
+.netTime .spread button {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.netBar span {
+  margin-left: 12px;
+  border-left: 1px solid var(--muted);
+  padding-left: 20px;
+  line-height: 1.2;
+}
+.netBar h2 {
+  font-size: 29px;
+  letter-spacing: 0.18em;
+}
+.netFind {
+  justify-self: end;
+  position: relative;
+}
+.netFind input {
+  border: 0;
+  background: transparent;
+  min-width: 0;
+  width: 190px;
+}
+.netMatches {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  background: var(--paper);
+  box-shadow: 0 8px 22px #273a3019;
+  border: 1px solid var(--line);
+  width: min(380px, 80vw);
+  max-height: 56vh;
+  overflow: auto;
+  padding: 8px 16px;
+}
+.netMatches p {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.netMain {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 15px 22px 10px 6px;
+}
+.netHead {
+  gap: 12px;
+}
+.netHead > div > button {
+  font-size: 42px;
+  font-weight: bold;
+  line-height: 1.32;
+  flex-shrink: 0;
+  max-width: 60%;
+}
+.netHead span {
+  margin-left: 18px;
+}
+.netHead nav,
+.relationPanel nav {
+  display: flex;
+  gap: 16px;
+  font-size: 20px;
+}
+.netFilters {
+  padding: 6px 8px;
+  font: 14px/1.5 system-ui;
+  color: var(--muted);
+}
+.netFilters select,
+.netTime select {
+  background: transparent;
+  padding: 4px 6px;
+  max-width: 15em;
+}
+.netFilters select {
+  border: 1px solid var(--line);
+}
+.netFilters select[aria-label="资料范围"] {
+  border-color: transparent;
+}
+.mapPages {
+  margin-left: auto;
+}
+.relationCanvas {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.relationCanvas .react-flow {
+  --xy-background-color: transparent;
+  --xy-attribution-background-color: transparent;
+}
+.relationCanvas .react-flow__viewport-portal {
+  pointer-events: none;
+}
+.relationCanvas .react-flow__nodes {
+  z-index: 1;
+}
+.relationCanvas .react-flow__node {
+  pointer-events: none !important;
+}
+.relationCanvas .react-flow__node button {
+  pointer-events: auto;
+}
+.tiePath {
+  pointer-events: all;
+  cursor: pointer;
+}
+.tiePath text {
+  paint-order: stroke;
+  stroke: var(--paper);
+  stroke-width: 8;
+  stroke-linejoin: round;
+  font-weight: bold;
+}
+.personDot,
+.mapGroup {
+  font: 700 23px/1.25 var(--serif);
+  text-align: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.personDot {
+  background: var(--paper);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  border-radius: 50%;
+  border: 1.5px solid #42534a;
+  padding: 8px 4px;
+  overflow-wrap: anywhere;
+}
+.personDot b,
+.personDot span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.personDot span {
+  font-size: 18px;
+  font-weight: 400;
+  margin-top: 6px;
+}
+.soloDot {
+  font-size: 30px;
+  border: 2.5px solid #447d81;
+}
+.chosenDot {
+  border: 3px solid var(--green);
+  box-shadow: 0 0 0 3px var(--paper);
+}
+.leafDot {
+  font-size: 18px;
+  font-weight: 500;
+}
+.moreDot {
+  font: 16px system-ui;
+  color: var(--green);
+}
+.mapGroup {
+  color: var(--green);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 22px;
+}
+.mapGroup:hover {
+  text-decoration: underline;
+  background: transparent;
+}
+.centerDot,
+.centerDot:hover {
+  font-size: 37px;
+  background: var(--green);
+  color: var(--paper);
+  border: none;
+}
+.mapTools {
+  position: absolute;
+  left: 0;
+  bottom: 8px;
+  z-index: 6;
+  display: flex;
+  gap: 2px;
+  color: var(--muted);
+  background: var(--paper);
+}
+.mapNotes {
+  text-align: center;
+  font-size: 15px;
+}
+.mapNotes span,
+.mapNotes small {
+  margin: 0 10px;
+}
+.mapNotes span:before {
+  display: inline-block;
+  content: "";
+  width: 32px;
+  border-top: 3px solid var(--green);
+  vertical-align: middle;
+  margin-right: 9px;
+}
+.mapNotes span + span:before {
+  border-color: var(--rust);
+}
+.netTime {
+  border-top: 1px solid var(--line);
+  padding: 0 6px;
+}
+.netTime > div {
+  flex: 1;
+  min-width: 0;
+}
+.netTime input {
+  width: 100%;
+  padding: 0;
+}
+.netTime select {
+  border: none;
+  font-size: 19px;
+}
+.netTime .spread {
+  font-size: 16px;
+  gap: 2px;
+}
+.netTime .spread button {
+  padding: 0 9px;
+}
+.relationPanel {
+  border-left: 1px solid var(--line);
+  overflow: auto;
+  padding: 18px 8px 36px 28px;
+  margin: 9px 0;
+  overflow-wrap: anywhere;
+}
+.relationPanel nav {
+  gap: 10px;
+  margin-bottom: 24px;
+}
+.relationPanel h2 {
+  font-size: clamp(25px, 2.4vw, 38px);
+  margin-bottom: 14px;
+}
+.relationPanel .wrap {
+  margin: 14px 0;
+  color: var(--green);
+}
+.relationPanel :is(article, li) button:not(.quote),
+.relationPanel .wrap button {
+  font-size: 15px;
+  padding: 4px;
+}
+.tieCaption {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  font-size: 20px;
+  margin: 8px 0;
+}
+.tieCaption strong {
+  color: #6b4922;
+}
+.tieHistory,
+.tieHistory ol {
+  margin: 23px 0 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+}
+.tieHistory li {
+  position: relative;
+  padding: 0 0 26px 10px;
+}
+.tieHistory li:before,
+.tieHistory li:after {
+  content: "";
+  position: absolute;
+  top: 11px;
+  background: var(--green);
+}
+.tieHistory li:before {
+  left: -14px;
+  border-radius: 50%;
+  width: 9px;
+  height: 9px;
+}
+.tieHistory li:after {
+  left: -10px;
+  bottom: -12px;
+  width: 1px;
+}
+.tieHistory li:last-child:after {
+  bottom: 28px;
+}
+.tieHistory h3 {
+  font-size: 20px;
+  color: var(--ink);
+}
+.relationPanel article {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding: 16px 0;
+}
+.relationPanel .quote {
+  padding: 6px 0;
+}
+.relationPanel .quote span {
+  font-size: 17px;
+}
+.identityList {
+  max-height: 38vh;
+  overflow: auto;
+}
+@media (max-width: 1050px) {
+  .net {
+    padding: 0 10px;
+    font-size: 16px;
+  }
+  .netHead nav,
+  .relationPanel nav {
+    gap: 4px;
+    font-size: 17px;
+  }
+  .netHead > div > button {
+    font-size: 33px;
+  }
+  .netMain {
+    padding-right: 10px;
+  }
+  .relationPanel {
+    padding-left: 15px;
+  }
+}
+@media (max-width: 780px) {
+  .net {
+    display: block;
+    overflow: auto;
+  }
+  .netBar {
+    position: sticky;
+    top: 0;
+    background: var(--paper);
+    gap: 8px;
+    min-height: 52px;
+    grid-template-columns: auto 1fr;
+  }
+  .netBar span,
+  .netBar h2 {
+    display: none;
+  }
+  .netMain {
+    height: min(65dvh, 600px);
+    min-height: 405px;
+    padding: 8px 0;
+  }
+  .netHead span {
+    display: none;
+  }
+  .netHead > div > button {
+    max-width: 100%;
+  }
+  .netFilters {
+    font-size: 12px;
+    padding: 6px 0;
+  }
+  .netFilters select {
+    max-width: 43%;
+  }
+  .relationPanel {
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 8px 6px 60px;
+  }
+  .netTime {
+    position: sticky;
+    bottom: 0;
+    background: var(--paper);
+    font-size: 13px;
+    gap: 4px;
+    min-height: 56px;
+    z-index: 10;
+  }
+  .netTime select {
+    font-size: 14px;
+  }
+  .netTime .spread {
+    display: none;
+  }
+  .netTime .primary {
+    padding: 6px 9px;
+  }
+}
+.tieLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+}
+
+.contactSearch {
+  width: 100%;
+  margin-bottom: 8px;
+}
+.contactRows {
+  max-height: 52dvh;
+  overflow: auto;
+}
+.personDot b,
+.personDot span {
+  max-width: 92%;
+  overflow-wrap: anywhere;
+}
+.personDot.leafDot b {
+  font-weight: 500;
+}
+
+.net .identityList,
+.net .contactRows {
+  overscroll-behavior: contain;
+}
+.netTime input[type="range"] {
+  appearance: none;
+  background: var(--green);
+  height: 2px;
+  display: block;
+  margin: 12px 0;
+  cursor: pointer;
+}
+.netTime input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border: 2px solid var(--green);
+  background: var(--paper);
+  border-radius: 50%;
+}
+@media (max-width: 600px) {
+  .netMain {
+    height: min(71dvh, 690px);
+  }
+  .relationCanvas {
+    margin-bottom: 14px;
+  }
+  .mapTools {
+    bottom: -12px;
+  }
+}
+
+@media (max-width: 780px) {
+  .netMain.netSolo {
+    height: 50dvh;
+    min-height: 330px;
+  }
+}
