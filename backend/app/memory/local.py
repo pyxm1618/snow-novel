@@ -53,22 +53,34 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 2
-BACK_REFERENCE = (
-    rf"^[{LAYOUT}”’」』]*(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上)"
-    r"(?:一切|些话|番话|段话|一?句话?|的话|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|的说法|所言|故事|消息)?"
+RETRACTION_VERSION = 3
+# Match the referent and its own predicate, not a falsehood attributed to
+# some other noun later in the sentence.
+REFERENCE = re.compile(
+    r"(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上面|上)"
+    r"(?:的)?(?:这|那)?(?:一切|些话|一?番话|一?段话|一?句话?|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|所言|故事|消息)?"
 )
-RETRACTION = re.compile(
-    BACK_REFERENCE
-    + r"(?=只|全|均|都|不过|却|已|根本|是|纯|其实|并|完全|原来|乃|系|由|被|确|实|绝|决|非|不|未|从未|没有)"
-    r"(?P<lead>[^，,。！？；;!?\n]{0,64}?)(?:(?:不是|并非|非)(?:事实|真话|真的)|不真(?:实)?|谎|造谣|假话|失实|假消息|假的|捏造|杜撰|编造|瞎编|虚构|不实|不属实|否认|辟谣|无稽)"
+WITHDRAWAL = re.compile(
+    r"(?:我|他|她|作者)?(?:撤回|收回|纠正|更正)(?:刚才|方才|上述|前述|上|前面)?"
+    r"的?(?:这|那)?(?:一?句(?:话)?|话|说法|一?番话|一?段话|所言)"
 )
-QUALIFICATION = re.compile(
-    BACK_REFERENCE + r"(?:全|都|也|仅|只|不过|还|仍|其实|纯|仅仅){0,4}(?:是|属)"
-    r"(?:一种|一个|一则|一句|一番|一场)?(?:[^，,。！？；;!?\n]{1,8}的)?"
+INTRO = re.compile(
+    r"(?:其实|事实上|实际上|说实话|说到底|原来|然而|可是|不过|但(?:是)?|只可惜|更正一下|后来才知道)[，,：:]*"
+)
+OPERATOR = re.compile(
+    r"(?P<uncertain>可能|或许|也许|恐怕|大概|未必|不一定|难道|莫非|究竟|到底|是否|是不是|会不会|会|如果|假如)"
+    r"|(?P<negative>并非|不是|不曾|没有|算不上|并未|未|非|不(?!过))"
+    r"|(?:当然|其实|原来|显然|完全|根本|确实|果然|的确|当真|从来|绝对|只不过|不过|已经|已被证实|"
+    r"只是|仅仅|仅|纯属|实属|全|都|均|只|却|并|绝|决|已|也|还|仍|是|乃|系|属(?!实))"
+)
+PREDICATE = re.compile(
+    r"(?P<true>真(?:的|话|实的?)?|事实|实|属实|成立|确有其事|对的?|正确的?|可信的?)"
+    r"|(?P<false>(?:一派|一句|一个|一场|一则)?(?:谎话|谎言|假话|假消息|假的?|虚假|失实|无稽之谈|错的?|说错|有误|错误的?)"
+    r"|(?:被|遭)?(?:否认|辟谣|推翻|撤回|收回|纠正|更正)"
+    r"|(?P<agent>(?:由)?[^的是不非里中]{1,6}?)?(?:编造|捏造|杜撰|瞎编|虚构|编出来|造谣)的?(?:谎言|谎话|假话|故事|消息)?)"
+    r"|(?:一种|一个|一则|一句|一番|一场)?(?:街头|坊间|民间|私下)?"
     r"(?:(?P<hypothesis>猜想|猜测|推测|揣测|假设|设想)|(?P<claim>传言|传闻|流言|谣传|谣言))"
 )
-DENIED_PREDICATE = re.compile(r"非(?!常)|不是|不曾|没有|未|不属|算不上|绝不")
 SPEECH = re.compile(REPORT.pattern + r"|说[道：:“过]|称[道：:“]|以为|“|「")
 MODAL = re.compile(
     r"未曾|不曾|没有|并非|没能|并未|尚未|不是|从未|绝非|没被|若是|假如|如果|似乎|可能|或许|也许|仿佛|打算"
@@ -165,13 +177,47 @@ SENTENCE = re.compile(r"[^。！？!?；;]{1,900}(?:" + ENDING.pattern + r")?")
 BOUNDARY = re.compile(r"[。！？!?；;]")
 
 
+def followup_status(text):
+    """Classify only the next assertion. Keep a question distinct from a reversal."""
+    stop = BOUNDARY.search(text, 0, 900)
+    sentence = re.sub(rf"[{LAYOUT}]", "", text[: stop.end() if stop else 900]).lstrip("”’」』")
+    while lead := INTRO.match(sentence):
+        sentence = sentence[lead.end() :]
+    conditional = sentence.startswith(("如果", "假如", "倘若"))
+    if conditional:
+        sentence = sentence[2:]
+    if WITHDRAWAL.fullmatch(sentence.rstrip("。！!？?")):
+        return "hypothesis" if conditional or sentence.endswith(("？", "?")) else "negated"
+    if not (subject := REFERENCE.match(sentence)):
+        return None
+    tail = sentence[subject.end() :].lstrip("，,")
+    end = re.search("[，,。！？!?；;]", tail)
+    clause = tail[: end.start()] if end else tail
+    uncertain = conditional or bool(end and end[0] in "？?") or clause.endswith(("吗", "么", "呢"))
+    clause = clause.rstrip("吗么呢吧呀啊罢了")
+    negative = False
+    copula = False
+    while op := OPERATOR.match(clause):
+        copula |= op[0].endswith(("是", "非", "乃", "系"))
+        if op.lastgroup == "uncertain":
+            uncertain = True
+        elif op.lastgroup == "negative":
+            negative = not negative
+        clause = clause[op.end() :]
+    predicate = PREDICATE.fullmatch(clause)
+    # An agent can qualify who invented the statement only after its own
+    # copula. A different subject ("这封信是…") is never an agent here.
+    if not predicate or (predicate["agent"] and not copula):
+        return None
+    if uncertain:
+        return "hypothesis"
+    if predicate.lastgroup in {"claim", "hypothesis"}:
+        return "confirmed" if negative else predicate.lastgroup
+    return "negated" if (predicate.lastgroup == "false") != negative else "confirmed"
+
+
 def retraction_status(text):
-    """True for an explicit reversal, False if denied, None for an unrelated clause."""
-    if match := RETRACTION.match(text):
-        # Scope the negation to the predicate. In particular 不属实 is itself
-        # a reversal, whereas 并非虚构 denies that reversal.
-        return not DENIED_PREDICATE.search(match["lead"].rsplit("而是", 1)[-1])
-    return None
+    return {"negated": True, "confirmed": False}.get(followup_status(text))
 
 
 def object_assertion(text):
@@ -211,15 +257,10 @@ def object_modality(text):
 
 def needs_frame(row):
     """A short display context need not reach the start of the assertion."""
-    if row["kind"] == "object":
-        # Previous batches checked a physical paragraph, even when it was blank.
-        return row.get("retraction_version") != RETRACTION_VERSION
-    if row["kind"] != "knowledge" or "sentence_prefix" in row:
-        return False
-    e = row["evidence"][0]
-    if not e.get("context"):
-        return e["start"] > 0
-    return e["start"] > 60 and not BOUNDARY.search(e["context"][:60])
+    return (
+        row["kind"] in {"object", "knowledge", "choice"}
+        and row.get("retraction_version") != RETRACTION_VERSION
+    )
 
 
 def followup_locator(chapter):
@@ -244,11 +285,11 @@ def attach_retraction(row, chapter, locate, position, start):
     if found is None:
         return
     para, start, content = found
-    text = para["text"][content : content + 120]
-    if retraction_status(text):
+    status = followup_status(para["text"][content : content + 120])
+    if status == "negated":
         row["retracted"] = True
-    elif row["kind"] == "object" and (qualifier := QUALIFICATION.match(text)):
-        row["qualification"] = qualifier.lastgroup
+    elif status in {"hypothesis", "claim"} and row["kind"] in {"object", "choice", "knowledge"}:
+        row["qualification"] = status
     else:
         return
     correction = SENTENCE.match(para["text"], content)
@@ -280,8 +321,6 @@ def complete_frame(row, chapter, locate):
     prior = para["text"][start : e["start"]]
     parts = BOUNDARY.split(prior)
     row["sentence_prefix"] = parts[-1] if not start or len(parts) > 1 else None
-    if row["kind"] != "object":
-        return
     # Recheck older framed batches, including references in the next paragraph.
     row["retraction_version"] = RETRACTION_VERSION
     # Local evidence is normally a whole sentence. A model may cite just
@@ -579,7 +618,7 @@ def extract(chapter):
                     stamp["story_order"] = number
             for observation in cues(part):
                 left, right = observation.pop("clause", (0, len(part)))
-                if observation["kind"] in {"choice", "knowledge", "alias", "thread"}:
+                if observation["kind"] in {"alias", "thread"}:
                     attach_retraction(observation, chapter, locate, pos, sentence.end())
                 record = dict(
                     **observation,

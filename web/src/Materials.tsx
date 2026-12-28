@@ -1,3 +1,4 @@
+import { recordDetails, recordState } from "./recordLabels";
 import { useProfileDraft } from "./profileDraft";
 import { useEffect, useState, useId } from "react";
 import {
@@ -220,6 +221,7 @@ type RecordProps = Pick<MaterialsProps, "catalog" | "correct" | "jump"> & {
 export function EditRecord({ kind, item, correct, scope }: RecordProps) {
   const task = useTask();
   const [done, setDone] = useState(false);
+  const state = item && recordState(item);
   return (
     <details>
       <summary>{item ? "校正" : "补充记录"}</summary>
@@ -228,6 +230,8 @@ export function EditRecord({ kind, item, correct, scope }: RecordProps) {
         onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);
+          if (item?.state && fields.get("state") === state)
+            fields.set("state", item.state);
           void task.run(async () => {
             await correct({
               kind,
@@ -252,7 +256,7 @@ export function EditRecord({ kind, item, correct, scope }: RecordProps) {
         </label>
         <label>
           作者判断
-          <input name="state" defaultValue={item?.state} />
+          <input name="state" defaultValue={state} />
         </label>
         {kind === "events" && (
           <label>
@@ -303,11 +307,9 @@ export function RecordCard(props: RecordProps & { item: MemoryRecord }) {
   const { item } = props;
   return (
     <article className="entry">
-      <small>
-        {item.kind}　{item.state}　{item.story_time}　{item.channel}
-      </small>
+      <small>{recordDetails(item)}</small>
       <h3>{item.title}</h3>
-      <p>{item.summary}</p>
+      {item.summary !== item.title && <p>{item.summary}</p>}
       {item.reason && <p>{item.reason}</p>}
       <Quotes {...props} items={item.evidence} />
       {item.counter?.length ? (

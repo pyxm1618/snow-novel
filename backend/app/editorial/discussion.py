@@ -269,7 +269,7 @@ async def regrade(session, assessment, opinions, task):
         Regrade,
     )
     assessment.score, assessment.reason = checked_score(
-        grade.score, grade.reason, {f["kind"] for f in linked}
+        grade.score, grade.reason, {f["kind"] for f in linked}, assessment.dimension
     )
     await session.record(
         "seal",

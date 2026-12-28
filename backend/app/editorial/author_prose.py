@@ -2,7 +2,7 @@
 
 import re
 
-from .intent import advice, assertions, compact, opposite_direction
+from .intent import QUOTED, REPORTED, action_prefix, advice, assertions, compact, opposite_direction
 from .policy import ModelFailure
 
 CONFLICT = "意见标签与明确的取舍建议相反，暂不作定论，请复核"
@@ -19,20 +19,40 @@ FINDING_TEXT = (
 )
 
 # Inspect a normalized copy only. Manuscript coordinates always use the original string.
-REPLACEMENT = re.compile(
-    r"(?:改[为成]|(?:改写|重写|换|替换)(?:原句)?[为成]|写成|写作如下|这样[写改]|"
-    r"(?:补上?|补写|加上?|新增|添加|插入|追加)(?:一|这)(?:句|段)|"
-    r"续写|代写|替写|示范正文|(?:替代句|替换句|示范句|示例句|改后原句)(?:是|为)?|(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
-    r"(?:如下|这样|这(?:一句|一段))?[:“‘「『\"'`]|"
-    r'用[“「『"][^”」』"]+[”」』"](?:来|直接)?(?:替代|代替|替换|换掉)(?:原句|原文|这句|此处|这段)|'
-    r"(?:留存率|流失率|追读率|阅读转化率)\D{0,5}\d+%"
+INTRO = (
+    r"(?:(?:下面|以下|下列|接下来|如下|下文|这样|这|另一)(?:的|为)?"
+    r"(?:这|那)?(?:一|两)?(?:段话|句话|句子|段落|写法|版本|文字|内容|示例|正文|措辞|表达|句|段|版)?)?"
 )
+REPLACEMENT = re.compile(
+    r"(?:改[为成作]|(?:改写|重写|换|替换)(?:原句)?[为成作]|写成|写作如下|这样[写改]|"
+    r"(?:补上?|补写|加上?|新增|添加|插入|追加)(?:一|这)(?:句|段)|"
+    r"续写|代写|替写|示范正文|(?:替代句|替换句|示范句|示例句|改后原句)(?:是|为)?|"
+    r"(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
+    rf"{INTRO}(?:[-—]+)?[:“‘「『\"'`]|"
+    rf"用{INTRO}:?“”(?:来|直接)?(?:替代|代替|替换|换掉)(?:原句|原文|这句|此处|这段)"
+)
+PREDICTION = re.compile(r"(?:留存率|流失率|追读率|阅读转化率)\D{0,5}\d+%")
+
+
+def proposes_replacement(text):
+    # Preserve where a quotation occurs without reading the quoted speaker's
+    # commands as the editor's. Negation belongs to the governing instruction.
+    masked = QUOTED.sub("“”", text)
+    for clause in re.split(r"[,。!?;]", masked):
+        if REPORTED.match(clause):
+            continue
+        for match in REPLACEMENT.finditer(clause):
+            _, affirmative = action_prefix(clause[: match.start()])
+            if affirmative:
+                return True
+    return False
 
 
 def unsafe_prose(value):
     """Check model prose, never the author's literal evidence or its saved context."""
     if isinstance(value, str):
-        return bool(REPLACEMENT.search(compact(value)))
+        text = compact(value)
+        return bool(PREDICTION.search(text)) or proposes_replacement(text)
     if isinstance(value, list):
         return any(unsafe_prose(v) for v in value)
     if isinstance(value, dict):
@@ -46,20 +66,29 @@ NO_SCORE = re.compile(
     r"^(?:本项|该项|此项|本维度|该维度|此维度|本次|当前|现有)?"
     r"(?:不适用|缺证|(?:证据|依据|材料)不足|(?:缺少|缺乏|没有|无)(?:足够的?)?(?:评分)?(?:证据|依据))$"
 )
+SCORE_TARGET = r"(?:[本此该这](?:一|个)?(?:项|维度|标准|部分|条)(?:指标|标准)?|本次|本版|现稿)"
+SCORE_AUTHOR = r"(?:我(?:们)?的?|只|仅|应|只能|最终|总共|仍|会|本次|这次|现在|决定|建议|认为)*"
 STATED_SCORE = re.compile(
-    r"^(?:本项|该项|此项|本维度|该维度|此维度)?(?:只|仅|应|只能)?"
-    r"(?:给出?|打|得|评为|得分[为是:]?|评分[为是:]?|分值[为是:]?)"
-    r"(10|[1-9一二三四五六七八九十])分"
+    rf"^{SCORE_AUTHOR}(?:给{SCORE_TARGET}|{SCORE_TARGET}只有|"
+    rf"(?:(?:给|为|对)?{SCORE_TARGET}的?{SCORE_AUTHOR})?"
+    r"(?:给出?|打|得|评为|得分|评分|分值|打分|评定)(?:为|是)?)"
+    r"(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?!钟|之|贝)|/10)"
 )
 
 
-def checked_score(score, reason, kinds):
+def checked_score(score, reason, kinds, dimension=""):
     if score is not None and len(kinds) == 1 and opposite_direction(next(iter(kinds)), reason):
         return None, "评分理由与所依据意见的取舍方向相反，已暂停该项评分"
-    clauses = list(assertions(reason))
+    # Resolve an explicitly named dimension before masking quoted text. The
+    # grammar accepts only the current item or an unqualified direct score.
+    text = compact(reason)
+    if dimension:
+        name = compact(dimension)
+        text = text.replace(f"“{name}”", "本项").replace(name, "本项")
+    clauses = list(assertions(re.sub(r"(?<=分):(?=[0-9零〇一二两三四五六七八九十])", "", text)))
     for clause in clauses:
         if stated := STATED_SCORE.match(clause):
-            number = stated[1]
+            number = stated["number"].replace("两", "二").replace("零", "〇")
             value = int(number) if number.isdecimal() else "〇一二三四五六七八九十".index(number)
             if value != score:
                 return None, "评分理由明确给出的分值与结果不一致，已暂停该项评分"
@@ -68,11 +97,19 @@ def checked_score(score, reason, kinds):
     return score, reason
 
 
+DECISIONS = {
+    "uphold": {"uphold"},
+    "modify": {"modify"},
+    "withdraw": {"withdraw"},
+    "overturn": {"modify", "withdraw"},
+}
+
+
 def check_ruling(decision, reason, kinds):
     for position in advice(reason):
-        if position.action not in {"uphold", "withdraw", "modify"}:
+        if position.action not in DECISIONS:
             continue
-        if position.affirmative != (decision == position.action) and decision in {
+        if position.affirmative != (decision in DECISIONS[position.action]) and decision in {
             "uphold",
             "withdraw",
             "modify",
@@ -108,7 +145,7 @@ def check_report(report):
     directions = {f["id"]: f["kind"] for f in report["findings"]}
     for grade in report["assessments"]:
         kinds = {directions[i] for i in grade["finding_ids"] if i in directions}
-        if checked_score(grade["score"], grade["reason"], kinds) != (
+        if checked_score(grade["score"], grade["reason"], kinds, grade["dimension"]) != (
             grade["score"],
             grade["reason"],
         ):

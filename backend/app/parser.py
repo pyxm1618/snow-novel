@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 5
+PARSER_VERSION = 6
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -24,6 +24,7 @@ REFERENCE = re.compile(
     rf"|^(?:翻|看|读|写)(?:完了|过了|了[几0-9０-９{NUMERALS}]+[遍次回]|到第)"
 )
 MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
+READ_COUNT = re.compile(rf"^(?:了|过)?好?[几0-9０-９{NUMERALS}]+[遍次回]")
 
 
 class InvalidText(ValueError):
@@ -62,17 +63,33 @@ def title_style(suffix: str):
     return "compact"
 
 
-def title_boundary(suffix, index, previous_title, preceding_line, section_start, before_blank):
-    """Check prose cues first. A break on either side or a repeated layout can mark a title."""
+def title_boundary(
+    suffix, index, previous_title, preceding_line, section_start, before_blank, version
+):
+    """Treat a reading verb with its own object like any other title."""
     style = title_style(suffix)
     tail = suffix.lstrip()
     if not tail:
         return True
-    if tail[0] in CLAUSES + "。｡？！?!" or REFERENCE.match(tail):
+    if tail[0] in CLAUSES + "。｡？！?!":
         return False
     text = tail.lstrip(TITLE_MARKS).strip().rstrip(CLOSERS)
     stem = text.rstrip(STOPS)
     punctuated = text != stem
+    reference = REFERENCE.match(tail)
+    if reference:
+        # Version 5 rejected even a partial match. Keep old staged rows intact.
+        if version == 5:
+            return False
+        remainder = stem[reference.end() :].strip()
+        if tail.startswith(("里", "中", "的")) or READ_COUNT.match(remainder):
+            return False
+        if any(c in stem for c in CLAUSES + STOPS):
+            return False
+        if not remainder and punctuated:
+            if style == "compact":
+                return False
+            return "可能是在谈论该章节，无法确认题名"
     if not punctuated and not any(c in tail for c in "。．｡"):
         return style != "compact" or (len(tail) <= 32 and not any(c in CLAUSES for c in tail))
     if not any(c.isalnum() for c in stem):
@@ -124,7 +141,13 @@ def heading(
     if version >= 5:
         index = ordinal(number)
         boundary = title_boundary(
-            suffix, index, previous_title, preceding_line, after_break or volume_start, before_blank
+            suffix,
+            index,
+            previous_title,
+            preceding_line,
+            after_break or volume_start,
+            before_blank,
+            version,
         )
         if boundary is not True:
             return boundary or None

@@ -87,6 +87,36 @@ def test_chapter_references_are_not_headings_even_between_blanks(sentence):
     assert sentence in [p["text"] for p in rows[0].paragraphs]
 
 
+@pytest.mark.parametrize(
+    "name", ["他读完了远方的来信", "我记得风吹过山脊", "你看完了落日", "她翻过山口"]
+)
+@pytest.mark.parametrize("separator,ending", [(" ", ""), ("　", "。"), ("：", ""), ("", "")])
+def test_numbered_titles_can_describe_actions_with_their_own_objects(name, separator, ending):
+    titles = [
+        f"第{n}章{separator}{text}{ending}"
+        for n, text in zip("一二三", ["清晨", "石桥", name], strict=True)
+    ]
+    text = "\n\n".join(
+        title + "\n" + line
+        for title, line in zip(titles, ["晨雾。", "暮色。", "灯灭。"], strict=True)
+    )
+    rows, warnings = sections(text)
+    assert [r.title for r in rows] == titles and not warnings
+    assert rows[-1].start_byte == text.encode().index(titles[-1].encode())
+    assert all("灯灭" not in str(row.paragraphs) for row in rows[:-1])
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    ["第三章，读完再看。", "第三章 他读过五遍。", "第三章我还记得。", "第三章里写到了山口。"],
+)
+def test_chapter_as_the_topic_of_a_comment_is_not_a_heading(sentence):
+    text = f"第一章 院子\n雾。\n\n第二章 庭前\n她翻开书。\n\n{sentence}\n\n她放下书。"
+    rows, warnings = sections(text)
+    assert len(rows) == 2 and not warnings
+    assert sentence in [p["text"] for p in rows[1].paragraphs]
+
+
 def test_unmatched_compact_period_title_is_not_silently_merged():
     line = "第四章灯灭。"
     text = "第一章：船票。\n海风。\n" + line + "\n\n天亮。"
@@ -146,12 +176,14 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4])
+@pytest.mark.parametrize("old_version", [2, 3, 4, 5])
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
     client, book, _ = author
     text = "第一章 天明。\n\n路上有雪。\n第二章 醒来。\n\n檐下有水。\n"
+    if old_version == 5:
+        text += "\n第三章 你记得远处的钟声\n月光。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     raw = text.encode()
     expected, _ = sections(text, old_version)
@@ -172,13 +204,15 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 5
+    assert transfer.PARSER_VERSION == 6
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
         await client.post(upload + "/publish", json={"catalog_version": 0})
     ).json() == resumed.json()
-    assert len(expected) == 104
+    assert len(expected) == (105 if old_version == 5 else 104)
+    if old_version == 5:
+        assert "第三章 你记得远处的钟声" in [p["text"] for p in expected[1].paragraphs]
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
     assert (await client.get(upload + "/original")).content == raw

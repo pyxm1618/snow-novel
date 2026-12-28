@@ -12,7 +12,6 @@ from .local import (
     MODAL,
     NEGATION,
     POSSIBLE_COPY,
-    QUALIFICATION,
     REPORT,
     SPEECH,
     object_assertion,
@@ -62,6 +61,8 @@ def following_text(row):
 
 
 def retracted(row):
+    if "retraction_version" in row:
+        return row.get("retracted", False)
     return row.get("retracted") or bool(retraction_status(following_text(row)))
 
 
@@ -89,6 +90,8 @@ def qualify_choice(row):
             break
     if retracted(row):
         status = "negated", "紧随原句的更正指向前述说法，实际决定者待核。"
+    elif row.get("qualification"):
+        status = row["qualification"], "紧随原句的补充表明这项决定尚待核实。"
     if not status:
         modality = row.get("modality", "uncertain" if row["source"] == "model" else "fact")
         if modality != "fact" or row.get("state") in {"uncertain", "mention", "claim", "negated"}:
@@ -145,11 +148,17 @@ def qualify_knowledge(row):
     prefix = before + quote[: verb.start() if verb else start]
     if verb and verb.lastgroup == "withdrawn":
         return dict(row, state="withdrawn", channel=verb[0], reason="原文写明信念已改变。")
+    if retracted(row) or row.get("qualification"):
+        return dict(
+            row,
+            state="uncertain",
+            modality="negated" if retracted(row) else row["qualification"],
+            reason="后续原文对这条说法作了更正或限定，暂不能确认本人已获知。",
+        )
     # The contents may themselves describe a rumour or an untrue belief.
     # Check the asserted reception, not whether the contents are true.
     if (
-        retracted(row)
-        or SPEECH.search(prefix)
+        SPEECH.search(prefix)
         or NEGATION.search(prefix)
         or MODAL.search(prefix)
         or CONJECTURE.search(prefix)
@@ -179,8 +188,6 @@ def qualify_object(row):
         sentence = before + quote + after
         assertion = object_assertion(sentence)
         modality = object_modality(assertion) or row.get("qualification")
-        if not modality and (qualifier := QUALIFICATION.match(following_text(row))):
-            modality = qualifier.lastgroup
         if not modality:
             # A legacy local reader may have counted an appended affirmation
             # as a hedge. Do not upgrade an independent model judgement.
@@ -207,7 +214,7 @@ def qualify(row):
         # was denied. Keep other witnesses and leave the saved row intact.
         counters = row.get("counter", [])
         valid = [e for e in counters if retraction_status(e["quote"]) is not False]
-        if len(valid) != len(counters):
+        if counters:
             row = dict(
                 row, counter=valid, retracted=any(retraction_status(e["quote"]) for e in valid)
             )

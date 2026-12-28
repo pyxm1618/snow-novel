@@ -1,3 +1,4 @@
+import { recordKind } from "./recordLabels";
 import { Questions } from "./Questions";
 import { z } from "zod";
 import { cite } from "./text";
@@ -487,9 +488,10 @@ export function Lookup(props: LookupProps) {
                   {hits.map((item, index) => (
                     <article className="entry" key={index}>
                       <small>
-                        {item.kind} · {item.title}
+                        {recordKind(item.kind)}
+                        {item.kind !== item.title && <> · {item.title}</>}
                       </small>
-                      <p>{item.summary}</p>
+                      {item.summary !== item.title && <p>{item.summary}</p>}
                       <Quotes
                         {...props}
                         jump={(e) => props.jump(e, !!end)}
@@ -730,18 +732,13 @@ export function Related({
         <section>
           <h3>先看这几处</h3>
           {alerts.slice(0, 3).map((item) => {
-            const kind = {
-              conflict: "冲突",
-              doubt: "存疑",
-              plan: "计划",
-              personality: "人物",
-            }[item.kind];
+            const kind = recordKind(item.kind);
             return (
               <article key={item.id} className="signal">
                 <b>
                   {kind} · {item.title}
                 </b>
-                <p>{item.summary}</p>
+                {item.summary !== item.title && <p>{item.summary}</p>}
                 {item.evidence.length > 0 && (
                   <>
                     <small>依据</small>

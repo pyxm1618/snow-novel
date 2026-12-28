@@ -629,7 +629,7 @@ async def score(session, lane, shortlist):
         ids = grade.finding_ids if grade else []
         reason = grade.reason if grade else "；".join(lane.gaps) or "没有已核实的本路依据，暂不评分"
         kinds = {op.finding.kind for op in shortlist if op.finding.id in ids}
-        score, reason = checked_score(score, reason, kinds)
+        score, reason = checked_score(score, reason, kinds, dimension)
         if (
             not set(ids) <= applicable
             or len(set(ids)) != len(ids)

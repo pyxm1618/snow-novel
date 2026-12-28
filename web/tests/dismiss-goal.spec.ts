@@ -112,4 +112,73 @@ test("查全书的世界与时间保留条件，不把时间状语显示成已�
     page.locator("article.entry").filter({ hasText: rule }),
   ).toHaveCount(1);
   await page.screenshot({ path: info.outputPath("world-rule.png") });
+  const card = page.locator("article.entry").filter({ hasText: rule });
+  await expect(card.locator(":scope > small")).toContainText("世界规则");
+  await expect(card.locator(":scope > p")).toHaveCount(0);
+  await expect(card.locator(".quote span")).toHaveText(rule);
+  await card.getByText("校正", { exact: true }).click();
+  await expect(card.getByLabel("说明")).toHaveValue(rule);
+});
+
+test("世界记录保留反证跳转、作者原文与校正值", async ({ page }, info) => {
+  const denial = "这话是假的。";
+  const manuscript =
+    "第一天，唯一的青铜鼎摔碎了。第六天，唯一的青铜鼎完好无损。" +
+    denial +
+    "rule 是暗号。";
+  await indexedChapter(page, manuscript);
+  const openWorld = async () => {
+    await page
+      .getByRole("button", { name: /查全书/ })
+      .first()
+      .click();
+    await page
+      .getByRole("button", { name: /世界与时间/ })
+      .first()
+      .click();
+  };
+  await openWorld();
+  const cards = page.locator(".materials article.entry");
+  const denied = cards.filter({ hasText: "反证" });
+  await expect(denied.locator(".quote span")).toHaveText([
+    "第六天，唯一的青铜鼎完好无损。",
+    denial,
+  ]);
+  await page.screenshot({ path: info.outputPath("counter.png") });
+  await denied.locator(".quote").last().click();
+  await expect(page.locator(".source mark")).toHaveText(denial);
+  await page.screenshot({ path: info.outputPath("jump.png") });
+  await button(page, "回到第1章落笔处").click();
+  await openWorld();
+  const first = cards.filter({ hasText: "摔碎了" });
+  await expect(first.locator(":scope > small")).toContainText("物件");
+  await first.getByText("校正", { exact: true }).click();
+  await expect(first.getByLabel("作者判断")).toHaveValue("已毁坏");
+  await first.getByLabel("说明").fill("rule · restored");
+  const saved = page.waitForResponse((r) =>
+    r.url().endsWith("/memory/correct"),
+  );
+  await first.getByRole("button", { name: "保存" }).click();
+  const response = await saved;
+  expect(response.ok()).toBeTruthy();
+  expect(response.request().postDataJSON()).toMatchObject({
+    state: "destroyed",
+    summary: "rule · restored",
+  });
+  await expect(first.locator(":scope > p").first()).toHaveText(
+    "rule · restored",
+  );
+  if (!(await first.getByLabel("作者判断").isVisible()))
+    await first.getByText("校正", { exact: true }).click();
+  await first.getByLabel("作者判断").fill("restored");
+  await first.getByRole("button", { name: /保存/ }).click();
+  await expect(first.locator(":scope > small")).toContainText("restored");
+  await page.screenshot({ path: info.outputPath("author.png") });
+  await first.locator(".quote").click();
+  await expect(page.locator(".source mark")).toHaveText(
+    "第一天，唯一的青铜鼎摔碎了。",
+  );
+  await expect(page.getByRole("textbox", { name: "小说正文" })).toHaveText(
+    manuscript,
+  );
 });
