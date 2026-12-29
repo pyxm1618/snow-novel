@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7, 8, 9, 10])
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -192,6 +192,8 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章：看了两遍的密信\n\n小船。\n"
     if old_version == 9:
         text += "\n第三章：她看了三遍，终于认出了逃犯\n\n捕快。\n"
+    if old_version == 10:
+        text += "\n第三章：读了三遍才懂\n\n最后一页。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     raw = text.encode()
     expected, _ = sections(text, old_version)
@@ -212,7 +214,7 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 10
+    assert transfer.PARSER_VERSION == 11
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
@@ -231,6 +233,9 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         assert len(sections(text)[0]) == len(expected) + 1
     if old_version == 9:
         assert "第三章：她看了三遍，终于认出了逃犯" in [p["text"] for p in expected[1].paragraphs]
+        assert len(sections(text)[0]) == len(expected) + 1
+    if old_version == 10:
+        assert "第三章：读了三遍才懂" in [p["text"] for p in expected[1].paragraphs]
         assert len(sections(text)[0]) == len(expected) + 1
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
@@ -495,3 +500,65 @@ def test_conflicting_title_signals_cannot_silently_extend_a_chapter(candidate):
     assert len(rows) == 1 and candidate in [p["text"] for p in rows[0].paragraphs]
     assert rows[0].parts["boundary_issue"]
     assert len(warnings) == 1 and f"字节 {len(prefix.encode('gb18030'))} 处" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "读了三遍才懂",
+        "我读了三遍，才明白",
+        "翻到第２页才懂",
+        "她看了几遍，终于理解",
+        "看了两次，还是不懂",
+        "写过3回才记得",
+        "读完，才明白",
+        "读了三遍的信",
+        "重逢",
+    ],
+)
+@pytest.mark.parametrize(
+    "separator,before,after,stop",
+    [
+        ("：", "\n", "\n", ""),
+        ("—", "", "", "！"),
+        ("　", "　\r\n", "", ""),
+        ("", "", "", "。"),
+    ],
+)
+def test_standalone_result_phrases_follow_the_numbered_series(
+    phrase, separator, before, after, stop
+):
+    first = f"第一章{separator}旧账"
+    second = f"第２章{separator}{phrase}{stop}"
+    prefix = f"{first}\n她找到一本收支簿。\n{before}"
+    rows, warnings = sections(prefix + second + "\n" + after + "最后一页签的是她的字。")
+    assert not warnings and [row.title for row in rows] == [first, second]
+    assert rows[1].start_byte == len(prefix.encode())
+    assert "签的是" not in str(rows[0].paragraphs) and "签的是" in str(rows[1].paragraphs)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "第七章、第八章和结局都被删了。",
+        "第二章、第三章、第四章都要重写。",
+        "第２回、 第三回是他写的。",
+        "第二卷、三卷都已售罄。",
+        "第二章和第三章写完了吗？",
+        "第二章至第４章都读过了。",
+    ],
+)
+def test_enumerations_refer_to_chapters_even_on_own_lines(line):
+    text = f"第一章、校书\n给作者的批注如下。\n\n{line}\n\n她按下发送键。"
+    rows, warnings = sections(text)
+    assert len(rows) == 1 and not warnings
+    assert line in [p["text"] for p in rows[0].paragraphs]
+
+
+def test_unmatched_result_phrase_has_a_located_gap():
+    prefix = "第一章：旧账\n她找到一本收支簿。\n"
+    line = "第五章 我看了三遍，才明白"
+    rows, warnings = sections(prefix + line + "\n夜深。")
+    assert len(rows) == 1 and rows[0].parts["boundary_issue"]
+    assert line in [p["text"] for p in rows[0].paragraphs]
+    assert len(warnings) == 1 and f"字节 {len(prefix.encode())} 处" in warnings[0]

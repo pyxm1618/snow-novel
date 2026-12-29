@@ -17,6 +17,7 @@ from .actors import (
     actor_span,
     plausible_actor,
 )
+from .sources import CONTENT_LEAD, END_QUOTE, source_index
 from .store import Extraction
 
 
@@ -49,7 +50,7 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 7
+RETRACTION_VERSION = 8
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
@@ -60,6 +61,10 @@ REFERENCE = re.compile(
 WITHDRAWAL = re.compile(
     r"(?:我|他|她|作者)?(?:撤回|收回|纠正|更正)(?:刚才|方才|上述|前述|上|前面|前)?"
     r"的?(?:这|那)?(?:一?句(?:话)?|话|说法|一?番话|一?段话|所言)"
+)
+SELF_CORRECTION = re.compile(
+    r"(?:我(?:刚才|方才|刚刚)|(?:刚才|方才|刚刚)我)(?:故意|不小心)?"
+    r"(?P<denial>没有|没|并未|不曾)?(?:撒了?谎|说了?谎|(?:写|说|记|抄)错了?)"
 )
 INTRO = re.compile(
     r"(?:其实|事实上|实际上|说实话|说到底|原来|然而|可是|不过|但(?:是)?|只可惜|更正一下|后来才知道)[，,：:]*"
@@ -83,7 +88,7 @@ PREDICATE = re.compile(
 )
 FABRICATION = re.compile(
     r"(?P<agent>(?:由)?[^的是不非没未里中]{1,6}?)?"
-    r"(?:(?:编造|捏造|杜撰|瞎编|虚构|编出来|造谣|编(?=的)|骗[人你我他她们]+)的?"
+    r"(?:(?:编造|捏造|杜撰|瞎编|虚构|编出来|造谣|编(?=的)|(?:写|说|记|抄)错|骗[人你我他她们]+)的?"
     rf"(?:{CLASSIFIER}(?:{FALSE_NOUN}|故事|消息))?"
     rf"|(?:撒|说|扯)(?:下|出|过)?的?{CLASSIFIER}{FALSE_NOUN})"
 )
@@ -161,7 +166,7 @@ OBJECT_DENIAL = re.compile(
 POSSIBLE_COPY = re.compile(r"仿制|复制|赝品|假货|另一|替身")
 NONACTUAL = re.compile(r"但愿|希望|盼望|祈愿|梦见|梦到|梦中|梦里")
 OBJECT = re.compile(
-    rf"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来|{NONACTUAL.pattern}|{RECALL.pattern}|{CONDITION.pattern})"
+    rf"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来|{NONACTUAL.pattern}|{RECALL.pattern}|{CONDITION.pattern}|{CONTENT_LEAD})"
     r"([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并非|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
     rf"({STATE_CHANGE}|位于|放在|藏在|落在|留在|归于|属于)"
 )
@@ -213,6 +218,10 @@ def followup_status(text):
     conditional = sentence.startswith(("如果", "假如", "倘若"))
     if conditional:
         sentence = sentence[2:]
+    if correction := SELF_CORRECTION.fullmatch(sentence.rstrip("。！!？?")):
+        if conditional or sentence.endswith(("？", "?")):
+            return "hypothesis"
+        return "confirmed" if correction["denial"] else "negated"
     if WITHDRAWAL.fullmatch(sentence.rstrip("。！!？?")):
         return "hypothesis" if conditional or sentence.endswith(("？", "?")) else "negated"
     subject = REFERENCE.match(sentence)
@@ -344,6 +353,8 @@ def indirect_report(prefix):
 def object_name(raw):
     """A short unclassified noun can be captured together with its reporting subject."""
     raw = raw.removesuffix("并非")
+    if (intro := re.search(CONTENT_LEAD, raw)) and len(raw) - intro.end() >= 2:
+        return raw[intro.end() :]
     for marker in (NONACTUAL, RECALL, CONDITION):
         if (cue := marker.search(raw)) and len(raw) - cue.end() >= 2:
             return raw[cue.end() :]
@@ -431,7 +442,7 @@ def followup_locator(chapter):
             start = 0
         return None
 
-    return locate
+    return locate, source_index(paragraphs)
 
 
 def attach_retraction(row, chapter, locate, position, start):
@@ -466,7 +477,8 @@ def attach_retraction(row, chapter, locate, position, start):
         row["counter"] = [*existing, anchor(chapter, para, start, correction.end())]
 
 
-def complete_frame(row, chapter, locate):
+def complete_frame(row, chapter, indexes):
+    locate, source = indexes
     e = row["evidence"][0]
     para = chapter["paragraphs"][row["position"]]
     if para["id"] != e["paragraph_id"] or para["text"][e["start"] : e["end"]] != e["quote"]:
@@ -476,6 +488,32 @@ def complete_frame(row, chapter, locate):
     prior = para["text"][start : e["start"]]
     parts = BOUNDARY.split(prior)
     row["sentence_prefix"] = parts[-1] if not start or len(parts) > 1 else None
+    # Resolve the event itself, not the start of a sentence that may also
+    # describe someone reading a letter or inventing a story.
+    quote = e["quote"]
+    focus = quote.find(row.get("subject") or row["name"])
+    if row["kind"] == "object":
+        # The introduction may itself name this item. Prefer the noun
+        # attached to the state predicate over a bare occurrence in a title.
+        for item in OBJECT.finditer(quote):
+            if row["name"] in item[1]:
+                focus = item.start(1) + item[1].find(row["name"])
+                break
+    elif row["kind"] == "choice":
+        action = DECIDE.search(quote) or EXECUTE.search(quote)
+        if action:
+            focus = action.start()
+    focus = max(0, focus)
+    prefix = row["sentence_prefix"]
+    if prefix is not None:
+        prefix += quote[:focus]
+    if kind := source(row["position"], e["start"] + focus, prefix):
+        row["source_modality"] = kind
+    elif prefix and not (CONDITION.search(prefix) or CONJECTURE.search(prefix)):
+        # Discard a completed quotation only from the interpretation of
+        # the following independent clause, never from its original evidence.
+        for closed in END_QUOTE.finditer(prefix):
+            row["after_quotation"] = closed.end()
     # Recheck older framed batches, including references in the next paragraph.
     row["retraction_version"] = RETRACTION_VERSION
     # Local evidence is normally a whole sentence. A model may cite just
@@ -763,7 +801,7 @@ def cues(text):
 
 
 def extract(chapter):
-    locate = followup_locator(chapter)
+    indexes = followup_locator(chapter)
     for pos, para in enumerate(chapter["paragraphs"]):
         text = para["text"]
         if not text.strip():
@@ -789,7 +827,7 @@ def extract(chapter):
             for observation in cues(part):
                 left, right = observation.pop("clause", (0, len(part)))
                 if observation["kind"] == "alias":
-                    attach_retraction(observation, chapter, locate, pos, sentence.end())
+                    attach_retraction(observation, chapter, indexes[0], pos, sentence.end())
                 record = dict(
                     **observation,
                     **stamp,
@@ -799,7 +837,7 @@ def extract(chapter):
                     ],
                 )
                 if needs_frame(record):
-                    complete_frame(record, chapter, locate)
+                    complete_frame(record, chapter, indexes)
                 yield record
 
 

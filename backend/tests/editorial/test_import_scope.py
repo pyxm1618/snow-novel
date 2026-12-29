@@ -28,6 +28,7 @@ async def manuscript(author):
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第三章 天明。\n雾散。", "疑似章标题"),
         ("第二章：薄雾。", "为空"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 我看了两遍\n天晴。", "疑似章标题"),
+        ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 读了三遍才懂\n天晴。", "疑似章标题"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看完密信，拔剑！\n雾散。", "疑似章标题"),
         (
             "第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看了三遍，发现了逃犯\n雾散。",
@@ -103,6 +104,20 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
 @pytest.mark.parametrize(
     "opening, first_text, break_before, heading, revelation",
     [
+        (
+            "第一章：旧账",
+            "她找到一本收支簿。",
+            "\n",
+            "第二章：读了三遍才懂",
+            "最后一页签的是她的字。",
+        ),
+        (
+            "第一章：旧账",
+            "她找到一本收支簿。",
+            "",
+            "第二章：我读了三遍，才明白",
+            "最后一页签的是她的字。",
+        ),
         (
             "第一章：画像",
             "林屿递来通缉令。",
@@ -216,6 +231,9 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
                 last["id"],
                 heading,
                 revelation,
+                "读了三遍才懂",
+                "才明白",
+                "最后一页",
                 "逃犯",
                 "捕快",
                 "遗书",

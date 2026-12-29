@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 10
+PARSER_VERSION = 11
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -24,6 +24,9 @@ REFERENCE = re.compile(
     rf"|^(?:翻|看|读|写)(?:完了|过了|了[几0-9０-９{NUMERALS}]+[遍次回]|到第)"
 )
 MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
+ENUMERATION = re.compile(
+    rf"(?:[、,，和与及或至到]|以及)\s*(?:第\s*)?[0-9０-９{NUMERALS}]+\s*[章回卷]"
+)
 READ_TIMES = rf"好?[几0-9０-９{NUMERALS}]+[遍次回]"
 READ_COUNT = re.compile(rf"^(?:了|过)?{READ_TIMES}")
 # In a comment the chapter itself can be the object, with a count or page
@@ -130,10 +133,24 @@ READING_ACTION = re.compile(
     rf"(?P<subject>{READER})(?:(?P<extent>{READING_EXTENT})了?|[读看翻写](?:[完过懂]了?|了))"
 )
 READING_RESULT = (
-    r"(?:却|可是|可)?(?:才|终于|还[是]?|仍[然旧]?|都|也|始终)?(?:没[有能]?|未|不|无法)?"
-    r"(?:[读看翻写]?(?:懂|完|明白)|记得|理解|解|敢?(?:往下|接着|继续)[读看翻写])了?"
+    r"(?P<modifier>(?:却|可是|可)?(?:才|终于|还[是]?|仍[然旧]?|都|也|始终)?(?:没[有能]?|未|不|无法)?)"
+    r"(?P<predicate>[读看翻写]?(?:懂|完|明白)|记得|理解|解|敢?(?:往下|接着|继续)[读看翻写])了?"
 )
 READING_SENTENCE = re.compile(rf"{READER}{READING_EXTENT}{READING_RESULT}")
+READING_OUTCOME = re.compile(rf"{READING_ACTION.pattern}\s*[{CLAUSES}]?\s*{READING_RESULT}")
+
+
+def ambiguous_outcome(stem: str) -> bool:
+    """A bare result can describe an event in the story or a reader's reaction."""
+    phrase = READING_OUTCOME.fullmatch(stem)
+    if not phrase:
+        return False
+    # A named reader plus an assessment or a reference to continuing or
+    # finishing the chapter can identify commentary. Otherwise use layout.
+    return not phrase["subject"] or (
+        phrase["modifier"] in {"", "才", "终于"}
+        and not phrase["predicate"].endswith(tuple("读看翻写完"))
+    )
 
 
 def comments_on_chapter(stem: str, style: str, punctuated: bool) -> bool:
@@ -178,6 +195,9 @@ def title_boundary(
     tail = suffix.lstrip()
     if not tail:
         return True
+    if version >= 11 and ENUMERATION.match(tail):
+        # A second ordinal makes the list separator part of a reference.
+        return False
     if style != "explicit" and tail[0] in CLAUSES + "。｡？！?!":
         if version >= 10 and not tail.rstrip(CLOSERS).endswith(tuple(STOPS)):
             return "章号后直接接分句标点，无法确认题名"
@@ -200,6 +220,8 @@ def title_boundary(
             if decision is not None:
                 return decision
         else:
+            if version >= 11 and ambiguous_outcome(stem):
+                return True if strong_layout else "缺少明确的题名分隔、空行或连续同格式章号"
             if comments_on_chapter(stem, style, punctuated):
                 return False
             if not any(c.isalnum() for c in stem):

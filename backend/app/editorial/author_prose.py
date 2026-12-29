@@ -147,7 +147,7 @@ def unsafe_prose(value, sources=()):
     return False
 
 
-SCORE_ITEM = re.compile(r"[本此该这](?:一|个)?(?:项|维度|标准|部分|条)|现稿|本版")
+SCORE_ITEM = re.compile(r"(?:[本此该这](?:一|个)?|当前)(?:项|维度|标准|部分|条)|现稿|本版")
 OTHER_SCORE = re.compile(
     r"(?:另[一个]*|其他|上[一个]*|前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版|轮)|"
     r"旧稿|旧版|原分|原评分|原先|原本|本来|当初|曾经|先前|上次|起初|最初|当时"
@@ -160,10 +160,11 @@ SCORE_SPEAKER = re.compile(
 SCORE_CHANGE = re.compile(r"(?:调整|调|改|升|降|重评|提高|降低)[为成到至]$")
 CONTINUED_ACTION = re.compile(r"(?:同时|并且|并|又|还|再|却|而是|实际|最终)+")
 NOT_A_TOTAL = re.compile(
-    r"扣|加分|减分|满分|分项|贡献|相差|还差|并非|而非|没(?:有|给|打|评)|"
-    r"若|如果|假如|假设|倘|要是|"
-    r"不(?:会|能|该|应|可|是|给|打|评|止)|未给"
+    r"扣|加分|减分|满分|分项|小项|贡献|相差|还差|并非|而非|没(?:有|能|给|打|评)|"
+    r"若|如果|假如|假设|倘|要是|即便|即使|是否|能否|"
+    r"不(?:会|能|该|应|可|是|给|打|评|止|等于|认为|到|足|及)|未(?:给|能|达到)"
 )
+RELATIVE_AMOUNT = re.compile(r"(?:增加|减少|超过|高于|低于|[加减]了?|[高低多少]了)$")
 DIGITS = str.maketrans(
     {
         **dict(zip("〇一二三四五六七八九", "0123456789", strict=True)),
@@ -184,6 +185,30 @@ SCORE_FORMAT = str.maketrans("", "", ":*【】[]()")
 FOOTNOTE = re.compile(r"(?<=[\d分十\]】）)])[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
 
 
+def narrative_amount(prefix, unit, tail):
+    """A figurative degree, share of a whole or intensifier has no score owner."""
+    if prefix.endswith("入木") or tail.startswith(("来自", "归于", "源于")):
+        return True
+    if not tail:
+        return False
+    if tail.startswith("的") and prefix.endswith(("有", "占")):
+        return True
+    if prefix.endswith("有") and not prefix.endswith(("只有", "仅有", "能有")):
+        return True
+    if prefix.endswith(("带着", "透出")):
+        return True
+    if unit[0] != "十分":
+        return False
+    # 十分 can modify a following adjective. Require a genuine scoring
+    # context only for this ambiguous unit, never for a literal mark.
+    if prefix.endswith("得"):
+        item = SCORE_ITEM.search(prefix)
+        return not (item and item.end() == len(prefix) - 1)
+    if re.search(r"(?:评分|得分|分数|分值)(?:理由|依据|原因|标准)", prefix):
+        return True
+    return not (SCORE_NOUN.search(prefix) or SCORE_ACTION.search(prefix))
+
+
 def owns_mark(prefix, unit, tail, *, continuing):
     """Distinguish a current grade from another item's mark or a narrative quantity."""
     if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix):
@@ -194,40 +219,33 @@ def owns_mark(prefix, unit, tail, *, continuing):
         return not tail and not unit["tenths"]
     if tail.startswith(("的话", "以上的", "以下的")) or prefix.endswith(("从", "由")):
         return False
+    if RELATIVE_AMOUNT.search(prefix) or narrative_amount(prefix, unit, tail):
+        return False
+    # The reason belongs to one criterion. Explicit ownership binds a point
+    # value regardless of the wording between the subject and the amount.
     item = SCORE_ITEM.search(prefix)
-    # Only an actual grading verb makes a proportion into a grade. A
-    # complement such as 写得十分克制 is not a declaration of ten points.
-    if tail.startswith("的") and prefix.endswith(("有", "占")):
+    if item and re.search(r"没|未", prefix[item.end() :]):
         return False
-    if unit[0] == "十分" and tail and prefix.endswith("得"):
-        return bool(item and item.end() == len(prefix) - 1)
-    predicates = list(SCORE_ACTION.finditer(prefix))
-    name = SCORE_NOUN.search(prefix)
-    if not item:
-        if not (
-            SCORE_SPEAKER.match(prefix)
-            or SCORE_ACTION.match(prefix)
-            or SCORE_NOUN.match(prefix)
-            or (continuing and CONTINUED_ACTION.match(prefix))
-            or SCORE_CHANGE.fullmatch(prefix)
-        ):
-            return False
-        # An unbound named recipient between 给 and a mark is a different
-        # question. A named current dimension was normalized to 本项.
-        if predicates and predicates[0][0].startswith("给") and predicates[0].end() != len(prefix):
-            return False
-    if name and not prefix[name.end() :].startswith(("理由", "依据", "原因", "标准")):
+    if item or SCORE_NOUN.match(prefix):
         return True
-    if SCORE_CHANGE.search(prefix) or (item and prefix.endswith(("是", "为", "就"))):
-        return True
-    if predicates and (predicates[-1].end() == len(prefix) or (item and item.end() == len(prefix))):
-        return True
-    if unit["tenths"]:
+    # A named recipient after 给 can be a different criterion. The actual
+    # criterion name has already been resolved to 本项.
+    first = SCORE_ACTION.search(prefix)
+    if prefix.startswith(("我把", "我对")) or (
+        first and first[0].startswith("给") and first.end() != len(prefix)
+    ):
         return False
-    if item and item.end() == len(prefix):
-        # 十分 before an adjective is an intensifier, not a ten out of ten.
-        return unit[0] != "十分" or not tail
-    return prefix.startswith(("最多", "至多", "只能", "仅有"))
+    if prefix.startswith("我"):
+        return True
+    if continuing and CONTINUED_ACTION.match(prefix):
+        return True
+    # Unattributed fragments still require an explicit scoring context.
+    return bool(
+        SCORE_ACTION.match(prefix)
+        or SCORE_CHANGE.fullmatch(prefix)
+        or prefix.startswith(("最多", "至多", "只能", "仅有"))
+        or (SCORE_SPEAKER.match(prefix) and (first or SCORE_NOUN.search(prefix)))
+    )
 
 
 def stated_scores(clause):

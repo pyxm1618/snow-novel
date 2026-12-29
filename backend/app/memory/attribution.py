@@ -117,17 +117,21 @@ def qualify_choice(row):
         if text is None:
             status = "uncertain", "缺少完整语境，无法确认这项选择。"
             break
+        if not i:
+            text = text[row.get("after_quotation", 0) :]
         if status := decision_status(assertion_text(text)):
             break
     if retracted(row):
         status = "negated", "紧随原句的更正指向前述说法，实际决定者待核。"
+    elif row.get("source_modality"):
+        status = row["source_modality"], "引文属于另一层陈述，暂不能确认实际选择。"
     elif row.get("qualification"):
         status = row["qualification"], "紧随原句的补充表明这项决定尚待核实。"
     if not status:
         if (
             row["source"] == "local"
             and row.get("state") in {"mention", "uncertain"}
-            and assertion_text(sentence) != sentence
+            and (row.get("after_quotation") or assertion_text(sentence) != sentence)
         ):
             row = dict(row, state="appearance")
         modality = row.get("modality", "uncertain" if row["source"] == "model" else "fact")
@@ -191,8 +195,16 @@ def qualify_knowledge(row):
     start = location + len(subject) if location != -1 else 0
     verb = CHANNEL.search(quote, start)
     prefix = before + quote[: verb.start() if verb else start]
+    prefix = prefix[row.get("after_quotation", 0) :]
     if verb and verb.lastgroup == "withdrawn":
         return dict(row, state="withdrawn", channel=verb[0], reason="原文写明信念已改变。")
+    if row.get("source_modality"):
+        return dict(
+            row,
+            state="uncertain",
+            modality=row["source_modality"],
+            reason="引述内容不足以证明本人已接收消息。",
+        )
     if retracted(row) or row.get("qualification"):
         return dict(
             row,
@@ -246,8 +258,12 @@ def qualify_object(row):
         reason = "引文缺少完整语境，暂不能确认物件状态。"
         modality = "uncertain"
     else:
-        assertion = object_assertion(sentence, row["name"])
-        modality = object_modality(assertion, row["name"]) or row.get("qualification")
+        assertion = object_assertion(sentence[row.get("after_quotation", 0) :], row["name"])
+        modality = (
+            row.get("source_modality")
+            or object_modality(assertion, row["name"])
+            or row.get("qualification")
+        )
         if not modality:
             # A legacy local reader may have counted an appended affirmation
             # as a hedge. Do not upgrade an independent model judgement.
@@ -262,7 +278,7 @@ def qualify_object(row):
         reason = {
             "hypothesis": "原文涉及疑问、愿望、想象或条件，暂不能确认物件状态。",
             "negated": "原文否定了这项说法，物件状态仍待核。",
-            "claim": "原文仅有转述或传闻，物件状态仍待核。",
+            "claim": "原句属于引文、转述或传闻，物件状态仍待核。",
             "uncertain": "原句含回忆或其他限定，暂不能确认物件状态。",
         }[modality]
     return dict(row, modality=modality, state="待核", reason=reason, summary=quote)
@@ -295,8 +311,8 @@ def qualify(row):
         return qualify_object(row)
     if row["kind"] == "thread" and row.get("state") != "mention":
         sentence = assertion_frame(row)
-        text = assertion_text(sentence) if sentence else ""
-        modality = row.get("qualification")
+        text = assertion_text(sentence[row.get("after_quotation", 0) :]) if sentence else ""
+        modality = row.get("source_modality") or row.get("qualification")
         if retracted(row):
             modality = "negated"
         elif not text:
