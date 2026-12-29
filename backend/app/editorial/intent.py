@@ -21,7 +21,7 @@ CONDITION = re.compile(r"^(?:若|如果|假如|假设|一旦|倘|要是|只要|�
 MAIN_CLAUSE = re.compile(r"[,、:]|(?=(?:就|那么)(?:应|必须|务必|建议|不宜|请))")
 REPORTED = re.compile(
     r"^(?:另一位|另一名|部分|有位|某位)?(?:他|她|角色|人物|主角|读者|作者|老师|旁白|叙述者|编者按|剧中人|对方|原文|台词)"
-    r"(?:们|的|曾|也|会|都|却|本人|明确|强烈|提出)*(?:意见|主张|建议|要求|决定|认为|说|写|想|希望|坚持|喊|问)"
+    r"(?:们|的|曾|也|会|都|却|本人|明确|强烈|提出|这样|如此|这么)*(?:意见|主张|建议|要求|决定|认为|说|写|想|希望|坚持|喊|问)"
 )
 CONSEQUENCE = re.compile(
     r"(?:就|将|可能|反而|只|则|也|便)?会(?:让|使|削弱|破坏|失去|丢失|损失|影响|失掉|少|抹去|导致|冲淡|打断|打破|错过|减弱)|(?:就|反而|便|则)(?:失去|缺少|没法|无法|不再|不完整)"
@@ -34,11 +34,14 @@ RULING_VERBS = {
     "modify": r"改正|修改|修正",
 }
 FRONTED = re.compile(rf"({ORIGINAL})(.*?)({'|'.join(RULING_VERBS.values())})(?=$|了|才)")
-ELLIPTICAL = re.compile(r"(?:撤回|撤销|推翻|维持)$")
+ELLIPTICAL = re.compile(
+    rf"(?P<withdraw>{RULING_VERBS['withdraw']})$|(?P<overturn>推翻)$|(?P<uphold>维持)$"
+)
+RULING_SPEAKER = re.compile(r"(?:据此|因此|故)?(?:我们?)?(?:现在?)?")
 ACTION = re.compile(
     "|".join(rf"(?P<{name}>(?:{verbs}){ORIGINAL})" for name, verbs in RULING_VERBS.items())
     + r"|(?P<unchanged>原判不变)|(?P<revised>改判)"
-    r"|(?P<remove>删[掉除去减]?|去[除掉]|拿掉|移除|舍弃|砍掉|剔除|抹掉)"
+    r"|(?P<remove>删[掉除去减]?|去[除掉]|拿掉|移除|舍弃|砍[掉去]?|剔除|抹掉)"
     r"|(?P<keep>保留|留下来?|留住|留着|留用|留(?=$|这|此|它|原句))"
     r"|(?P<review>重看|再看|复核|检查|重新审视|重审|推敲|修改|调整|改动)"
 )
@@ -175,12 +178,11 @@ def advice(text, literals=None, *, ruling=False):
         clause = FRONTED.sub(verb_first, clause)
         # An objectless decision in the ruling field refers to the appealed
         # decision. An explicit other subject takes precedence.
-        if (
-            ruling
-            and (verb := ELLIPTICAL.search(clause))
-            and operators(clause[: verb.start()])[0] in {"", "我", "我们"}
-        ):
-            clause += "原判"
+        if ruling and (verb := ELLIPTICAL.search(clause)):
+            speaker, affirmative = operators(clause[: verb.start()])
+            if RULING_SPEAKER.fullmatch(speaker):
+                yield Advice(verb.lastgroup, affirmative, "")
+                continue
         verbs = list(ACTION.finditer(clause))
         for index, verb in enumerate(verbs):
             start = verbs[index - 1].end() if index else 0
@@ -189,6 +191,14 @@ def advice(text, literals=None, *, ruling=False):
             after = clause[verb.end() : end]
             if CONSEQUENCE.search(after) and not STANCE.search(before):
                 continue
+            # In a proposal the perfective particle can mark the requested
+            # result. In a narrative, a completed action is still just evidence.
+            if (
+                verb.lastgroup == "remove"
+                and after == "了"
+                and (STANCE.search(before) or before.startswith(("把", "将")))
+            ):
+                after = ""
             if after.startswith(("了", "过", "时", "后", "会", "将会", "的话", "可能")):
                 continue
             if after.startswith(("的证据", "的理由", "的说法", "的要求", "尚无依据")):

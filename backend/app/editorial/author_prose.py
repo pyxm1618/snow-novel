@@ -4,8 +4,10 @@ import re
 
 from .intent import (
     BOUNDARY,
+    CONDITION,
     QUOTED,
     REPORTED,
+    STANCE,
     action_prefix,
     advice,
     assertions,
@@ -43,8 +45,13 @@ REPLACEMENT = re.compile(
     rf"(?:用|以|拿){INTRO}:?“”(?:来|直接)?{SUBSTITUTE}(?:“”|原句|原文|这句|此处|这段)"
 )
 INSERTION = re.compile(
-    r"改用|直接用|换[为成作]|改写|重写|(?:建议|可以|不妨|请|直接|这样)写|替换|[加放补插接][入在到上进]|"
+    r"改用|直接用|换[为成作]|改写|重写|直接写|替换|[加放补插接][入在到上进]|"
     r"(?:这样|如下)(?:处理|落笔|收尾)"
+)
+# A quotation consumes its own punctuation. A colon outside it can instead
+# introduce a complete unquoted sentence.
+PASSAGE = re.compile(
+    QUOTED.pattern + r'|[:：][\r\n]*(?P<bare>[^:：。!?！？“‘「『"\r\n]+[。!?！？])'
 )
 METRIC = re.compile(
     r"稿费|稿酬|收入|收益|[日月年]入|推荐量|订阅量?|留存率|流失率|追读率?|阅读转化率"
@@ -58,26 +65,41 @@ UNCERTAIN = re.compile(
 )
 
 
-def offers_sentence(text, sources):
-    """A terminal piece of quoted copy offered for insertion needs an original source."""
-    for quote in QUOTED.finditer(text):
-        words = quote[0][1:-1]
-        if not words.endswith(("。", "!", "…", ".")):
+def insertion_requested(lead):
+    """Find the governing instruction, keeping a reported or hypothetical use separate."""
+    sentence = BOUNDARY.split(QUOTED.sub("“”", lead).rstrip(":。\r\n"))[-1]
+    clause = sentence.rsplit(",", 1)[-1]
+    if REPORTED.match(sentence) or REPORTED.match(clause) or CONDITION.match(clause):
+        return False
+    verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
+    if not verb and clause.endswith("写"):
+        # The object is the whole following sentence. The editor may qualify
+        # the writing instruction without changing its object.
+        verb = STANCE.search(clause)
+    return bool(verb and action_prefix(clause[: verb.start()])[1])
+
+
+def unsafe_statement(text, sources):
+    """Exclude only verbatim bound sentences before checking explicit offers."""
+    pieces = []
+    start = 0
+    for passage in PASSAGE.finditer(text):
+        words = passage["bare"] or passage[0][1:-1]
+        if not words.endswith(("。", "!", "?", "！", "？", "…", ".")):
             continue
-        if text[quote.end() :] and text[quote.end()] not in "。!;,\r\n":
+        if any(words in source for source in sources):
+            # Keep the object of a replacement visible to the grammar. Its
+            # genuine source cannot vouch for the other, newly offered text.
+            pieces.append(text[start : passage.start()].rstrip(":： \r\n") + "原句")
+            start = passage.end()
             continue
-        # Mask earlier quotations, including the proposed object of replacement.
-        lead = QUOTED.sub("“”", text[: quote.start()]).rstrip(":。\r\n")
-        sentence = BOUNDARY.split(lead)[-1]
-        clause = sentence.rsplit(",", 1)[-1]
-        if REPORTED.match(sentence) or REPORTED.match(clause):
+        tail = text[passage.end() :].lstrip(" ")
+        if not passage["bare"] and tail and tail[0] not in "。!！;,；，\r\n":
             continue
-        verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
-        if not verb or not action_prefix(clause[: verb.start()])[1]:
-            continue
-        if not any(words in compact(source) for source in sources):
+        if insertion_requested(compact(text[: passage.start()])):
             return True
-    return False
+    pieces.append(text[start:])
+    return offers_prose_or_predicts_results(compact("".join(pieces)))
 
 
 def offers_prose_or_predicts_results(text):
@@ -102,6 +124,8 @@ def offers_prose_or_predicts_results(text):
                 and (PROMISE.search(clause) or re.search(r"\d+%", clause))
             ):
                 return True
+            if CONDITION.match(clause):
+                continue
             for match in REPLACEMENT.finditer(clause):
                 _, affirmative = action_prefix(clause[: match.start()])
                 if affirmative:
@@ -112,8 +136,7 @@ def offers_prose_or_predicts_results(text):
 def unsafe_prose(value, sources=()):
     """Check model prose, never the author's literal evidence or its saved context."""
     if isinstance(value, str):
-        text = compact(value)
-        return offers_prose_or_predicts_results(text) or offers_sentence(text, sources)
+        return unsafe_statement(value, sources)
     if isinstance(value, list):
         return any(unsafe_prose(v, sources) for v in value)
     if isinstance(value, dict):
@@ -130,31 +153,52 @@ NO_SCORE = re.compile(
     r"(?:不适用|缺证|(?:证据|依据|材料)不足|(?:缺少|缺乏|没有|无)(?:足够的?)?(?:评分)?(?:证据|依据))$"
 )
 SCORE_UNIT = re.compile(
-    r"(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?:/10分?)?|/10分?)"
+    r"(?<![\d.零〇一二两三四五六七八九十])(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?:/10分?)?|/10分?)"
     r"(?=$|[()，,.]|而非|而不是|是|因为|(?:才|更|较|比较|最)?合适)"
 )
-SCORE_PREFIX = re.compile(
-    r"(?P<item>[本此该这](?:一|个)?(?:项|维度|标准|部分|条)(?:指标|标准)?|本次|这次|本版|现稿)"
-    r"|(?P<grade>评分|打分|得分|给分|分值|分数|定分|评定|给出?|打|得|评|定为|只值|只有)"
-    r"|(?P<limit>最多|至多|只能|仅有)"
-    r"|(?P<modifier>我们?|的|只|仅|应[该当]?|最终|总共|仍|会|决定|建议|认为|目前|现在|暂时|在|也|就|能|为|是|对)"
+SCORE_ITEM = re.compile(r"[本此该这](?:一|个)?(?:项|维度|标准|部分|条)|现稿|本版")
+OTHER_SCORE = re.compile(
+    r"(?:另[一个]*|其他|上[一个]*|前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版)|旧稿|旧版|原分"
+)
+SCORE_ACT = re.compile(r"评分|打分|得分|给分|分值|分数|定分|评定|给|打|得|评|定为|只值|只有")
+SCORE_SPEAKER = re.compile(
+    r"(?:我们?|本次|这次|现在|目前|最[多终后]|至多|只能|仅有|建议|暂时|仍|只|仅|应|会|决定|认为|总共)"
+)
+NOT_A_TOTAL = re.compile(
+    r"扣|加分|减分|满分|贡献|相差|还差|上升|下降|并非|没有|不(?:会|能|该|应|可|是|给|打|评)|未给"
+)
+MISSING_BASIS = re.compile(
+    r"(?:不具备|未具备|不满足|未满足|没有|缺乏|缺少|尚无|不足以)"
+    r".*?(?:评分|给分|打分|定分|判分|计分).*?(?:条件|要求|材料|依据|基础|证据)"
 )
 
 
 def stated_score(clause):
-    """Consume one score expression, stopping at any unrelated subject or negation."""
-    cursor = 0
-    explicit = False
-    while token := SCORE_PREFIX.match(clause, cursor):
-        explicit |= token.lastgroup != "modifier"
-        cursor = token.end()
-    if cursor and not explicit:
-        return None
-    unit = SCORE_UNIT.match(clause, cursor)
+    """Find the unit first. Intervening modifiers do not change its owner."""
+    unit = SCORE_UNIT.search(clause)
     if not unit:
         return None
+    prefix = clause[: unit.start()]
+    if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix):
+        return None
+    if prefix and not SCORE_ITEM.search(prefix):
+        # Do not attach a different named dimension to this score, including
+        # a direct object between 给 and a second verb (给人物动机打…).
+        if not (SCORE_ACT.match(prefix) or SCORE_SPEAKER.match(prefix)):
+            return None
+        act = SCORE_ACT.search(prefix)
+        if act and act[0] == "给" and prefix[act.end() :] not in {"", "出", "到", "得到", "了"}:
+            return None
+        if not act and not prefix.startswith(("最多", "至多", "只能", "仅有")):
+            return None
     number = unit["number"].replace("两", "二").replace("零", "〇")
     return int(number) if number.isdecimal() else "〇一二三四五六七八九十".index(number)
+
+
+def declines_score(clause):
+    if OTHER_SCORE.search(clause) or re.search(r"并非|不是说|不代表|并不意味着", clause):
+        return False
+    return NO_SCORE.search(clause) or MISSING_BASIS.search(clause)
 
 
 def checked_score(score, reason, kinds, dimension=""):
@@ -170,7 +214,7 @@ def checked_score(score, reason, kinds, dimension=""):
     for clause in clauses:
         if (value := stated_score(clause)) is not None and value != score:
             return None, "评分理由明确给出的分值与结果不一致，已暂停该项评分"
-    if score is not None and any(NO_SCORE.search(c) for c in clauses):
+    if score is not None and any(declines_score(c) for c in clauses):
         return None, "评分理由表明不能定分，已暂停该项评分。" + reason
     return score, reason
 

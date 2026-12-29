@@ -130,10 +130,13 @@ class Session:
                 },
             )
             raise ModelFailure("模型答卷未通过结构核验，已保留失败记录") from None
-        # Draft candidates are checked individually at binding so one bad
-        # suggestion cannot discard valid siblings. Guard other replies before
-        # any of their text reaches a trace, preview or revision.
-        if unsafe_prose(validated.model_dump(exclude={"candidates"})):
+        # Initial and revised candidates need their server-bound citations to
+        # distinguish existing text from new prose. Both go through bind()
+        # before use. Check every other field before it can reach the trace.
+        deferred = {"candidates"}
+        if stage == "verdict" and validated.decision == "modify":
+            deferred.update({"replacement", "additional_replacements"})
+        if unsafe_prose(validated.model_dump(exclude=deferred)):
             raise ModelFailure(UNSAFE)
         return validated, receipt
 

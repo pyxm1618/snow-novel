@@ -130,7 +130,10 @@ async def test_independent_answer_requires_matching_neutral_object(manuscript, p
     task = next(p["task"]["neutral_review"] for n, p, _ in provider.calls if n == "Draft")
     assert task["dimensions"] == [first["assessments"][0]["dimension"]]
     assert "positive" not in str(task) and target not in str(task)
-    assert task["questions"][0]["objects"][0]["subject"] == "钟楼"
+    question = task["questions"][0]
+    assert "objects" not in question and "dimension" not in question
+    assert question["anchors"] == [{"ref": "p1", "start": 0, "end": 11}]
+    assert question["criterion_ids"] == [first["assessments"][0]["criterion_id"]]
     current = (await m[0].get(route_for(m, first))).json()
     if reason == "elsewhere":
         assert second["verification"] == "complete" and current["report_revision"] == 2, second

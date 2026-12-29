@@ -13,8 +13,15 @@ def proposition(fact):
 
 
 def blind_focus(report, target):
+    """Private matching keys. Only neutral_questions builds the second editor's input."""
     named_grade = "finding_ids" in target
     ids = set(target["finding_ids"] if named_grade else [target["id"]])
+    grades = [
+        a
+        for a in report["assessments"]
+        if a["route"] == target["route"]
+        and (a["id"] == target["id"] if named_grade else target["id"] in a["finding_ids"])
+    ]
     questions = []
     origins = []
     for item in report["findings"]:
@@ -27,6 +34,11 @@ def blind_focus(report, target):
         questions.append(
             {
                 "dimension": item["dimension"],
+                "criterion_ids": [
+                    grade["criterion_id"]
+                    for grade in grades
+                    if grade.get("criterion_id") and item["id"] in grade["finding_ids"]
+                ],
                 "perspective": basis["perspective"],
                 "extent": basis["extent"],
                 "objects": [proposition(f) for f in basis["facts"]],
@@ -34,12 +46,6 @@ def blind_focus(report, target):
                 "cut": basis.get("cut"),
             }
         )
-    grades = [
-        a
-        for a in report["assessments"]
-        if a["route"] == target["route"]
-        and (a["id"] == target["id"] if named_grade else target["id"] in a["finding_ids"])
-    ]
     return {
         "perspective": target["route"],
         "dimensions": [a["dimension"] for a in grades],
@@ -62,7 +68,19 @@ def neutral_questions(focus, scope, request):
             if not row or anchor["start"] < row.start or anchor["end"] > row.end:
                 raise ModelFailure("另审原题已越过可查范围，原判保留")
             ranges.append({"ref": row.ref, "start": anchor["start"], "end": anchor["end"]})
-        tasks.append({**item, "anchors": ranges})
+        # The first editor's label and even its subject, predicate and time
+        # can contain conclusions. Only frozen criteria, enums and positions
+        # belong here. Resolve all prose matching after the blind submission.
+        cut = item["cut"]
+        tasks.append(
+            {
+                "criterion_ids": item["criterion_ids"],
+                "perspective": item["perspective"],
+                "extent": item["extent"],
+                "anchors": ranges,
+                "cut": {k: cut[k] for k in ("ref", "start", "offset")} if cut else None,
+            }
+        )
     return {
         "route": focus["perspective"],
         "dimensions": focus["dimensions"],
@@ -86,12 +104,17 @@ def answers(question, opinion, basis):
         return False
     if question["cut"] != basis.get("cut"):
         return False
-    if question["dimension"] != opinion["dimension"]:
+    criteria = set(question["criterion_ids"])
+    if criteria and not criteria.intersection(basis["criterion_ids"]):
         return False
     objects = [proposition(f) for f in basis["facts"]]
     if question["objects"]:
         # The same event may be disproved by testimony in a different paragraph.
         return all(key in objects for key in question["objects"])
+    # A free reading without a fact or an anchored standard still needs a
+    # matching topic as well as a shared location. Never supply that topic.
+    if not criteria and question["dimension"] != opinion["dimension"]:
+        return False
     return any(overlaps(a, e) for a in question["anchors"] for e in opinion["evidence"])
 
 
@@ -107,10 +130,12 @@ def verify_submission(focus, report):
             for op in report["findings"]
             if op["status"] == "verified" and answers(question, op, report["basis"][op["id"]])
         }
-        if not matches:
+        covered = {c for key in matches for c in report["basis"][key]["criterion_ids"]}
+        if not matches or not set(question["criterion_ids"]) <= covered:
             raise ModelFailure("另审没有核实原题的对象、视角、时间与维度，原判保留")
         if focus["named_grade"] and not any(
             a["dimension"] in focus["dimensions"]
+            and a["criterion_id"] in question["criterion_ids"]
             and a["score"] is not None
             and matches.intersection(a["finding_ids"])
             for a in report["assessments"]

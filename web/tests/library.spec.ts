@@ -323,12 +323,65 @@ test("同版校正遇到外部更新，保留输入且不自动覆写", async ({
   expect(writes).toEqual([409]);
 });
 
+test("全书换版期间已等完的查名不再等第二次防抖", async ({ page }) => {
+  await page.clock.install();
+  await importText(page, ["岸边的阮衡轻叩船舷。"]);
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
+  const input = page.getByRole("textbox", { name: "查全书" });
+  const searches: unknown[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/memory/search")) searches.push(r.postDataJSON());
+  });
+  await page.route(
+    "**/memory?section=all&page=1&*",
+    async (route) => {
+      const url = new URL(route.request().url());
+      const result = await page.request.post(url.pathname + "/correct", {
+        headers: { "X-Snow-Novel": "1" },
+        data: {
+          kind: "person",
+          action: "create",
+          name: "舟客",
+          operation_id: randomUUID(),
+          base_version: Number(url.searchParams.get("memory_version")),
+          revision: Number(url.searchParams.get("revision")),
+        },
+      });
+      expect(result.status()).toBe(200);
+      await input.fill("阮衡");
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  await page.keyboard.press("Meta+k");
+  const panel = page.locator(".library");
+  await expect(panel).toContainText("资料版次有变化");
+  await page.clock.runFor(499);
+  expect(searches).toEqual([]);
+  await page.clock.runFor(1);
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(10);
+      return panel.locator("article.entry .quote span").allTextContents();
+    })
+    .toEqual(["阮衡"]);
+  await expect(input).toBeFocused();
+  await page.clock.runFor(500);
+  expect(searches).toEqual([{ q: "阮衡", page: 1 }]);
+});
+
 test("连续换版不反复下载全书，重试后仅显示新资料", async ({ page }) => {
   await importText(page, ["黑夜里的渡口。"]);
   let races = 0;
+  const input = page.getByRole("textbox", { name: "查全书" });
+  const searches: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/memory/search")) searches.push(r.postDataJSON().q);
+  });
   await page.route("**/memory?section=all&page=1&*", async (route) => {
     const url = new URL(route.request().url());
     races++;
+    if (races === 1) await input.fill("渡口");
     if (races <= 3) {
       const result = await page.request.post(url.pathname + "/correct", {
         headers: { "X-Snow-Novel": "1" },
@@ -350,12 +403,15 @@ test("连续换版不反复下载全书，重试后仅显示新资料", async ({
     timeout: 13000,
   });
   expect(races).toBe(3);
+  expect(searches).toEqual([]);
+  await input.clear();
   await button(page, "重试").click();
   await expect(page.locator(".results")).toContainText("舟客3");
   await expect(
     page.locator(".results button.entry").filter({ hasText: /舟客/ }),
   ).toHaveCount(3);
   expect(races).toBe(4);
+  expect(searches).toEqual([]);
 });
 
 test("修改正文及撤销不会重新激活旧审阅", async ({ page }) => {

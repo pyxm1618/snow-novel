@@ -105,6 +105,11 @@ export function Lookup(props: LookupProps) {
   const ids = new Set(scope === "全书" ? [] : chapters.map((c) => c.id));
   const lo = scope === "全书" ? undefined : chapters[0]?.id;
   const hi = scope === "全书" ? undefined : chapters.at(-1)?.id;
+  // 换版可以中断请求，但同一次输入已等过的时间仍然有效。
+  const searchAfter = useRef(0);
+  useEffect(() => {
+    searchAfter.current = performance.now() + 500;
+  }, [path, scope, lo, hi, query, tab, dirty, page, end, composing]);
   useEffect(() => {
     setHits([]);
     setPending(false);
@@ -127,7 +132,11 @@ export function Lookup(props: LookupProps) {
     }
     setPending(true);
     const controller = new AbortController();
+    const delay = searchAfter.current
+      ? Math.max(0, Math.ceil(searchAfter.current - performance.now()))
+      : 500;
     const timer = setTimeout(async () => {
+      searchAfter.current = 0;
       try {
         if (end && props.selection)
           cite(
@@ -166,13 +175,14 @@ export function Lookup(props: LookupProps) {
       } finally {
         if (!controller.signal.aborted) setPending(false);
       }
-    }, 500);
+    }, delay);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
   }, [
     path,
+    scope,
     lo,
     hi,
     query,

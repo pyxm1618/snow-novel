@@ -53,7 +53,7 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 5
+RETRACTION_VERSION = 6
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
@@ -71,16 +71,43 @@ INTRO = re.compile(
 OPERATOR = re.compile(
     r"(?P<uncertain>可能|或许|也许|恐怕|大概|未必|不一定|难道|莫非|究竟|到底|是否|是不是|会不会|会|如果|假如)"
     r"|(?P<negative>并非|不是|不曾|没有|算不上|并未|未|非|不(?!过))"
-    r"|(?:当然|其实|原来|显然|完全|根本|确实|果然|的确|当真|从来|绝对|只不过|不过|已经|已被证实|"
-    r"只是|仅仅|仅|纯属|实属|全|都|均|只|却|并|绝|决|已|也|还|仍|是|乃|系|属(?!实))"
+    r"|(?:当然|其实|原来|显然|完全|截然|恰好|根本|确实|果然|的确|当真|从来|绝对|只不过|不过|已经|已被证实|"
+    r"只是|仅仅|仅|纯属|实属|全|都|均|只|却|并|绝|决|已|也|还|仍|是|乃|系|实为|为|属(?!实))"
 )
+# A classifier can appear with or without an explicit numeral, on either
+# side of a relative clause. It carries no information about truth.
+CLASSIFIER = r"(?:一?[派句个场则种番段])?"
+FALSE_NOUN = r"(?:谎(?:话|言)?|假话|假消息|无稽之谈)"
 PREDICATE = re.compile(
-    r"(?P<true>真(?:的|话|实的?)?|事实|实|属实|成立|确有其事|对的?|正确的?|可信的?)"
-    r"|(?P<false>(?:一派|一句|一个|一场|一则)?(?:谎话|谎言|假话|假消息|假的?|虚假|失实|无稽之谈|错的?|说错|有误|错误的?)"
-    r"|(?:被|遭)?(?:否认|辟谣|推翻|撤回|收回|纠正|更正)"
-    r"|(?P<agent>(?:由)?[^的是不非里中]{1,6}?)?(?:编造|捏造|杜撰|瞎编|虚构|编出来|造谣)的?(?:谎言|谎话|假话|故事|消息)?)"
-    r"|(?:一种|一个|一则|一句|一番|一场)?(?:街头|坊间|民间|私下)?"
+    r"(?P<true>真(?:的|话|实的?)?|实话|事实|实|属实|成立|确有其事|对的?|正确的?|可信的?)"
+    rf"|(?P<false>{FALSE_NOUN}|假的?|虚假|失实|错的?|说错|有误|错误的?"
+    r"|(?:被|遭)?(?:否认|辟谣|推翻|撤回|收回|纠正|更正))"
+    r"|(?:街头|坊间|民间|私下)?"
     r"(?:(?P<hypothesis>猜想|猜测|推测|揣测|假设|设想)|(?P<claim>传言|传闻|流言|谣传|谣言))"
+)
+FABRICATION = re.compile(
+    r"(?P<agent>(?:由)?[^的是不非没未里中]{1,6}?)?"
+    r"(?:(?:编造|捏造|杜撰|瞎编|虚构|编出来|造谣|编(?=的)|骗[人你我他她们]+)的?"
+    rf"(?:{CLASSIFIER}(?:{FALSE_NOUN}|故事|消息))?"
+    rf"|(?:撒|说|扯)(?:下|出|过)?的?{CLASSIFIER}{FALSE_NOUN})"
+)
+REPORTED = re.compile(r"[^的是不非没未里中]{0,6}?(?:转述|听来|听说|转告)的(?:消息|说法)?")
+COMPARISON = re.compile(r"(?:与|跟|同|和)(?:事实|实际情况|真相|实情|现实|实际)")
+AGREEMENT = re.compile(
+    r"(?P<true>相?符(?:合)?|一致|相同|吻合)|(?P<false>相反|相悖|矛盾|冲突|有出入)"
+)
+# A missing verification leaves truth unresolved. It is not a denial,
+# and a completed verification must not be mistaken for a pending one.
+VERIFICATION = re.compile(
+    r"(?:的?(?:真假|真伪|真实性|可信度))?(?:仍|还|尚|暂时)*"
+    r"(?:(?P<pending>有待|待|未经|未能|未被|未|无法|难以|没有|没能|没)"
+    r"|(?:已经|已)?(?:被|经)?)"
+    r"(?:得到)?(?:证实|核实|核查|查证|确认|判定)"
+)
+UNRESOLVED = re.compile(
+    r"(?:的?(?:真假|真伪|真实性|可信度))?(?:仍|还|尚|暂时)*"
+    r"(?:存疑|可疑|未明|难辨|不明|未可知|无法判断)"
+    r"|(?:是?真(?:的)?(?:还是|或|是)?假(?:的)?|是?假(?:的)?(?:还是|或|是)?真(?:的)?)"
 )
 SPEECH = re.compile(REPORT.pattern + r"|说[道：:“过]|称[道：:“]|以为|“|「")
 MODAL = re.compile(
@@ -199,25 +226,62 @@ def followup_status(text):
     clause = tail[: end.start()] if end else tail
     uncertain = conditional or bool(end and end[0] in "？?") or clause.endswith(("吗", "么", "呢"))
     clause = clause.rstrip("吗么呢吧呀啊罢了")
+    if subject:
+        if UNRESOLVED.fullmatch(clause):
+            return "hypothesis"
+        if check := VERIFICATION.fullmatch(clause):
+            return "hypothesis" if uncertain or check["pending"] else "confirmed"
     negative = False
     copula = False
-    while op := OPERATOR.match(clause):
-        copula |= op[0].endswith(("是", "非", "乃", "系"))
+    # Polarity can precede the whole judgement or just the comparison,
+    # as in “并非与事实相反” and “与事实并不相反”.
+    comparison = False
+    while clause:
+        if not comparison and (relation := COMPARISON.match(clause)):
+            comparison = True
+            clause = clause[relation.end() :]
+            continue
+        if not (op := OPERATOR.match(clause)):
+            break
+        copula |= op[0].endswith(("是", "非", "乃", "系", "为", "属"))
         if op.lastgroup == "uncertain":
             uncertain = True
         elif op.lastgroup == "negative":
             negative = not negative
         clause = clause[op.end() :]
-    predicate = PREDICATE.fullmatch(clause)
-    # An agent can qualify who invented the statement only after its own
-    # copula. A different subject ("这封信是…") is never an agent here.
-    if not predicate or (predicate["agent"] and not copula):
-        return None
+    if comparison:
+        if not (predicate := AGREEMENT.fullmatch(clause)):
+            return None
+        kind = predicate.lastgroup
+    else:
+        kind = predicate_kind(clause, copula)
+        if not kind:
+            return None
     if uncertain:
         return "hypothesis"
-    if predicate.lastgroup in {"claim", "hypothesis"}:
-        return "confirmed" if negative else predicate.lastgroup
-    return "negated" if (predicate.lastgroup == "false") != negative else "confirmed"
+    if kind in {"claim", "hypothesis"}:
+        return "confirmed" if negative else kind
+    return "negated" if (kind == "false") != negative else "confirmed"
+
+
+def predicate_kind(clause, copula):
+    """An actor can modify a fabrication, but a separate noun cannot be its speaker."""
+    body = clause[re.match(CLASSIFIER, clause).end() :]
+    if predicate := PREDICATE.fullmatch(body):
+        return predicate.lastgroup
+    if copula:
+        # The head noun, not the identity or description of its speaker,
+        # determines the judgement. Do not detach a noun from another topic.
+        modifier, _, head = body.rpartition("的")
+        if modifier and head and not modifier.startswith(("关于", "有关")):
+            nominal = head[re.match(CLASSIFIER, head).end() :]
+            if verdict := PREDICATE.fullmatch(nominal):
+                return verdict.lastgroup
+        if REPORTED.fullmatch(body):
+            return "claim"
+    if (fabrication := FABRICATION.fullmatch(body)) and (copula or not fabrication["agent"]):
+        return "false"
+    return None
 
 
 def retraction_status(text):
@@ -244,7 +308,7 @@ def assertion_text(text):
             )
             and not OPERATOR.fullmatch(noun[1])
             and noun[1][-2:] not in text[:comma]
-            and PREDICATE.fullmatch(noun[2])
+            and predicate_kind(noun[2], copula=True)
         ):
             return text[:comma]
         # A different subject's independent conjecture does not qualify the

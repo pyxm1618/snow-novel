@@ -8,6 +8,7 @@ from pydantic import Field
 
 from .anchors import adjoining_text, partition
 from .assessment import (
+    SCORE_REASON,
     Candidate,
     Fact,
     Opinion,
@@ -39,6 +40,7 @@ from .store import latest, records
 from .verification import additional_text
 
 OBJECTION = """逐项对照原判断与查得的反证，说明哪个前提改变了，哪些批评仍成立，不能用票数或模型身份定事实。
+用 decision 明确本轮裁定，reason 解释依据，分清原判、各方意见和本轮决定。给出建议时只谈原文与取舍，不提供代写正文。
 作者态度不是证据，未来计划不能当作已写事实。不同目标可以重新评价，需说明标准变化。若仅表示不服，主动寻找反证，查无新依据维持。
 先列当前稿核实的逐字引文，保留共识、审美分歧、各自条件和代价，再裁定。有效反证必须来自本次提供的原文。
 modify 时必须附一条 replacement 新判断和被更正的 affected_ids。只修改所问路别，不能替别路作答。拆成数条时其余列入 additional_replacements，每条分别标直接支持的 criterion_ids。此阶段不评分。
@@ -258,7 +260,8 @@ async def regrade(session, assessment, opinions, task):
         "ruling",
         "rescore",
         assessment.id,
-        "只依据本路更正后直接回答该标准的有效意见，先解释证据和变化，再给一至十分整数。6基本完成、8有明确长处、10说明不可替代性。若不适用或缺证填 null。",
+        SCORE_REASON
+        + "只依据本路更正后直接回答该标准的有效意见，先解释证据和变化，再给一至十分整数。6基本完成、8有明确长处、10说明不可替代性。若不适用或缺证填 null。",
         {
             "dimension": assessment.dimension,
             "criterion_id": assessment.criterion_id,

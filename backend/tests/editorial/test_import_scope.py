@@ -27,6 +27,7 @@ async def manuscript(author):
         ("第一章：薄雾。\n雨还在下。钟楼没有响。", "重号"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第三章 天明。\n雾散。", "疑似章标题"),
         ("第二章：薄雾。", "为空"),
+        ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 我看了两遍\n天晴。", "疑似章标题"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看完密信，拔剑！\n雾散。", "疑似章标题"),
     ],
 )
@@ -98,6 +99,14 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
 @pytest.mark.parametrize(
     "opening, first_text, break_before, heading, revelation",
     [
+        (
+            "第一章：早春",
+            "初春的雪化了。",
+            "\n",
+            "第二章：读了三遍才懂的家书",
+            "涧水中漂来一只小船。",
+        ),
+        ("第一章：早春", "初春的雪化了。", "\n", "第二章：看了两遍的密信", "涧水中漂来一只小船。"),
         (
             "第一章 雾起。",
             "雨声微弱。钟楼里还藏着一封信。",
@@ -177,5 +186,16 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
         assert [row["text"] for row in core] == expected_core
         assert all(
             word not in str(provider.calls)
-            for word in (second["id"], last["id"], "雾散", "守门人", "遗诏", "亲卫", "谜底揭晓")
+            for word in (
+                second["id"],
+                last["id"],
+                "雾散",
+                "守门人",
+                "遗诏",
+                "亲卫",
+                "密信",
+                "家书",
+                "小船",
+                "谜底揭晓",
+            )
         )

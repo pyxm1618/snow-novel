@@ -157,11 +157,17 @@ export function useMemory(
     }
     setLoaded(0);
     setBook(undefined);
-    if (!paused || !showLibrary) setLibraryError("");
+    if (!showLibrary || (!paused && !pageConflicts.current))
+      setLibraryError("");
     if (!read) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void loadLibrary(catalog, signal, setLoaded)
+    // 目录刷新后，等新版首个分页核对成功再放行查名，避免连续 409 时重复发出请求。
+    void loadLibrary(catalog, signal, (count) => {
+      if (signal.aborted) return;
+      setLoaded(count);
+      setLibraryError("");
+    })
       .then((memory) => {
         if (!signal.aborted) {
           pageConflicts.current = 0;

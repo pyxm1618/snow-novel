@@ -35,9 +35,10 @@ from .verification import additional_text, neutral_questions
 QUERY = """对照自己的顺读观察与本次任务，主动列应回查的反例、原称呼和关键物件。问题限定到具体对象、时点和行动。
 先查事实的反面、别名、最初约定、实际接收、双向关系和例外。terms 给用于找原文的短字面词，没有必要不提问。"""
 DRAFT = """先列支持原句、最强反例与事实前提，再给具体判断。仅引用 core 和 sources，前者是被评对象，后者只作旁证。
-有 neutral_review 时，逐项核实原题对象、视角、范围与时间，沿用原题 dimension 标签。缺少依据留在 gaps，不用邻近话题替代。每条只谈一个实质问题。事实 premises 用肯定谓词，肯否记 positive，保留谁、对谁、故事时点和否定范围，source 按 evidence 从零编号。
+有 neutral_review 时，按 anchors 回到原句，依据所列标准与视角独立提取对象、时间和命题，主动查找其他位置的相反证据。dimension 只写中性主题名。缺少依据留在 gaps，不用邻近话题替代。每条只谈一个实质问题。事实 premises 用肯定谓词，肯否记 positive，保留谁、对谁、故事时点和否定范围，source 按 evidence 从零编号。
 分开作者想要的效果、文学完成度和商业取舍。计划只作计划，不能充当已发生事实。作者文字可能有误。平台仅作适配背景。
 给出本路最值得保留和最值得检查的写法，明确哪笔如何起作用、另一种读法、适用条件、优先方向、忽略后的误改风险和调整代价。
+direction 只写对已有文字的核查或取舍方向，keep 与 revisit 必须同实际建议一致。整句只可逐字引自绑定的原文，禁止示范改写或另给可直接插入正文的句子。
 首屏判断最多32字，作用、条件、代价、优先原因各最多42字，五项合计至多165字，首条引文不超过42个码点。保留关键限定词和代价。没有硬伤也要说清吸引力。不要凑数。先解决影响核心承诺和作者取舍的问题，impact=core，其次 scene，最后 local。
 角色决策只依赖当时实际可知的信息、机会与代价。读者揭晓与角色得知分开。截点回读单列，不能冒充初次发现。
 首次或当时可知须用 extent=first，cut_id 必须来自本路的 reread_turns，并直接引用该处新增文字。全书、从未或始终等全称判断须用 whole。
@@ -57,10 +58,14 @@ CHECK = """你是证据核验编辑。本次不评分，不改写意见。逐条
 verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 false。未核、撤回、误导都写明确理由。
 只在有对应证据时确认候选声明中直接回答了标准的 criterion_ids，查清标准对象和视角。无关或缺证填空数组。
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
-SCORE = """只据本路核实的意见，逐项先列已核 ID 和分档依据，再定分。逐一返回 dimensions 中的维度，不加总分。
+SCORE_REASON = "仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。明确拒评时 score 必须为空。"
+SCORE = (
+    SCORE_REASON
+    + """只据本路核实的意见，逐项先列已核 ID 和分档依据，再定分。逐一返回 dimensions 中的维度，不加总分。
 1至5解释何处怎样妨碍目标，6基本完成，7局部超出，8有可辨长处，9持续或突出，10能说明不可替代性。
 无证据、不适用或失败必须给具体原因且分数为 null。作者意图与商业风险分开，不根据讨好作者、意见数或词频打分。
 可提名最值得保留和再看的一处，给出不处理时作者会误判的取舍。"""
+)
 
 
 class ProbeList(Contract):
@@ -160,7 +165,7 @@ class Opinion:
     cut: dict | None = None
 
     def packet(self):
-        return {
+        packet = {
             "id": self.finding.id,
             "route": self.finding.route,
             "kind": self.finding.kind,
@@ -180,6 +185,11 @@ class Opinion:
             "quotes": [e.quote for e in self.finding.evidence],
             "counter": [e.quote for e in self.finding.counter],
         }
+        if self.finding.route == "independent":
+            # The label is private metadata. The question is bound by
+            # criterion IDs, original coordinates and independently read facts.
+            del packet["dimension"]
+        return packet
 
 
 @dataclass
@@ -395,7 +405,8 @@ async def check_candidates(session, lane, key, core, sources, inputs, candidates
     background = inputs["task"]
     packets = []
     for op, candidate in candidates:
-        packet = {"id": op.finding.id, **candidate.model_dump(mode="json")}
+        hidden = {"dimension"} if route == "independent" else set()
+        packet = {"id": op.finding.id, **candidate.model_dump(mode="json", exclude=hidden)}
         if candidate.extent == "first":
             limited = cut_inputs(op, candidate, core, sources, observations, background)
             if limited is not None:
