@@ -12,10 +12,14 @@ from .local import (
     MODAL,
     NEGATION,
     POSSIBLE_COPY,
+    QUESTION,
     REPORT,
     SPEECH,
-    object_assertion,
+    assertion_text,
+    indirect_report,
+    names,
     object_modality,
+    object_name,
     reception_clauses,
     retraction_status,
 )
@@ -66,16 +70,31 @@ def retracted(row):
     return row.get("retracted") or bool(retraction_status(following_text(row)))
 
 
+def assertion_frame(row):
+    """Read the verified sentence including punctuation outside a short citation."""
+    before, quote, after = framing(row["evidence"][0], row["source"])
+    before = row.get("sentence_prefix", before)
+    after = row.get("sentence_suffix", after)
+    if before is None or after is None:
+        return None
+    return before + quote + after
+
+
 def decision_status(text):
     if NEGATION.search(text):
         return "negated", "原句含否定，未据此认定决定者或执行者。"
     predicate = DECIDE.search(text) or EXECUTE.search(text)
     lead = text[: predicate.start()] if predicate else text
-    if SPEECH.search(text) or re.search("说|转述|称是|告诉|断言|据报|冒称|回忆|记得|想起", lead):
+    if (
+        SPEECH.search(text)
+        or indirect_report(lead)
+        or re.search("说|转述|称是|告诉|断言|据报|冒称|回忆|记得|想起", lead)
+    ):
         return "claim", "原句含传闻或说法，尚不能证明本人作出了选择。"
     if (
         MODAL.search(text)
         or CONJECTURE.search(text)
+        or QUESTION.search(text)
         or re.search(r"(?:要求|打算让|请|希望|想让).{1,6}(?:" + DECIDE.pattern + ")", text)
     ):
         return "hypothesis", "原句涉及假设、意图或疑问，实际选择待核。"
@@ -84,15 +103,25 @@ def decision_status(text):
 
 def qualify_choice(row):
     status = None
-    for e in row["evidence"]:
-        text = e["quote"] if row["source"] == "local" else "".join(framing(e, row["source"]))
-        if status := decision_status(text):
+    sentence = assertion_frame(row)
+    for i, e in enumerate(row["evidence"]):
+        text = sentence if not i else "".join(framing(e, row["source"]))
+        if text is None:
+            status = "uncertain", "缺少完整语境，无法确认这项选择。"
+            break
+        if status := decision_status(assertion_text(text)):
             break
     if retracted(row):
         status = "negated", "紧随原句的更正指向前述说法，实际决定者待核。"
     elif row.get("qualification"):
         status = row["qualification"], "紧随原句的补充表明这项决定尚待核实。"
     if not status:
+        if (
+            row["source"] == "local"
+            and row.get("state") in {"mention", "uncertain"}
+            and assertion_text(sentence) != sentence
+        ):
+            row = dict(row, state="appearance")
         modality = row.get("modality", "uncertain" if row["source"] == "model" else "fact")
         if modality != "fact" or row.get("state") in {"uncertain", "mention", "claim", "negated"}:
             status = (
@@ -121,8 +150,10 @@ def qualify_knowledge(row):
         return row
     before, quote, after = framing(row["evidence"][0], row["source"])
     before = row.get("sentence_prefix", before)
-    if before is None:
-        return dict(row, state="uncertain", reason="缺少完整句首，无法判断这句话的适用条件。")
+    after = row.get("sentence_suffix", after)
+    if before is None or after is None:
+        return dict(row, state="uncertain", reason="缺少完整语境，无法判断这句话的适用条件。")
+    assertion = assertion_text(before + quote + after)
     subject = row["subject"]
     # Old local indexes and model excerpts can span two different recipients.
     # Only a contiguous, uniquely attributable clause can reach the role.
@@ -137,6 +168,12 @@ def qualify_knowledge(row):
         e = row["evidence"][0]
         witness = dict(e, start=e["start"] + left, end=e["start"] + right, quote=quote)
         row = dict(row, evidence=[witness, *row["evidence"][1:]], summary=quote)
+    after = assertion[len(before) + len(quote) :]
+    # A new recipient's question does not make an earlier observation
+    # hypothetical. Keep the common reporting/conditional prefix.
+    if after.startswith(("，", ",")) and names(after) and CHANNEL.search(after):
+        assertion = before + quote
+        after = ""
     if before.endswith(("而", "但", "却", "然而", "但是", "同时", "随后", "，", ",", "并且")):
         # A preceding recipient may have missed a message independently.
         # Remove only that local negation, never a reporting or conditional
@@ -154,6 +191,14 @@ def qualify_knowledge(row):
             state="uncertain",
             modality="negated" if retracted(row) else row["qualification"],
             reason="后续原文对这条说法作了更正或限定，暂不能确认本人已获知。",
+        )
+    if QUESTION.search(assertion):
+        return dict(
+            row,
+            state="uncertain",
+            modality="hypothesis",
+            reason="原句在发问，尚不能证明本人已获知。",
+            summary=quote,
         )
     # The contents may themselves describe a rumour or an untrue belief.
     # Check the asserted reception, not whether the contents are true.
@@ -175,26 +220,26 @@ def qualify_knowledge(row):
 
 
 def qualify_object(row):
-    before, quote, after = framing(row["evidence"][0], row["source"])
-    before = row.get("sentence_prefix", before)
-    after = row.get("sentence_suffix", after)
+    if row["source"] == "local":
+        row = dict(row, name=object_name(row["name"]))
+    quote = row["evidence"][0]["quote"]
+    sentence = assertion_frame(row)
     if retracted(row):
         reason = "后续原文明示撤回这条说法，物件状态仍待核。"
         modality = "negated"
-    elif before is None or after is None:
+    elif sentence is None:
         reason = "引文缺少完整语境，暂不能确认物件状态。"
         modality = "uncertain"
     else:
-        sentence = before + quote + after
-        assertion = object_assertion(sentence)
-        modality = object_modality(assertion) or row.get("qualification")
+        assertion = assertion_text(sentence)
+        modality = object_modality(assertion, row["name"]) or row.get("qualification")
         if not modality:
             # A legacy local reader may have counted an appended affirmation
             # as a hedge. Do not upgrade an independent model judgement.
             if (
                 row["source"] == "local"
                 and assertion != sentence
-                and row.get("modality") == "uncertain"
+                and row.get("modality") in {"uncertain", "negated", "claim"}
                 and not POSSIBLE_COPY.search(assertion)
             ):
                 return dict(row, modality="fact")
@@ -221,20 +266,47 @@ def qualify(row):
     if row["kind"] == "choice":
         return qualify_choice(row)
     if row["kind"] == "knowledge":
-        return qualify_knowledge(row)
+        result = qualify_knowledge(row)
+        if result["state"] == "uncertain" and result["source"] == "model":
+            return dict(
+                result,
+                summary=result["evidence"][0]["quote"],
+                modality="uncertain"
+                if result.get("modality") == "fact"
+                else result.get("modality", "uncertain"),
+            )
+        return result
     if row["kind"] == "object":
         return qualify_object(row)
-    if row["kind"] == "thread" and row.get("state") in {"pause", "action"}:
-        text = "".join(framing(row["evidence"][0], row["source"]))
-        if (
-            retracted(row)
-            or REPORT.search(text)
-            or MODAL.search(text)
-            or NEGATION.search(text)
-            or re.search(r"(?:未|不再|不|没)(?:恢复|重启|继续|暂停|开始|暂缓)", text)
-            or row.get("modality") in {"claim", "negated", "hypothesis"}
-        ):
-            return dict(row, state="mention", reason="只定位到说法，暂停或推进尚未证实。")
+    if row["kind"] == "thread" and row.get("state") != "mention":
+        sentence = assertion_frame(row)
+        text = assertion_text(sentence) if sentence else ""
+        modality = row.get("qualification")
+        if retracted(row):
+            modality = "negated"
+        elif not text:
+            modality = "uncertain"
+        elif QUESTION.search(text):
+            modality = "hypothesis"
+        elif not modality:
+            if SPEECH.search(text) or indirect_report(text.partition(row["name"])[0]):
+                modality = "claim"
+            elif NEGATION.search(text) or re.search(
+                r"(?:未|不再|不|没)(?:恢复|重启|继续|暂停|开始|暂缓)", text
+            ):
+                modality = "negated"
+            elif MODAL.search(text) or CONDITION.search(text) or CONJECTURE.search(text):
+                modality = "hypothesis"
+            elif row.get("modality") in {"claim", "negated", "hypothesis"}:
+                modality = row["modality"]
+        if modality:
+            return dict(
+                row,
+                state="mention",
+                modality=modality,
+                summary=row["evidence"][0]["quote"],
+                reason="只定位到说法，暂停或推进尚未证实。",
+            )
     if (
         row["kind"] == "alias"
         and row.get("state") == "explicit"

@@ -181,7 +181,16 @@ async def prepare(ctx, lib, body):
         exclude_unset=True,
         exclude={"kind", "action", "id", "operation_id", "revision", "base_version"},
     )
+    keep_state = fields.pop("keep_state", False)
     current = validate_patch(lib, body, fields)
+    if keep_state:
+        require(
+            body.action == "edit"
+            and body.kind in {"world", "events", "knowledge", "alerts", "goals"}
+            and "state" in fields
+            and fields["state"] == current.get("state"),
+            "沿用判断仅适用于校正，且须与原判断一致",
+        )
     if fields.get("evidence"):
         fields["evidence"] = await checked_evidence(ctx, fields["evidence"])
     # Hooks and judgment corrections must not inherit an expired premise. Identity edits
@@ -201,6 +210,7 @@ async def prepare(ctx, lib, body):
         "action": body.action,
         "operation_id": str(body.operation_id),
         "fields": fields,
+        **({"keep_state": True} if keep_state else {}),
         "dependencies": dependencies,
         "person_sources": person_sources(lib, body, fields),
         **(
@@ -341,5 +351,12 @@ def replay(lib, owners, *, alerts):
             item["reminder"] = "normal" if action == "restore" else action
             if action != "defer":
                 item.pop("remind_on", None)
+        if action == "edit" and kind in {"world", "events", "knowledge", "alerts", "goals"}:
+            # Legacy edits may have supplied a literal English judgment. Only
+            # inherit a system label when no author state has superseded it.
+            if "state" in fields and not change.get("keep_state"):
+                item["system_state"] = False
+            elif not item.get("author_corrected") and item.get("source") != "author":
+                item["system_state"] = True
         item.update(fields)
         item["author_corrected"] = True

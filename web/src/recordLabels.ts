@@ -54,7 +54,11 @@ const states = new Map(
 
 export function recordState(item: MemoryRecord) {
   // An author's free-text judgment can itself be an English code.
-  if (!item.state || item.author_corrected || item.source === "author")
+  if (
+    !item.state ||
+    item.source === "author" ||
+    (item.author_corrected && !item.system_state)
+  )
     return item.state;
   return states.get(item.state) ?? item.state;
 }

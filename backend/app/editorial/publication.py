@@ -78,7 +78,29 @@ def suspend(opinions, disputes, assessments):
             score.reason = "依赖的事实或解释存在争议，已暂停评分"
 
 
-def reconcile_selection(answer, group):
+def retained_nomination(eligible, first, reasons):
+    """Recover an unambiguous loss, never choose among competing nominations."""
+    core = [p for p in eligible if p["impact"] == "core" and p.get("nominated")]
+    if not first:
+        # The chosen ID was suspended. Its rejection does not extend to a sibling.
+        return core[0] if len(core) == 1 else None
+    if len(first) >= 3:
+        return None
+    selected = [p for p in core if p["id"] in first]
+    directions = {p["kind"] for p in selected}
+    if directions not in ({"keep"}, {"revisit"}):
+        return None
+    missing = [p for p in core if p["kind"] in {"keep", "revisit"} - directions]
+    if len(missing) != 1:
+        return None
+    # A copied placement cannot distinguish two opposite, separately nominated
+    # priorities. Keep a distinct explanation for a lower priority as submitted.
+    if any(reasons[p["id"]] == reasons[missing[0]["id"]] for p in selected):
+        return missing[0]
+    return None
+
+
+def reconcile_selection(answer, group, *, final=True):
     ids = {p["id"] for p in group}
     first = answer.first
     reasons = {choice.id: choice.reason for choice in answer.placements}
@@ -91,23 +113,28 @@ def reconcile_selection(answer, group):
         or len(reasons) != len(answer.placements)
     ):
         raise ModelFailure("排序遗漏、重复或引用了未提交的意见")
-    eligible = [p for p in group if p["id"] not in disputed]
-    first = [identity for identity in first if identity not in disputed]
-    if eligible and not first:
-        raise ModelFailure("存在有效意见但没有选出主判断")
-    if any(p["impact"] == "core" for p in eligible) and not any(
-        p["impact"] == "core" and p["id"] in first for p in eligible
-    ):
-        raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
     # A placement cannot reverse the candidate it nominates, even if no
     # dispute was declared. Let the usual suspension logic pause its grades.
     conflicts = [
         Dispute(ids=[p["id"]], reason=CONFLICT)
-        for p in eligible
-        if opposite_direction(p.get("kind"), reasons[p["id"]])
+        for p in group
+        if p["id"] not in disputed and opposite_direction(p.get("kind"), reasons[p["id"]])
     ]
-    held = {d.ids[0] for d in conflicts}
-    return Ranking([i for i in first if i not in held], reasons, [*answer.disputes, *conflicts])
+    held = disputed | {d.ids[0] for d in conflicts}
+    eligible = [p for p in group if p["id"] not in held]
+    first = [identity for identity in first if identity not in held]
+    if final and answer.first and (item := retained_nomination(eligible, first, reasons)):
+        first.append(item["id"])
+        reasons[item["id"]] = "保留已核实的核心提名。" + item["priority_reason"]
+    if eligible and not answer.first:
+        raise ModelFailure("存在有效意见但没有选出主判断")
+    if (
+        first
+        and any(p["impact"] == "core" for p in eligible)
+        and not any(p["impact"] == "core" and p["id"] in first for p in eligible)
+    ):
+        raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
+    return Ranking(first, reasons, [*answer.disputes, *conflicts])
 
 
 async def rank(session, route, opinions, nominated=(), scores=()):
@@ -144,7 +171,7 @@ async def rank(session, route, opinions, nominated=(), scores=()):
                 },
                 Selection,
             )
-            result = reconcile_selection(response, chunk)
+            result = reconcile_selection(response, chunk, final=len(chunks) == 1)
             chosen.update(result.choices)
             disputes.extend(result.disputes)
             await session.record(

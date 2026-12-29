@@ -157,3 +157,53 @@ async def test_plan_pause_does_not_hide_stalled_counterpart(book):
     assert stall["kind"] == "doubt" and len(stall["evidence"]) == 3
     fixed = await apply(book, "thread", "edit", id=threads["夺回水源"]["id"], category="主线")
     assert next(x for x in fixed["threads"] if x["title"] == "夺回水源")["kind"] == "主线"
+
+
+async def test_world_state_provenance_and_retries(book):
+    await book.append("第一天，唯一的青铜鼎摔碎了。")
+    await book.work()
+    memory = await book.get("/memory")
+    original = next(item for item in memory["world"] if item["state"] == "destroyed")
+    key = original["id"]
+    patch = op(
+        kind="world",
+        action="edit",
+        id=key,
+        state="destroyed",
+        summary="仅校正说明",
+        keep_state=True,
+        base_version=memory["memory_version"],
+    )
+    for invalid in ({"state": "restored"}, {"state": None}, {"keep_state": 1}):
+        assert (await book.post("correct", **(patch | invalid))).status_code == 422
+    assert (
+        await book.post("correct", kind="world", action="create", title="鼎", keep_state=True)
+    ).status_code == 422
+    for _ in range(2):
+        assert (await book.post("correct", **patch)).status_code == 200
+    assert (await book.post("correct", **(patch | {"keep_state": False}))).status_code == 409
+    assert len((await book.get("/memory/history"))["active"]) == 1
+
+    async def read():
+        view = await book.get("/memory")
+        return next(item for item in view["world"] if item["id"] == key)
+
+    assert await read() == dict(
+        original, summary="仅校正说明", system_state=True, author_corrected=True
+    )
+    # A legacy patch supplying even the identical code is ambiguous.
+    await apply(book, "world", "edit", id=key, state="destroyed")
+    assert not (await read())["system_state"]
+    await apply(book, "world", "edit", id=key, state="destroyed", keep_state=True, summary="再改")
+    current = await read()
+    assert not current["system_state"]
+    assert current["state"] == "destroyed"
+
+
+def test_legacy_patch_receipt_excludes_new_default():
+    from app.memory.contracts import Patch
+
+    patch = Patch(
+        kind="world", action="edit", id=uuid4(), operation_id=uuid4(), revision=1, base_version=1
+    )
+    assert "keep_state" not in patch.model_dump(mode="json")

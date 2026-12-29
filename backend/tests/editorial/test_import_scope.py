@@ -6,7 +6,7 @@ import pytest
 from test_worker import command, run_queue
 
 from tests.editorial.conftest import finish_fixture_jobs
-from tests.test_transfer import publish_text
+from tests.test_transfer import assert_exports, publish_text
 
 
 @pytest.fixture
@@ -27,6 +27,7 @@ async def manuscript(author):
         ("第一章：薄雾。\n雨还在下。钟楼没有响。", "重号"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第三章 天明。\n雾散。", "疑似章标题"),
         ("第二章：薄雾。", "为空"),
+        ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看完密信，拔剑！\n雾散。", "疑似章标题"),
     ],
 )
 async def test_whole_book_exposes_gaps_and_never_counts_empty_titles(
@@ -94,25 +95,43 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
     assert "远雷" not in str(provider.calls)
 
 
+@pytest.mark.parametrize(
+    "opening, first_text, break_before, heading, revelation",
+    [
+        (
+            "第一章 雾起。",
+            "雨声微弱。钟楼里还藏着一封信。",
+            "",
+            "第二章 雾散。",
+            "守门人找到了密信。",
+        ),
+        (
+            "第一章 御驾亲征！",
+            "禁军已到城门。",
+            "\n",
+            "第二章 他看完遗诏，拔剑！",
+            "御前只剩下两名亲卫。",
+        ),
+    ],
+)
 async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
-    manuscript, provider
+    manuscript, provider, opening, first_text, break_before, heading, revelation
 ):
     client, path, _ = manuscript
-    first_text = "雨声微弱。钟楼里还藏着一封信。"
-    _, view = await publish_text(
-        client,
-        path,
-        (
-            "第一章 雾起。\n\n"
-            + first_text
-            + "\n第二章 雾散。\n\n守门人找到了密信。\n第三章 雾尽。\n\n谜底揭晓。"
-        ),
+    text = (
+        f"{opening}\n\n{first_text}\n{break_before}{heading}\n\n{revelation}"
+        "\n第三章 雾尽。\n\n谜底揭晓。"
     )
+    upload, view = await publish_text(client, path, text)
     first, second, last = view["chapters"]
-    assert not view["imports"][0]["warnings"]
+    assert second["title"] == heading and not view["imports"][0]["warnings"]
+    snapshot = await assert_exports(client, path, text)
+    assert (await client.get(upload + "/original")).content == text.encode()
     original = (await client.get(path + "/chapters/" + first["id"])).json()
-    blank, visible = original["paragraphs"]
+    assert snapshot["chapters"][0] == original
+    blank, visible, *trailing = original["paragraphs"]
     assert blank["text"] == "" and visible["text"] == first_text
+    assert [p["text"] for p in trailing] == ([""] if break_before else [])
     answer = provider.answer
 
     def quote_visible_text(name, payload, system):
@@ -147,12 +166,16 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
         trace = (await client.get(f"{path}/reviews/{review['run_id']}/trace")).json()
         assert {p["chapter_id"] for p in trace["target"]} == {first["id"]}
         assert trace["context"] == [first["id"]]
-        assert trace["target"][-1]["end"] == (cut or len(first_text))
+        assert trace["target"][1]["end"] == (cut or len(first_text))
         assert review["simulation"]["evidence"][0]["paragraph_id"] == visible["id"]
         assert [call[0] for call in provider.calls] == ["Impression"]
         core = provider.calls[0][1]["core"]
-        assert [row["text"] for row in core] == ["", first_text[:cut]]
+        expected_core = ["", first_text[:cut]]
+        if break_before and not cut:
+            expected_core.append("")
+        assert len(trace["target"]) == len(expected_core)
+        assert [row["text"] for row in core] == expected_core
         assert all(
             word not in str(provider.calls)
-            for word in (second["id"], last["id"], "雾散", "守门人", "谜底揭晓")
+            for word in (second["id"], last["id"], "雾散", "守门人", "遗诏", "亲卫", "谜底揭晓")
         )

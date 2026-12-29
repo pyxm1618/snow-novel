@@ -256,6 +256,10 @@ async def verify_ruling(
                 changed.add(link.claim_id)
     if {q[0] for q in seen} != set(range(len(quotes))) or {q[1] for q in seen} != set(claims):
         raise ModelFailure("裁定没有逐条核对每个引用与所问主张，原判保留")
+    if ruling.decision == "uphold" and {
+        link.claim_id for link in result.links if link.relation == "supports"
+    } != set(claims):
+        raise ModelFailure("所问主张只有反证，缺少维持原判的支持引文，本次裁定未生效")
     if (
         ruling.decision in {"modify", "withdraw"}
         and ruling.basis != "goal"

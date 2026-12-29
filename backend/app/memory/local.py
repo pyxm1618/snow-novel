@@ -30,7 +30,7 @@ LEAD = r"(?:^|[，,；。！？：:、“”\s])(?:后来|原来|当时|其实|�
 PERSON = re.compile(
     LEAD
     + rf"(?P<name>{NAME})(?=(?:曾|又|已|才|也|仍|却|还|终于|从未|没有|不再|并不|并未|不曾|未曾|不|没|未|私下|当众|亲自|亲耳|亲眼|当面|忽然|故意|悄悄)*+"
-    r"(?:决定|定计|下令|拍板|负责|执行|出手|选择|提出|拒绝|答应|喊|说|告诉|听|看见|看到|目睹|瞥见|看着|相信|深信|确信|误信|误以为|知道|得知|认出|发现|问|答道|低声|递|端|接过|拉住|跑|走|站|坐|转身|回到|写信|读|收到|收信|撒谎|谎称|骗称|声称|假称|宣称|自称|以为|信任|怀疑|提防|欺骗|摇头|点头|解释|回忆|想起|对|向|把|将|从|拿|取|笑|哭|推|敲|想要|发誓|立誓|打算|望|抬|叫|本名|又名|原名|别名|绰号|化名|就是))"
+    r"(?:猜想|猜测|推测|决定|定计|下令|拍板|负责|执行|出手|选择|提出|拒绝|答应|喊|说|告诉|听|看见|看到|目睹|瞥见|看着|相信|深信|确信|误信|误以为|知道|得知|认出|发现|问|答道|低声|递|端|接过|拉住|跑|走|站|坐|转身|回到|写信|读|收到|收信|撒谎|谎称|骗称|声称|假称|宣称|自称|以为|信任|怀疑|提防|欺骗|摇头|点头|解释|回忆|想起|对|向|把|将|从|拿|取|笑|哭|推|敲|想要|发誓|立誓|打算|望|抬|叫|本名|又名|原名|别名|绰号|化名|就是))"
 )
 SKIP = re.compile(
     r"^(?:他|她|我|你|谁|有人|大家|众人|他们|这里|如今|那时|第二|第[一二三四五六七八九十]+|这时|那天|今日|昨日|不会|没有|不是|然而|可是|如果|只要|原来|其实|[一二三四五六七八九十]+天)"
@@ -53,7 +53,7 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 4
+RETRACTION_VERSION = 5
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
@@ -100,7 +100,7 @@ CHANNELS = (
     ("withdrawn", r"不再(?:深信|相信|认定|确信)"),
     ("believed", r"深信|相信|认定|确信"),
     ("read", r"读到|读完|读了|看完了信|拆信读"),
-    ("heard", r"听见|听到|听清|听说|获悉|得知"),
+    ("heard", r"听见|听到|听清|听说|听闻|获悉|得知"),
     ("witnessed", r"亲眼(?:看见|看到)?|看见|看到|目睹|见到|瞥见"),
     ("received", r"收到|接到|接过"),
     ("sent", r"发出|寄出|派人传|送出|写信"),
@@ -123,8 +123,8 @@ NEGATION = re.compile(
     + ")"
 )
 CONJECTURE = re.compile(r"假设|倘若|若由|或许|猜想|推测|假定|要是|说不定|也许|怀疑|似乎|[?？]")
-CONDITION = re.compile(r"假使|倘使|一旦|只要|除非|倘能|猜测|设想")
-OBJECT_HYPOTHESIS = re.compile(r"假如|如果|若是|是否|究竟|难道|莫非|[吗么呢][。！!\s”」]*$")
+CONDITION = re.compile(r"假如|如果|若是|假使|倘使|一旦|只要|除非|倘能|猜测|设想")
+QUESTION = re.compile(r"[?？]|是否|究竟|难道|莫非|[吗么呢][。！!\s”」]*$")
 RECOVERY = re.compile(r"修复|修好|粘好|重铸|复原|恢复原状")
 STATE_CHANGE = (
     r"摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|完好无损|完好如初|完整无缺|"
@@ -189,9 +189,12 @@ def followup_status(text):
         sentence = sentence[2:]
     if WITHDRAWAL.fullmatch(sentence.rstrip("。！!？?")):
         return "hypothesis" if conditional or sentence.endswith(("？", "?")) else "negated"
-    if not (subject := REFERENCE.match(sentence)):
+    subject = REFERENCE.match(sentence)
+    # After a pause the subject can be implicit. Require an operator and
+    # a complete predicate, so a new noun cannot reverse the prior claim.
+    if not subject and not OPERATOR.match(sentence):
         return None
-    tail = sentence[subject.end() :].lstrip("，,")
+    tail = sentence[subject.end() :].lstrip("，,") if subject else sentence
     end = re.search("[，,。！？!?；;]", tail)
     clause = tail[: end.start()] if end else tail
     uncertain = conditional or bool(end and end[0] in "？?") or clause.endswith(("吗", "么", "呢"))
@@ -221,12 +224,28 @@ def retraction_status(text):
     return {"negated": True, "confirmed": False}.get(followup_status(text))
 
 
-def object_assertion(text):
-    """Don't treat an appended affirmation as a hedge on the object predicate."""
+def assertion_text(text):
+    """Separate the assertion from a trailing affirmation or a different noun's predicate."""
     comma = max(text.rfind("，"), text.rfind(","))
     if comma >= 0:
         tail = text[comma + 1 :]
-        if retraction_status(tail) is False:
+        status = followup_status(tail)
+        if status == "confirmed":
+            return text[:comma]
+        # A demonstrative determiner with its own noun is not a reference to
+        # the preceding statement. Keep direct corrections of that statement.
+        if (
+            status is None
+            and (subject := REFERENCE.match(tail))
+            and (
+                noun := re.fullmatch(
+                    r"([\u3400-\u9fff]{1,6}?)是(.+?)[。！？!?]?", tail[subject.end() :]
+                )
+            )
+            and not OPERATOR.fullmatch(noun[1])
+            and noun[1][-2:] not in text[:comma]
+            and PREDICATE.fullmatch(noun[2])
+        ):
             return text[:comma]
         # A different subject's independent conjecture does not qualify the
         # preceding observation. A demonstrative referring back to it can.
@@ -239,17 +258,47 @@ def object_assertion(text):
     return text
 
 
-def object_modality(text):
+def indirect_report(prefix):
+    """A character hearing, believing or saying a proposition cannot certify its contents."""
+    for verb in CHANNEL.finditer(prefix):
+        if verb.lastgroup not in {
+            "claim",
+            "lie",
+            "heard",
+            "believed",
+            "misbelief",
+            "guess",
+            "missed",
+        }:
+            continue
+        # An already complete receipt in a preceding clause has its own
+        # object. A comma immediately after the verb can introduce the report.
+        if not re.match(r"[^，,]+[，,]", prefix[verb.end() :]):
+            return True
+    return False
+
+
+def object_name(raw):
+    """A short unclassified noun can be captured together with its reporting subject."""
+    actor = PERSON.match(raw)
+    if actor and (channel := CHANNEL.match(raw, actor.end())):
+        noun = raw[channel.end() :]
+        if len(noun) >= 2:
+            return noun
+    return raw
+
+
+def object_modality(text, name):
     # A question about a rumour or a denial does not establish either one.
     if re.search(
         rf"(?:会|可以|能|想要?|试图|准备|险些|差一点|差点)(?:自动|自行)?(?:{STATE_CHANGE})", text
     ):
         return "hypothesis"
-    if any(p.search(text) for p in (CONJECTURE, CONDITION, OBJECT_HYPOTHESIS)):
+    if any(p.search(text) for p in (CONJECTURE, CONDITION, QUESTION)):
         return "hypothesis"
     if NEGATION.search(text) or OBJECT_DENIAL.search(text):
         return "negated"
-    if SPEECH.search(text):
+    if SPEECH.search(text) or indirect_report(text.partition(name)[0]):
         return "claim"
     if MODAL.search(text) or RECALL.search(text):
         return "uncertain"
@@ -259,7 +308,7 @@ def object_modality(text):
 def needs_frame(row):
     """A short display context need not reach the start of the assertion."""
     return (
-        row["kind"] in {"object", "knowledge", "choice"}
+        row["kind"] in {"object", "knowledge", "choice", "thread"}
         and row.get("retraction_version") != RETRACTION_VERSION
     )
 
@@ -289,7 +338,7 @@ def attach_retraction(row, chapter, locate, position, start):
     status = followup_status(para["text"][content : content + 120])
     if status == "negated":
         row["retracted"] = True
-    elif status in {"hypothesis", "claim"} and row["kind"] in {"object", "choice", "knowledge"}:
+    elif status in {"hypothesis", "claim"} and row["kind"] != "alias":
         row["qualification"] = status
     else:
         return
@@ -342,7 +391,11 @@ def complete_frame(row, chapter, locate):
         end = ENDING.match(text, end - 1, end + 900).end()
     row["sentence_suffix"] = text[e["end"] : end]
     comma = max(text.rfind(mark, e["start"], end) for mark in "，,")
-    if comma >= e["start"] and retraction_status(text[comma + 1 : end]):
+    if comma >= e["start"] and followup_status(text[comma + 1 : end]) in {
+        "negated",
+        "hypothesis",
+        "claim",
+    }:
         attach_retraction(row, chapter, locate, row["position"], comma + 1)
     else:
         attach_retraction(row, chapter, locate, row["position"], end)
@@ -366,7 +419,16 @@ def day_number(value):
 
 def names(text):
     return list(
-        dict.fromkeys(m["name"] for m in PERSON.finditer(text) if not SKIP.match(m["name"]))
+        dict.fromkeys(
+            m["name"]
+            for m in PERSON.finditer(text)
+            if not SKIP.match(m["name"])
+            # A qualifier with a cognition verb is not another character.
+            and not (
+                (REFERENCE.match(m["name"]) or OPERATOR.match(m["name"]))
+                and followup_status(text[m.start("name") :])
+            )
+        )
     )
 
 
@@ -406,6 +468,7 @@ def object_cues(text):
     objects.extend((name, "毁坏") for name in targets.values())
     for raw, verb in objects:
         name = re.split(r"将|把|那|这|枚|块|只|张|唯一|柄|件|的|个|一(?:面|盏|方|口|本)", raw)[-1]
+        name = object_name(name)
         if len(name) < 2 or SKIP.match(name):
             continue
         state = (
@@ -417,8 +480,8 @@ def object_cues(text):
             if re.search("在|位于|归于|属于", verb)
             else "destroyed"
         )
-        assertion = object_assertion(text)
-        modality = object_modality(assertion) or (
+        assertion = assertion_text(text)
+        modality = object_modality(assertion, name) or (
             "uncertain" if POSSIBLE_COPY.search(assertion) else "fact"
         )
         yield {
@@ -619,7 +682,7 @@ def extract(chapter):
                     stamp["story_order"] = number
             for observation in cues(part):
                 left, right = observation.pop("clause", (0, len(part)))
-                if observation["kind"] in {"alias", "thread"}:
+                if observation["kind"] == "alias":
                     attach_retraction(observation, chapter, locate, pos, sentence.end())
                 record = dict(
                     **observation,

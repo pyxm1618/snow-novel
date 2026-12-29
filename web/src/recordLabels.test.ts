@@ -41,3 +41,17 @@ test("不改未知字段，不把消息接收等同于事实", () => {
     recordDetails({ ...item, kind: "别称", state: "candidate" }),
   ).toContain("待核");
 });
+
+test("仅沿用系统判断时显示中文，未知状态和作者原文保持原样", () => {
+  const retained = recordSchema.parse({
+    ...item,
+    author_corrected: true,
+    system_state: true,
+  });
+  expect(recordDetails(retained)).toBe("物件　已毁坏");
+  expect(recordState({ ...retained, state: "unclassified" })).toBe(
+    "unclassified",
+  );
+  expect(recordState({ ...retained, system_state: false })).toBe("destroyed");
+  expect(recordState({ ...retained, source: "author" })).toBe("destroyed");
+});

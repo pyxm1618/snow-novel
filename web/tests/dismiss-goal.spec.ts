@@ -7,8 +7,10 @@ const button = (page: Page, name: string) =>
 async function indexedChapter(page: Page, text: string) {
   await page.goto("/");
   await button(page, "注册新账号").click();
-  await page.getByLabel("账号").fill("book_" + randomUUID());
-  await page.getByLabel("密码").fill(randomUUID());
+  const username = "book_" + randomUUID();
+  const password = randomUUID();
+  await page.getByLabel("账号").fill(username);
+  await page.getByLabel("密码").fill(password);
   await button(page, "注册并进入书架").click();
   await button(page, "新书").click();
   await page.getByLabel("书名").fill("候潮");
@@ -19,6 +21,7 @@ async function indexedChapter(page: Page, text: string) {
   await expect(page.locator(".indexHint")).toContainText("已整理 1 / 1", {
     timeout: 18000,
   });
+  return { username, password };
 }
 
 test("全书可翻页查到章节推断，取消或记录已失效时不误报移除成功", async ({
@@ -126,7 +129,7 @@ test("世界记录保留反证跳转、作者原文与校正值", async ({ page 
     "第一天，唯一的青铜鼎摔碎了。第六天，唯一的青铜鼎完好无损。" +
     denial +
     "rule 是暗号。";
-  await indexedChapter(page, manuscript);
+  const account = await indexedChapter(page, manuscript);
   const openWorld = async () => {
     await page
       .getByRole("button", { name: /查全书/ })
@@ -168,10 +171,39 @@ test("世界记录保留反证跳转、作者原文与校正值", async ({ page 
   await expect(first.locator(":scope > p").first()).toHaveText(
     "rule · restored",
   );
+  const signInAgain = async () => {
+    await page.reload();
+    await button(page, "退出").click();
+    await page.getByLabel("账号").fill(account.username);
+    await page.getByLabel("密码").fill(account.password);
+    await button(page, "登录").click();
+    await page.getByRole("button", { name: /进入作品/ }).click();
+    await openWorld();
+  };
+  await signInAgain();
+  await expect(first.locator(":scope > p").first()).toHaveText(
+    "rule · restored",
+  );
+  await page.screenshot({ path: info.outputPath("summary.png") });
+  await expect(first.locator(":scope > small")).toContainText("已毁坏");
   if (!(await first.getByLabel("作者判断").isVisible()))
     await first.getByText("校正", { exact: true }).click();
+  const checkJudgment = async (text: string) => {
+    await first.getByLabel("作者判断").fill(text);
+    await first.getByRole("button", { name: /保存/ }).click();
+    await expect(first.locator(":scope > small")).toContainText(text);
+    await signInAgain();
+    await expect(first.locator(":scope > small")).toContainText(text);
+    await first.getByText("校正", { exact: true }).click();
+    await expect(first.getByLabel("作者判断")).toHaveValue(text);
+  };
+  await expect(first.getByLabel("作者判断")).toHaveValue("已毁坏");
+  await checkJudgment("destroyed");
+  await checkJudgment("unclassified");
   await first.getByLabel("作者判断").fill("restored");
   await first.getByRole("button", { name: /保存/ }).click();
+  await expect(first.locator(":scope > small")).toContainText("restored");
+  await signInAgain();
   await expect(first.locator(":scope > small")).toContainText("restored");
   await page.screenshot({ path: info.outputPath("author.png") });
   await first.locator(".quote").click();

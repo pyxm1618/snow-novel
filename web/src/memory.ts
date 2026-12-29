@@ -14,6 +14,7 @@ export const recordSchema = z.object({
   person_id: optional,
   source: optional,
   author_corrected: z.boolean().optional(),
+  system_state: z.boolean().optional(),
   state: optional,
   channel: optional,
   story_time: optional,

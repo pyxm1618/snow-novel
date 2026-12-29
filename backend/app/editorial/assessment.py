@@ -1,6 +1,7 @@
 """Separate source discovery, candidate numbering, evidence checks and scoring."""
 
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Literal
 
 from pydantic import Field, StrictBool, ValidationError, model_validator
@@ -29,7 +30,7 @@ from .proofs import check_prefix, check_whole, cut_inputs
 from .reading import Locator, Scope, ScopeError, citation
 from .rubric import Inspection, dimensions, retain_inspections, rubric, verify_criteria
 from .session import groups
-from .verification import neutral_questions
+from .verification import additional_text, neutral_questions
 
 QUERY = """对照自己的顺读观察与本次任务，主动列应回查的反例、原称呼和关键物件。问题限定到具体对象、时点和行动。
 先查事实的反面、别名、最初约定、实际接收、双向关系和例外。terms 给用于找原文的短字面词，没有必要不提问。"""
@@ -193,6 +194,16 @@ class ReviewLane:
     count: int = 0
 
 
+def independent_sides(facts, evidence):
+    """Two claim-to-source bindings, not two counters or a longer copy of one quote."""
+    sources = [e.model_dump() for e in evidence]
+    bindings = [(fact.model_dump(exclude={"source"}), sources[fact.source]) for fact in facts]
+    return any(
+        first != second and additional_text(left, [right]) and additional_text(right, [left])
+        for (first, left), (second, right) in combinations(bindings, 2)
+    )
+
+
 def bind(identity, route, candidate, core, sources, gaps, req):
     references = [*core, *sources]
     support = [citation(loc, references) for loc in candidate.evidence]
@@ -205,12 +216,9 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         raise ScopeError("意见没有依据目标原文")
     if any(f.source >= len(support) for f in candidate.premises):
         raise ScopeError("事实前提未绑定有效引文")
-    if unsafe_prose(candidate.model_dump()):
+    if unsafe_prose(candidate.model_dump(), [e.quote for e in support + against]):
         raise ScopeError(UNSAFE)
-    if candidate.kind == "conflict" and (
-        len({(e.chapter_id, e.paragraph_id, e.start, e.end) for e in support}) < 2
-        or len(candidate.premises) < 2
-    ):
+    if candidate.kind == "conflict" and not independent_sides(candidate.premises, support):
         raise ScopeError("确定冲突必须核对两侧原文及事实")
     if candidate.kind == "plan" and req.scope == "outline" and candidate.perspective != "plan":
         raise ScopeError("大纲不能认作当前正文事实")

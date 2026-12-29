@@ -105,6 +105,8 @@ class Patch(Edit):
     category: Title | None = None
     story_order: Index | None = None
     state: Notes | None = None
+    # Old receipt fingerprints include every default in model_dump().
+    keep_state: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     story_time: Notes | None = None
     channel: Notes | None = None
     chapter_id: UUID | None = None

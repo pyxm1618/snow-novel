@@ -11,8 +11,11 @@ class Advice(NamedTuple):
     target: str
 
 
-SPACE = re.compile(r"[\s\u200b-\u200d\ufeff]+")
+SPACE = re.compile(r"[^\S\r\n]|[\u200b-\u200d\ufeff]")
 QUOTED = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"')
+BOUNDARY = re.compile(
+    r"[。!;\r\n]|(?<=\?)|(?<!不)但是?|然而|不过|可是|(?=而我|我的(?:意见|建议|结论))"
+)
 ALTERNATE = re.compile(r"^(?:另一种|换一种|也有人|有人认为)")
 CONDITION = re.compile(r"^(?:若|如果|假如|假设|一旦|倘|要是|只要|为了)")
 MAIN_CLAUSE = re.compile(r"[,、:]|(?=(?:就|那么)(?:应|必须|务必|建议|不宜|请))")
@@ -23,10 +26,18 @@ REPORTED = re.compile(
 CONSEQUENCE = re.compile(
     r"(?:就|将|可能|反而|只|则|也|便)?会(?:让|使|削弱|破坏|失去|丢失|损失|影响|失掉|少|抹去|导致|冲淡|打断|打破|错过|减弱)|(?:就|反而|便|则)(?:失去|缺少|没法|无法|不再|不完整)"
 )
+ORIGINAL = r"(?:(?:原[来先]?|此前|之前|先前)的?(?:判断|判定|判|意见|结论|裁定)|初判)"
+RULING_VERBS = {
+    "uphold": r"维持|保留|沿用|支持|认可",
+    "overturn": r"推翻|否定",
+    "withdraw": r"撤[回销]|收回",
+    "modify": r"改正|修改|修正",
+}
+FRONTED = re.compile(rf"({ORIGINAL})(.*?)({'|'.join(RULING_VERBS.values())})(?=$|了|才)")
+ELLIPTICAL = re.compile(r"(?:撤回|撤销|推翻|维持)$")
 ACTION = re.compile(
-    r"(?P<uphold>(?:维持|保留|沿用|支持|认可)原(?:判|意见|结论)|原判不变)"
-    r"|(?P<overturn>(?:推翻|否定)原(?:判|意见|结论))"
-    r"|(?P<withdraw>撤[回销]原(?:判|意见|结论))|(?P<modify>改判|改正原判|修改原判)"
+    "|".join(rf"(?P<{name}>(?:{verbs}){ORIGINAL})" for name, verbs in RULING_VERBS.items())
+    + r"|(?P<unchanged>原判不变)|(?P<revised>改判)"
     r"|(?P<remove>删[掉除去减]?|去[除掉]|拿掉|移除|舍弃|砍掉|剔除|抹掉)"
     r"|(?P<keep>保留|留下来?|留住|留着|留用|留(?=$|这|此|它|原句))"
     r"|(?P<review>重看|再看|复核|检查|重新审视|重审|推敲|修改|调整|改动)"
@@ -36,7 +47,7 @@ ACTION = re.compile(
 OPERATOR = re.compile(
     r"(?:(?P<negative>反对|拒绝|并非|不是|没有理由|没有|没必要|不足以|不能据此|无法|无需|无须|毫无|不|别|勿|莫|未必)|"
     r"不妨|建议|考虑|主张|认为|应该|应当|必须|需要|希望|提议|赞成|同意|赞同|值得|可以|坚持|支持|决定|"
-    r"继续|作出|任何|重新|原样|再作|直接|全部|整个|还是|完全|实在|特别|"
+    r"继续|作出|任何|重新|原样|再作|直接|全部|整个|还是|完全|实在|特别|予以|被|仍然|仍|"
     r"应|太|再|就|先|也|能|想|要|会|该|得|宜|愿|用|必|可|去|作|一概)$"
 )
 STANCE = re.compile(
@@ -58,6 +69,15 @@ def compact(text):
     return SPACE.sub("", normalize("NFKC", text))
 
 
+def statements(masked):
+    """Finish a speaker's turn before evaluating a new paragraph or contrast."""
+    for sentence in BOUNDARY.split(masked):
+        if sentence and not (
+            sentence.endswith("?") or ALTERNATE.match(sentence) or REPORTED.match(sentence)
+        ):
+            yield sentence
+
+
 def assertions(text, literals=None, *, recommendations=False):
     """Preserve the scope of a speaker or condition across colons and commas."""
     # Mask punctuation and verbs inside literal quotations while keeping
@@ -74,9 +94,7 @@ def assertions(text, literals=None, *, recommendations=False):
         return f"〈{literals.setdefault(word, len(literals))}〉"
 
     prose = QUOTED.sub(quoted, compact(text))
-    for sentence in re.split(r"[。!;]|(?<=\?)|(?=但我|不过我|而我|我的(?:意见|建议|结论))", prose):
-        if sentence.endswith("?") or ALTERNATE.match(sentence) or REPORTED.match(sentence):
-            continue
+    for sentence in statements(prose):
         if CONDITION.match(sentence):
             # A hypothetical score is not the grade for the present text.
             # An editor can still issue an actual recommendation after "if".
@@ -139,10 +157,30 @@ def target_of(before, after):
     return "" if CURRENT.search(target) else target
 
 
-def advice(text, literals=None):
+def verb_first(match):
+    # Move only the argument, never a different object or a condition between
+    # it and the verb. The same negation logic then applies in either order.
+    original, prefix, action = match.groups()
+    if operators(prefix)[0]:
+        return match[0]
+    return prefix + action + original
+
+
+def advice(text, literals=None, *, ruling=False):
+    if literals is None:
+        literals = {}
     for clause in assertions(text, literals, recommendations=True):
         if "是否" in clause or "要不要" in clause:
             continue
+        clause = FRONTED.sub(verb_first, clause)
+        # An objectless decision in the ruling field refers to the appealed
+        # decision. An explicit other subject takes precedence.
+        if (
+            ruling
+            and (verb := ELLIPTICAL.search(clause))
+            and operators(clause[: verb.start()])[0] in {"", "我", "我们"}
+        ):
+            clause += "原判"
         verbs = list(ACTION.finditer(clause))
         for index, verb in enumerate(verbs):
             start = verbs[index - 1].end() if index else 0
@@ -189,7 +227,17 @@ def advice(text, literals=None):
                 )
             ):
                 continue
-            yield Advice(verb.lastgroup, affirmative, target_of(subject, after))
+            target = target_of(subject, after)
+            # Treat a quoted object and its unquoted name as the same target.
+            # Restore literal words only after interpreting the editor's verbs.
+            if "〈" in target:
+                target = re.sub(r"(?<=〉)我们?$", "", target)
+                for word, index in literals.items():
+                    target = target.replace(f"〈{index}〉", word)
+            action = {"unchanged": "uphold", "revised": "modify"}.get(
+                verb.lastgroup, verb.lastgroup
+            )
+            yield Advice(action, affirmative, target)
 
 
 def opposite_direction(kind, *texts):

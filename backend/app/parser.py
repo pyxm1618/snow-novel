@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 7
+PARSER_VERSION = 8
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -24,7 +24,12 @@ REFERENCE = re.compile(
     rf"|^(?:翻|看|读|写)(?:完了|过了|了[几0-9０-９{NUMERALS}]+[遍次回]|到第)"
 )
 MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
-READ_COUNT = re.compile(rf"^(?:了|过)?好?[几0-9０-９{NUMERALS}]+[遍次回]")
+READ_TIMES = rf"好?[几0-9０-９{NUMERALS}]+[遍次回]"
+READ_COUNT = re.compile(rf"^(?:了|过)?{READ_TIMES}")
+# In a comment the chapter itself can be the object, with a count or page
+# position instead of a separate object. The subject need not be a pronoun.
+READING_COMMENT = re.compile(rf"[读看翻写](?:[完过]?了?{READ_TIMES}|到.{{0,4}}页$)")
+OBJECTLESS_READING = re.compile(r"[读看翻写](?:[完过]了?|了)$")
 
 
 class InvalidText(ValueError):
@@ -76,6 +81,40 @@ def title_boundary(
     text = tail.lstrip(TITLE_MARKS).strip().rstrip(CLOSERS)
     stem = text.rstrip(STOPS)
     punctuated = text != stem
+    prior = HEADING.match(previous_title)
+    consecutive = prior is not None and ordinal(prior[1]) + 1 == index
+    if version >= 8:
+        first, *rest = re.split(f"[{CLAUSES}]", stem, maxsplit=1)
+        first = first.strip()
+        if READING_COMMENT.search(first):
+            return False
+        if rest:
+            # Test the first clause alone: a reading verb in a later action says
+            # nothing about whether the chapter number is the object of the first.
+            mention = REFERENCE.match(first)
+            if OBJECTLESS_READING.search(first) or (
+                mention
+                and (
+                    first.startswith(("里", "中", "的"))
+                    or first[mention.end() :].strip() in {"", "了", "过"}
+                )
+            ):
+                return False
+            if (
+                len(stem) > 32
+                or any(c in stem for c in STOPS)
+                or not any(c.isalnum() for c in rest[0])
+                or (punctuated and len(first) < 3)
+            ):
+                return "题名含分句标点，可能是叙述句"
+            # Strong layout or a matching series works even if the previous title
+            # ends differently. Never silently absorb an unmatched candidate.
+            if style == "explicit" or (consecutive and title_style(prior[3]) == style):
+                return True
+            if section_start or before_blank:
+                return True
+            return "分句缺少空行或连续的同格式章号，无法确认题名"
+
     reference = REFERENCE.match(tail)
     if reference:
         # Version 5 rejected even a partial match. Keep old staged rows intact.
@@ -110,8 +149,6 @@ def title_boundary(
     if style == "explicit":
         return True
 
-    prior = HEADING.match(previous_title)
-    consecutive = prior is not None and ordinal(prior[1]) + 1 == index
     same_layout = (
         consecutive
         and title_style(prior[3]) == style

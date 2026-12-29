@@ -230,13 +230,14 @@ export function EditRecord({ kind, item, correct, scope }: RecordProps) {
         onSubmit={(e) => {
           e.preventDefault();
           const fields = new FormData(e.currentTarget);
-          if (item?.state && fields.get("state") === state)
-            fields.set("state", item.state);
+          const retainedState = fields.get("state") === state && item?.state;
+          if (retainedState) fields.set("state", retainedState);
           void task.run(async () => {
             await correct({
               kind,
               id: item?.id,
               action: item ? "edit" : "create",
+              ...(retainedState ? { keep_state: true } : {}),
               ...(scope?.startsWith("person:")
                 ? { person_id: scope.slice(7) }
                 : { chapter_id: scope || undefined }),

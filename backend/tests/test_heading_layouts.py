@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7])
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -186,6 +186,8 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章 你记得远处的钟声\n月光。\n"
     if old_version == 6:
         text += "\n第三章 她看完账册，关了店门\n月光。\n"
+    if old_version == 7:
+        text += "\n第三章 她看完账册，关了店门！\n\n月光。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     raw = text.encode()
     expected, _ = sections(text, old_version)
@@ -206,7 +208,7 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 7
+    assert transfer.PARSER_VERSION == 8
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
@@ -217,6 +219,9 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         assert "第三章 你记得远处的钟声" in [p["text"] for p in expected[1].paragraphs]
     if old_version == 6:
         assert "第三章 她看完账册，关了店门" in [p["text"] for p in expected[1].paragraphs]
+    if old_version == 7:
+        assert "第三章 她看完账册，关了店门！" in [p["text"] for p in expected[1].paragraphs]
+        assert len(sections(text)[0]) == len(expected) + 1
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
     assert (await client.get(upload + "/original")).content == raw
@@ -240,3 +245,77 @@ def test_two_actions_form_a_numbered_title_without_leaking_into_prior_prose(titl
 def test_a_comment_on_reading_a_chapter_is_still_prose(line):
     rows, _ = sections("第一章 风起\n\n客栈里无人。\n\n" + line + "\n\n门外有人。")
     assert len(rows) == 1 and line in [p["text"] for p in rows[0].paragraphs]
+
+
+@pytest.mark.parametrize("stop", ["。", "！", "？", "!", "?", "．"])
+def test_paired_compound_titles_respect_the_second_chapter_boundary(stop):
+    heading = "第二章 她看完来信，推开窗" + stop
+    text = "第一章 夜深！\n\n风起。\n\n" + heading + "\n\n远处的火光。"
+    rows, warnings = sections(text)
+    assert not warnings and [r.title for r in rows] == ["第一章 夜深！", heading]
+    assert "火光" not in str(rows[0].paragraphs)
+    old, _ = sections(text, 7)
+    assert len(old) == 1
+    prose = text.replace(heading, "第二章 她读过两遍，却未读懂" + stop)
+    assert len(sections(prose)[0]) == 1
+
+
+@pytest.mark.parametrize(
+    "first, heading, blank_before, blank_after",
+    [
+        ("第一章 御驾亲征！", "第二章 他看完遗诏，拔剑！", "\n", "\n"),
+        ("第一章 御驾亲征！", "第二章 他收起遗诏，拔剑！", "\n", "\n"),
+        ("第一章 御驾亲征", "第二章：他看完遗诏，拔剑！", "", ""),
+        ("第一章 御驾亲征", "第二章 他看完遗诏，拔剑！", "", ""),
+        ("第一章 御驾亲征", "第２章　沈离看完来信；关门。", "　\r\n", ""),
+        ("第一章 御驾亲征？", "第二回 众将收起军旗、退回营中？", "", "\t　\n"),
+        ("第一章 御驾亲征", "第二章 他回头看，火光冲天！", "\n", ""),
+        ("第一章 御驾亲征", "第二章 等读完书信,再读奏折!", "\n", ""),
+        ("第一章 御驾亲征。", "第二章 她写完密信，读了两遍。", "", "\n"),
+        ("第一章御驾亲征", "第二章他看完密信，拔剑！", "\n", "\n"),
+    ],
+)
+def test_compound_headings_follow_numbering_and_layout(first, heading, blank_before, blank_after):
+    prefix = f"{first}\r\n风起。\r\n{blank_before}"
+    rows, warnings = sections(prefix + "　" + heading + "\r\n" + blank_after + "亲卫。")
+    assert not warnings and [r.title for r in rows] == [first, heading]
+    assert rows[1].start_byte == len(prefix.encode())
+    assert "亲卫" not in str(rows[0].paragraphs)
+
+
+@pytest.mark.parametrize("heading", ["第四章 他看完密信，拔剑！", "第四章：都尉收起密信，拔剑！"])
+def test_compound_heading_at_eof_still_reports_numbering_gaps(heading):
+    rows, warnings = sections("第一章 朝露\n风起。\n\n" + heading)
+    assert len(warnings) == 1 and "缺章" in warnings[0]
+    assert [r.title for r in rows] == ["第一章 朝露", heading]
+    assert rows[1].parts["boundary_issue"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "第二章，我翻了三遍才敢往下看。",
+        "第二章 她读完了，才去找书。",
+        "第二章 沈离看过两遍，却还记得。",
+        "第二章 沈离看过两遍。",
+        "第二章 我已经读懂了，不用再讲。",
+        "第二章：她读了两遍，还是不懂！",
+        "第二章　我翻到末页，发现只剩白纸。",
+        "第二章 里的故事，谁还记得？",
+        "第二章 我看完，才敢出门。",
+        "第二章 他读过三遍，却未读懂",
+    ],
+)
+def test_chapter_as_topic_is_prose_even_in_a_series_of_punctuated_titles(line):
+    rows, warnings = sections(f"第一章 夜深！\n\n起风了。\n\n{line}\n\n灯灭。")
+    assert len(rows) == 1 and not warnings
+    assert line in [p["text"] for p in rows[0].paragraphs]
+
+
+def test_unmatched_compound_heading_has_a_located_gap():
+    prefix = "第一章：启程\n山中起雾。\n"
+    heading = "第五章 她看完密信，拔剑！"
+    rows, warnings = sections(prefix + heading + "\n下山。")
+    assert len(rows) == 1 and rows[0].parts["boundary_issue"]
+    assert len(warnings) == 1 and f"字节 {len(prefix.encode())} 处" in warnings[0]
+    assert heading in [p["text"] for p in rows[0].paragraphs]
