@@ -110,7 +110,8 @@ def assertions(text, literals=None, *, recommendations=False):
         clauses = re.split(r"[,、:]", sentence)
         for index, clause in enumerate(clauses):
             if (
-                index + 1 < len(clauses)
+                recommendations
+                and index + 1 < len(clauses)
                 and CONSEQUENCE.search(clauses[index + 1])
                 and not STANCE.search(clause)
             ):

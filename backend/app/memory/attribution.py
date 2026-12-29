@@ -16,10 +16,13 @@ from .local import (
     REPORT,
     SPEECH,
     assertion_text,
+    clause_status,
     indirect_report,
     names,
+    object_assertion,
     object_modality,
     object_name,
+    predicate_scope,
     reception_clauses,
     retraction_status,
 )
@@ -81,9 +84,14 @@ def assertion_frame(row):
 
 
 def decision_status(text):
+    predicate = DECIDE.search(text) or EXECUTE.search(text)
+    if predicate:
+        text = predicate_scope(text, predicate.start())
+        for action in (predicate, EXECUTE.search(text, predicate.end())):
+            if action and (mode := clause_status(text, action.start())):
+                return mode, "原句有条件、愿望或反语，不能据此确认实际选择。"
     if NEGATION.search(text):
         return "negated", "原句含否定，未据此认定决定者或执行者。"
-    predicate = DECIDE.search(text) or EXECUTE.search(text)
     lead = text[: predicate.start()] if predicate else text
     if (
         SPEECH.search(text)
@@ -192,6 +200,13 @@ def qualify_knowledge(row):
             modality="negated" if retracted(row) else row["qualification"],
             reason="后续原文对这条说法作了更正或限定，暂不能确认本人已获知。",
         )
+    if verb and (mode := clause_status(assertion, len(before) + verb.start())):
+        return dict(
+            row,
+            state="uncertain",
+            modality=mode,
+            reason="原句有条件、愿望或反语，不能确认本人已获知。",
+        )
     if QUESTION.search(assertion):
         return dict(
             row,
@@ -231,7 +246,7 @@ def qualify_object(row):
         reason = "引文缺少完整语境，暂不能确认物件状态。"
         modality = "uncertain"
     else:
-        assertion = assertion_text(sentence)
+        assertion = object_assertion(sentence, row["name"])
         modality = object_modality(assertion, row["name"]) or row.get("qualification")
         if not modality:
             # A legacy local reader may have counted an appended affirmation
@@ -239,16 +254,16 @@ def qualify_object(row):
             if (
                 row["source"] == "local"
                 and assertion != sentence
-                and row.get("modality") in {"uncertain", "negated", "claim"}
+                and row.get("modality") in {"uncertain", "negated", "claim", "hypothesis"}
                 and not POSSIBLE_COPY.search(assertion)
             ):
                 return dict(row, modality="fact")
             return row
         reason = {
-            "hypothesis": "原文涉及疑问、猜测或条件，暂不能确认物件状态。",
+            "hypothesis": "原文涉及疑问、愿望、想象或条件，暂不能确认物件状态。",
             "negated": "原文否定了这项说法，物件状态仍待核。",
             "claim": "原文仅有转述或传闻，物件状态仍待核。",
-            "uncertain": "原文涉及回忆或不确定表述，物件状态仍待核。",
+            "uncertain": "原句含回忆或其他限定，暂不能确认物件状态。",
         }[modality]
     return dict(row, modality=modality, state="待核", reason=reason, summary=quote)
 

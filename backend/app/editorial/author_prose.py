@@ -1,6 +1,7 @@
 """Reject explicit contract violations without inferring literary merit from wording."""
 
 import re
+from decimal import Decimal
 
 from .intent import (
     BOUNDARY,
@@ -146,74 +147,149 @@ def unsafe_prose(value, sources=()):
     return False
 
 
+SCORE_ITEM = re.compile(r"[本此该这](?:一|个)?(?:项|维度|标准|部分|条)|现稿|本版")
+OTHER_SCORE = re.compile(
+    r"(?:另[一个]*|其他|上[一个]*|前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版|轮)|"
+    r"旧稿|旧版|原分|原评分|原先|原本|本来|当初|曾经|先前|上次|起初|最初|当时"
+)
+SCORE_NOUN = re.compile(r"评分|打分|得分|给分|分值|分数|定分|判分|计分")
+SCORE_ACTION = re.compile(r"给(?:出|到|得到|了)?|打(?:到|了)?|得|评(?:定)?[为作]?|定为|值|只有")
+SCORE_SPEAKER = re.compile(
+    r"我们?|本次|这次|现在|目前|最[多终后]|至多|只能|仅有|建议|暂时|仍|只|仅|应|会|决定|认为|总共"
+)
+SCORE_CHANGE = re.compile(r"(?:调整|调|改|升|降|重评|提高|降低)[为成到至]$")
+CONTINUED_ACTION = re.compile(r"(?:同时|并且|并|又|还|再|却|而是|实际|最终)+")
+NOT_A_TOTAL = re.compile(
+    r"扣|加分|减分|满分|分项|贡献|相差|还差|并非|而非|没(?:有|给|打|评)|"
+    r"若|如果|假如|假设|倘|要是|"
+    r"不(?:会|能|该|应|可|是|给|打|评|止)|未给"
+)
+DIGITS = str.maketrans(
+    {
+        **dict(zip("〇一二三四五六七八九", "0123456789", strict=True)),
+        "零": "0",
+        "两": "2",
+        "十": "10",
+        "点": ".",
+    }
+)
+NUMBER = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十](?:点[零〇一二三四五六七八九]+)?)"
+# A point is a complete unit. Exclude compound units and fractions at the
+# token boundary. The rest of a sentence does not define a scoring verb.
+SCORE_UNIT = re.compile(
+    rf"(?<![\d.零〇一二两三四五六七八九十])(?:(?:十|10)分之(?P<tenths>{NUMBER})|"
+    rf"(?P<number>{NUMBER})(?:分?[/⁄](?:10|十)分?(?!\d)|分(?!钟|贝|钱|之|制|薄面|面子|情面)(?P<half>半)?))"
+)
+SCORE_FORMAT = str.maketrans("", "", ":*【】[]()")
+FOOTNOTE = re.compile(r"(?<=[\d分十\]】）)])[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+
+
+def owns_mark(prefix, unit, tail, *, continuing):
+    """Distinguish a current grade from another item's mark or a narrative quantity."""
+    if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix):
+        return False
+    if not prefix:
+        # An isolated label such as 7/10 is explicit. Proportions, sayings
+        # and figurative amounts without a grading predicate are not.
+        return not tail and not unit["tenths"]
+    if tail.startswith(("的话", "以上的", "以下的")) or prefix.endswith(("从", "由")):
+        return False
+    item = SCORE_ITEM.search(prefix)
+    # Only an actual grading verb makes a proportion into a grade. A
+    # complement such as 写得十分克制 is not a declaration of ten points.
+    if tail.startswith("的") and prefix.endswith(("有", "占")):
+        return False
+    if unit[0] == "十分" and tail and prefix.endswith("得"):
+        return bool(item and item.end() == len(prefix) - 1)
+    predicates = list(SCORE_ACTION.finditer(prefix))
+    name = SCORE_NOUN.search(prefix)
+    if not item:
+        if not (
+            SCORE_SPEAKER.match(prefix)
+            or SCORE_ACTION.match(prefix)
+            or SCORE_NOUN.match(prefix)
+            or (continuing and CONTINUED_ACTION.match(prefix))
+            or SCORE_CHANGE.fullmatch(prefix)
+        ):
+            return False
+        # An unbound named recipient between 给 and a mark is a different
+        # question. A named current dimension was normalized to 本项.
+        if predicates and predicates[0][0].startswith("给") and predicates[0].end() != len(prefix):
+            return False
+    if name and not prefix[name.end() :].startswith(("理由", "依据", "原因", "标准")):
+        return True
+    if SCORE_CHANGE.search(prefix) or (item and prefix.endswith(("是", "为", "就"))):
+        return True
+    if predicates and (predicates[-1].end() == len(prefix) or (item and item.end() == len(prefix))):
+        return True
+    if unit["tenths"]:
+        return False
+    if item and item.end() == len(prefix):
+        # 十分 before an adjective is an intensifier, not a ten out of ten.
+        return unit[0] != "十分" or not tail
+    return prefix.startswith(("最多", "至多", "只能", "仅有"))
+
+
+def stated_scores(clause):
+    """Evaluate each independently stated value, including a later conflicting one."""
+    start = 0
+    current = False
+    for unit in SCORE_UNIT.finditer(clause):
+        prefix = clause[start : unit.start()]
+        start = unit.end()
+        current = owns_mark(prefix, unit, clause[start:], continuing=current)
+        if current:
+            amount = Decimal((unit["tenths"] or unit["number"]).translate(DIGITS))
+            yield amount + Decimal("0.5") if unit["half"] else amount
+
+
 NO_SCORE = re.compile(
-    r"(?<!并非)(?<!不是)(?:无法|不能|不可|不宜|不予|不再|不做|暂不|未能|不)(?:进行|作出)?"
+    r"(?:给|打|评)不了分|"
+    r"(?:无法|不能|不可|不宜|不予|不再|不做|暂不|未能|拒绝|不)(?:进行|作出|给本项|给(?:这|该|此)(?:个|一)?(?:项|维度))?"
     r"(?:评分|打分|给分|计分|定分|给出分数)|(?:评分|分数|分值)(?:应|暂时|暂)?(?:留空|空缺)|"
     r"^(?:本项|该项|此项|本维度|该维度|此维度|本次|当前|现有)?"
     r"(?:不适用|缺证|(?:证据|依据|材料)不足|(?:缺少|缺乏|没有|无)(?:足够的?)?(?:评分)?(?:证据|依据))$"
 )
-SCORE_UNIT = re.compile(
-    r"(?<![\d.零〇一二两三四五六七八九十])(?P<number>10|[0-9零〇一二两三四五六七八九十])(?:分(?:/10分?)?|/10分?)"
-    r"(?=$|[()，,.]|而非|而不是|是|因为|(?:才|更|较|比较|最)?合适)"
-)
-SCORE_ITEM = re.compile(r"[本此该这](?:一|个)?(?:项|维度|标准|部分|条)|现稿|本版")
-OTHER_SCORE = re.compile(
-    r"(?:另[一个]*|其他|上[一个]*|前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版)|旧稿|旧版|原分"
-)
-SCORE_ACT = re.compile(r"评分|打分|得分|给分|分值|分数|定分|评定|给|打|得|评|定为|只值|只有")
-SCORE_SPEAKER = re.compile(
-    r"(?:我们?|本次|这次|现在|目前|最[多终后]|至多|只能|仅有|建议|暂时|仍|只|仅|应|会|决定|认为|总共)"
-)
-NOT_A_TOTAL = re.compile(
-    r"扣|加分|减分|满分|贡献|相差|还差|上升|下降|并非|没有|不(?:会|能|该|应|可|是|给|打|评)|未给"
-)
 MISSING_BASIS = re.compile(
     r"(?:不具备|未具备|不满足|未满足|没有|缺乏|缺少|尚无|不足以)"
-    r".*?(?:评分|给分|打分|定分|判分|计分).*?(?:条件|要求|材料|依据|基础|证据)"
+    r".*?(?:评分|给分|打分|定分|判分|计分).*?(?:条件|要求|材料|依据|基础|证据)|"
+    r"(?:评分|打分|定分)条件(?:尚未|未|不)满足"
 )
-
-
-def stated_score(clause):
-    """Find the unit first. Intervening modifiers do not change its owner."""
-    unit = SCORE_UNIT.search(clause)
-    if not unit:
-        return None
-    prefix = clause[: unit.start()]
-    if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix):
-        return None
-    if prefix and not SCORE_ITEM.search(prefix):
-        # Do not attach a different named dimension to this score, including
-        # a direct object between 给 and a second verb (给人物动机打…).
-        if not (SCORE_ACT.match(prefix) or SCORE_SPEAKER.match(prefix)):
-            return None
-        act = SCORE_ACT.search(prefix)
-        if act and act[0] == "给" and prefix[act.end() :] not in {"", "出", "到", "得到", "了"}:
-            return None
-        if not act and not prefix.startswith(("最多", "至多", "只能", "仅有")):
-            return None
-    number = unit["number"].replace("两", "二").replace("零", "〇")
-    return int(number) if number.isdecimal() else "〇一二三四五六七八九十".index(number)
 
 
 def declines_score(clause):
-    if OTHER_SCORE.search(clause) or re.search(r"并非|不是说|不代表|并不意味着", clause):
+    if OTHER_SCORE.search(clause) or re.search(r"并非|不是|不代表|并不意味着|没有拒绝", clause):
         return False
     return NO_SCORE.search(clause) or MISSING_BASIS.search(clause)
+
+
+def score_clauses(reason, dimension):
+    # Resolve an explicitly named dimension before masking quoted text. The
+    # grammar accepts only the current item or an unqualified direct score.
+    text = compact(FOOTNOTE.sub("", reason))
+    if dimension:
+        name = compact(dimension)
+        if name:
+            text = text.replace(f"“{name}”", "本项").replace(name, "本项")
+    return list(assertions(text.translate(SCORE_FORMAT)))
+
+
+def check_ruling_score(change, reason):
+    """Only the uniquely bound current grade is comparable with the ruling."""
+    score = change["new_score"]
+    clauses = score_clauses(reason, change["dimension"])
+    if any(value != score for clause in clauses for value in stated_scores(clause)) or (
+        score is not None and any(SCORE_NOUN.search(c) and declines_score(c) for c in clauses)
+    ):
+        raise ModelFailure("裁定理由与所问分值不一致，本次裁定未生效")
 
 
 def checked_score(score, reason, kinds, dimension=""):
     if score is not None and len(kinds) == 1 and opposite_direction(next(iter(kinds)), reason):
         return None, "评分理由与所依据意见的取舍方向相反，已暂停该项评分"
-    # Resolve an explicitly named dimension before masking quoted text. The
-    # grammar accepts only the current item or an unqualified direct score.
-    text = compact(reason)
-    if dimension:
-        name = compact(dimension)
-        text = text.replace(f"“{name}”", "本项").replace(name, "本项")
-    clauses = list(assertions(re.sub(r"(?<=分):(?=[0-9零〇一二两三四五六七八九十])", "", text)))
-    for clause in clauses:
-        if (value := stated_score(clause)) is not None and value != score:
-            return None, "评分理由明确给出的分值与结果不一致，已暂停该项评分"
+    clauses = score_clauses(reason, dimension)
+    if any(value != score for clause in clauses for value in stated_scores(clause)):
+        return None, "评分理由明确给出的分值与结果不一致，已暂停该项评分"
     if score is not None and any(declines_score(c) for c in clauses):
         return None, "评分理由表明不能定分，已暂停该项评分。" + reason
     return score, reason

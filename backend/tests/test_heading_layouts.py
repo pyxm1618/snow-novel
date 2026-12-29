@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7, 8, 9])
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -190,6 +190,8 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章 她看完账册，关了店门！\n\n月光。\n"
     if old_version == 8:
         text += "\n第三章：看了两遍的密信\n\n小船。\n"
+    if old_version == 9:
+        text += "\n第三章：她看了三遍，终于认出了逃犯\n\n捕快。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     raw = text.encode()
     expected, _ = sections(text, old_version)
@@ -210,7 +212,7 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 9
+    assert transfer.PARSER_VERSION == 10
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
@@ -226,6 +228,9 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         assert len(sections(text)[0]) == len(expected) + 1
     if old_version == 8:
         assert "第三章：看了两遍的密信" in [p["text"] for p in expected[1].paragraphs]
+        assert len(sections(text)[0]) == len(expected) + 1
+    if old_version == 9:
+        assert "第三章：她看了三遍，终于认出了逃犯" in [p["text"] for p in expected[1].paragraphs]
         assert len(sections(text)[0]) == len(expected) + 1
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
@@ -404,3 +409,89 @@ def test_count_followed_by_a_separate_title_clause_preserves_the_boundary(phrase
     rows, warnings = sections(f"第一章：落日\n雪。\n\n{heading}\n\n小船。")
     assert [r.title for r in rows] == ["第一章：落日", heading] and not warnings
     assert "小船" not in str(rows[0].paragraphs)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "她看了三遍，终于认出了逃犯",
+        "画像看了三遍，终于认出了逃犯",
+        "遗书读了三遍，才懂父亲的用意",
+        "她读了两遍，还是不懂父亲的用意",
+        "我看完了，却没有说出他的名字",
+        "我看完，才敢拔剑",
+        "她读完，才去报官",
+        "我翻到第２页；天边亮起了火光",
+        "她读过，风将纸灰吹出去",
+        "她已经写了3次,这次终于签上了真名",
+        "她看了两遍才敢向他表白",
+        "她走了两遍，还是不懂",
+        "两声鼓响，第三次退兵",
+    ],
+)
+@pytest.mark.parametrize(
+    "separator,stop,before,after",
+    [
+        ("：", "", "\n", "\n"),
+        (" ", "。", "", ""),
+        ("", "！", "", "　\r\n"),
+        ("—", "？", "", ""),
+        ("、", "！", "", ""),
+        ("　", "!", "\r\n", ""),
+    ],
+)
+def test_a_numbered_title_depends_on_the_whole_line(phrase, separator, stop, before, after):
+    first = f"第一章{separator}画像"
+    title = f"第２章{separator}{phrase}{stop}"
+    prefix = f"{first}\n林屿递来通缉令。\n{before}"
+    rows, warnings = sections(prefix + "　" + title + "\r\n" + after + "捕快们扑向城门口。")
+    assert [row.title for row in rows] == [first, title] and not warnings
+    assert rows[1].start_byte == len(prefix.encode())
+    assert "城门口" not in str(rows[0].paragraphs) and "城门口" in str(rows[1].paragraphs)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "第七章，我翻了三遍才敢往下看。",
+        "第二章：她读了两遍，还是不懂！",
+        "第２章：我翻到第十页，仍然没读懂。",
+        "第二章　我看完了，才敢往下翻。",
+        "第二章—沈离读了两次，仍然不解",
+        "第二章：她读过三遍，却没有读懂",
+    ],
+)
+def test_complete_chapter_comments_survive_matching_layout(line):
+    text = f"第一章：画像\n她打开了书。\n\n{line}\n\n她合上了书。"
+    rows, warnings = sections(text)
+    assert not warnings and len(rows) == 1
+    assert line in [p["text"] for p in rows[0].paragraphs]
+
+
+def test_volume_and_long_title_boundaries_match_the_editable_title_limit():
+    first = "第一回她读过，后来又把它忘了。"
+    second = "第二回她看了三遍，" + "风" * 246 + "！"
+    assert len(second) == 256
+    volume = "第一卷：她翻到末页，纸鹤飞向远方"
+    text = f"{volume}\r{first}\n晨光。\n{second}\n夜雨。"
+    rows, warnings = sections(text)
+    assert [r.title for r in rows] == [volume, first, second] and not warnings
+    assert rows[0].volume_id == rows[1].volume_id == rows[2].volume_id
+    assert "夜雨" not in str(rows[1].paragraphs)
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        "第五章 她看了三遍，终于认出了逃犯",
+        "第五章她读完了，独自启程！",
+        "第二章：" + "无" * 253,
+        "第二章：走了。她再也没回来。",
+    ],
+)
+def test_conflicting_title_signals_cannot_silently_extend_a_chapter(candidate):
+    prefix = "第一章：近岸\r\n夜深。\r\n"
+    rows, warnings = sections(prefix + candidate + "\n脚步声。", encoding="gb18030")
+    assert len(rows) == 1 and candidate in [p["text"] for p in rows[0].paragraphs]
+    assert rows[0].parts["boundary_issue"]
+    assert len(warnings) == 1 and f"字节 {len(prefix.encode('gb18030'))} 处" in warnings[0]

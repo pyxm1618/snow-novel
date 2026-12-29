@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 9
+PARSER_VERSION = 10
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -70,9 +70,9 @@ def ordinal(text: str):
     return value + part
 
 
-def title_style(suffix: str):
+def title_style(suffix: str, marks: str):
     tail = suffix.lstrip()
-    if tail and tail[0] in TITLE_MARKS:
+    if tail and tail[0] in marks:
         return "explicit"
     if suffix and suffix[0].isspace():
         return "spaced"
@@ -95,7 +95,7 @@ def v8_reading_comment(first, compound):
     )
 
 
-def chapter_comment(stem, punctuated, style, strong_layout):
+def v9_chapter_comment(stem, punctuated, style, strong_layout):
     """Only a complete reading clause can disqualify a numbered title."""
     first, *rest = re.split(f"[{CLAUSES}{STOPS}]", stem, maxsplit=1)
     first = first.strip()
@@ -122,40 +122,97 @@ def chapter_comment(stem, punctuated, style, strong_layout):
     return None
 
 
+# A reading count, page or objectless verb is not a decision. The *entire*
+# continuation must still refer to reading the same chapter, without naming
+# a new object or adding a separate event.
+READER = rf"[^的把将{CLAUSES}{STOPS}]{{0,3}}?(?:已经|曾经|刚刚|又|已)?"
+READING_ACTION = re.compile(
+    rf"(?P<subject>{READER})(?:(?P<extent>{READING_EXTENT})了?|[读看翻写](?:[完过懂]了?|了))"
+)
+READING_RESULT = (
+    r"(?:却|可是|可)?(?:才|终于|还[是]?|仍[然旧]?|都|也|始终)?(?:没[有能]?|未|不|无法)?"
+    r"(?:[读看翻写]?(?:懂|完|明白)|记得|理解|解|敢?(?:往下|接着|继续)[读看翻写])了?"
+)
+READING_SENTENCE = re.compile(rf"{READER}{READING_EXTENT}{READING_RESULT}")
+
+
+def comments_on_chapter(stem: str, style: str, punctuated: bool) -> bool:
+    first, *other = re.split(f"[{CLAUSES}{STOPS}]", stem, maxsplit=1)
+    first = first.strip()
+    action = READING_ACTION.fullmatch(first)
+    linked = first.startswith(("里", "中", "的")) and REFERENCE.match(first)
+    if other:
+        reply = other[0].strip()
+        if (action or linked or REFERENCE.fullmatch(first)) and re.fullmatch(
+            rf"(?:谁?{READING_RESULT}|(?:不用|不必|过几日)再[讲读看翻])", reply
+        ):
+            return True
+        if action and first.endswith("页"):
+            return bool(re.fullmatch(r"(?:发现)?只剩下?(?:白纸|空白)", reply))
+        # Only the established finish-reading constructions. A generic short
+        # action after 才敢/才去 can be an independent event in a title.
+        return bool(
+            action
+            and not action["extent"]
+            and style != "explicit"
+            and punctuated
+            and re.fullmatch(r"才(?:敢[进出]门|去[借找还]书)", reply)
+        )
+    if READING_SENTENCE.fullmatch(stem):
+        return True
+    if style == "explicit" or not punctuated:
+        return False
+    return bool(
+        (action and action["subject"] and action["extent"])
+        or (style == "compact" and (linked or REFERENCE.fullmatch(stem.removesuffix("了"))))
+        or re.fullmatch(r"([读看翻写])\1+", stem)
+    )
+
+
 def title_boundary(
     suffix, index, previous_title, preceding_line, section_start, before_blank, version
 ):
     """Treat a reading verb with its own object like any other title."""
-    style = title_style(suffix)
+    marks = TITLE_MARKS + "、" if version >= 10 else TITLE_MARKS
+    style = title_style(suffix, marks)
     tail = suffix.lstrip()
     if not tail:
         return True
-    if tail[0] in CLAUSES + "。｡？！?!":
+    if style != "explicit" and tail[0] in CLAUSES + "。｡？！?!":
+        if version >= 10 and not tail.rstrip(CLOSERS).endswith(tuple(STOPS)):
+            return "章号后直接接分句标点，无法确认题名"
         return False
-    text = tail.lstrip(TITLE_MARKS).strip().rstrip(CLOSERS)
+    text = tail.lstrip(marks).strip().rstrip(CLOSERS)
     stem = text.rstrip(STOPS)
     punctuated = text != stem
     prior = HEADING.match(previous_title)
     consecutive = prior is not None and ordinal(prior[1]) + 1 == index
+    parallel = consecutive and title_style(prior[3], marks) == style
     if version >= 8:
         first, *rest = re.split(f"[{CLAUSES}]", stem, maxsplit=1)
         first = first.strip()
-        strong_layout = (
-            style == "explicit"
-            or section_start
-            or before_blank
-            or (consecutive and title_style(prior[3]) == style)
-        )
+        strong_layout = style == "explicit" or section_start or before_blank or parallel
         if version == 8:
             if v8_reading_comment(first, bool(rest)):
                 return False
-        else:
-            decision = chapter_comment(stem, punctuated, style, strong_layout)
+        elif version == 9:
+            decision = v9_chapter_comment(stem, punctuated, style, strong_layout)
             if decision is not None:
                 return decision
+        else:
+            if comments_on_chapter(stem, style, punctuated):
+                return False
+            if not any(c.isalnum() for c in stem):
+                return "缺少可识别的题名"
+            if any(c in stem for c in STOPS):
+                return "题名含分句标点，可能是叙述句"
+            if not strong_layout and READING_ACTION.fullmatch(first):
+                return "可能是在谈论该章节，无法确认题名"
+            if len(stem) > 32 and not rest:
+                return True if strong_layout else "题名过长且缺少分隔或连续的同格式章号"
         if rest:
             if (
-                len(stem) > 32
+                (version < 10 and len(stem) > 32)
                 or any(c in stem for c in STOPS)
                 or not any(c.isalnum() for c in rest[0])
                 or (punctuated and len(first) < 3)
@@ -201,11 +258,7 @@ def title_boundary(
     if style == "explicit":
         return True
 
-    same_layout = (
-        consecutive
-        and title_style(prior[3]) == style
-        and (version >= 9 or prior[3].rstrip(CLOSERS).endswith(tuple(STOPS)))
-    )
+    same_layout = parallel and (version >= 9 or prior[3].rstrip(CLOSERS).endswith(tuple(STOPS)))
     if style == "compact":
         if same_layout or (section_start and (consecutive or (not prior and index == 1))):
             return True
@@ -230,11 +283,13 @@ def heading(
 ) -> tuple[str, int, str, bool] | str | None:
     """Return a heading, a reason to flag an uncertain line, or None for prose."""
     title = line.strip()
-    if len(title) > 160:
+    if version < 10 and len(title) > 160:
         return None
     match = HEADING.match(title)
     if not match:
         return None
+    if len(title) > 256:
+        return "超过可编辑的 256 字标题上限"
     number, kind, suffix = match.groups()
     if version >= 5:
         index = ordinal(number)

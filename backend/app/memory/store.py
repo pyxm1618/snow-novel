@@ -9,6 +9,7 @@ from sqlalchemy import Integer, Text, and_, cast, false, func, insert, select
 from app.models import Edition, Head, Volume
 from app.platform import BookContext, Stale, edition_join, invalidate_memory
 
+from .actors import recheck_local_actor
 from .models import Batch, Entry, Observation
 
 
@@ -436,7 +437,8 @@ async def observations(ctx, view, *, include_scenes=True, condition=None, before
                     original = await chapter(ctx, row.chapter_id, row.version)
                     locate = followup_locator(original)
                 complete_frame(payload, original, locate)
-            yield payload
+            if (current := recheck_local_actor(payload)) is not None:
+                yield current
     if view.cut:
         # Even a model note anchored before the cutoff may have read the rest of the sentence.
         # Discard all such derivatives and reconstruct only from the physically clipped body.

@@ -361,7 +361,7 @@ async def test_numbering_exceptions_do_not_swallow_standalone_headings(author):
         [view["volumes"][0]["id"]] * 5 + [view["volumes"][2]["id"]] * 2
     )
     info = view["imports"][0]
-    assert info["parser_version"] == 9 and info["chapter_count"] == 7
+    assert info["parser_version"] == 10 and info["chapter_count"] == 7
     warnings = info["warnings"]
     assert len(warnings) == 5
     assert sum("缺章" in w for w in warnings) == sum("重号" in w for w in warnings) == 2
@@ -462,7 +462,7 @@ async def test_resume_after_parser_upgrade_keeps_the_first_hundred_staged_ranges
         assert (await client.put(upload + "/chunks/0", content=raw)).status_code == 200
         failed = await client.post(upload + "/publish", json={"catalog_version": 0})
         assert failed.status_code == 503
-    assert len(staged) == 100 and transfer.PARSER_VERSION == 9
+    assert len(staged) == 100 and transfer.PARSER_VERSION == 10
     for version, start_byte, end_byte, digest in staged:
         assert version == 3 and hashlib.sha256(raw[start_byte:end_byte]).hexdigest() == digest
     reply = await client.post(upload + "/publish", json={"catalog_version": 0})

@@ -17,7 +17,7 @@ from .assessment import (
     bind,
     check_candidates,
 )
-from .author_prose import check_ruling, checked_score
+from .author_prose import check_ruling, check_ruling_score, checked_score
 from .contracts import Contract, Evidence, Finding, Verdict
 from .discovery import find_sources, standards
 from .editions import differences
@@ -541,6 +541,8 @@ async def adjudicate(session, scope, independent=None):
     ]
     if not selected and len(direct) == 1:
         selected = next(item for item in score_changes if item["id"] == direct[0])
+    if selected and decision in {"uphold", "modify"}:
+        check_ruling_score(selected, reason)
     previous, updated = (
         (selected["previous_score"], selected["new_score"]) if selected else (None, None)
     )

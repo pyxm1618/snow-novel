@@ -6,6 +6,17 @@ from uuid import UUID
 
 from app.editorial.policy import digest
 
+from .actors import (
+    LEAD,
+    NAME,
+    PERSON,
+    RELATION,
+    SKIP,
+    TRANSITION,
+    VISIBILITY,
+    actor_span,
+    plausible_actor,
+)
 from .store import Extraction
 
 
@@ -24,26 +35,11 @@ def anchor(chapter, para, start, end, *, context=True):
     }
 
 
-# These are cues for candidate spans, never a dictionary of characters from a manuscript.
-NAME = r"[\u3400-\u9fff·]{2,4}?"
-LEAD = r"(?:^|[，,；。！？：:、“”\s])(?:后来|原来|当时|其实|此时|于是|随后|直到|那天|当天|只见|却见|据说|据传|传言|传闻)?"
-PERSON = re.compile(
-    LEAD
-    + rf"(?P<name>{NAME})(?=(?:曾|又|已|才|也|仍|却|还|终于|从未|没有|不再|并不|并未|不曾|未曾|不|没|未|私下|当众|亲自|亲耳|亲眼|当面|忽然|故意|悄悄)*+"
-    r"(?:猜想|猜测|推测|决定|定计|下令|拍板|负责|执行|出手|选择|提出|拒绝|答应|喊|说|告诉|听|看见|看到|目睹|瞥见|看着|相信|深信|确信|误信|误以为|知道|得知|认出|发现|问|答道|低声|递|端|接过|拉住|跑|走|站|坐|转身|回到|写信|读|收到|收信|撒谎|谎称|骗称|声称|假称|宣称|自称|以为|信任|怀疑|提防|欺骗|摇头|点头|解释|回忆|想起|对|向|把|将|从|拿|取|笑|哭|推|敲|想要|发誓|立誓|打算|望|抬|叫|本名|又名|原名|别名|绰号|化名|就是))"
-)
-SKIP = re.compile(
-    r"^(?:他|她|我|你|谁|有人|大家|众人|他们|这里|如今|那时|第二|第[一二三四五六七八九十]+|这时|那天|今日|昨日|不会|没有|不是|然而|可是|如果|只要|原来|其实|[一二三四五六七八九十]+天)"
-)
 ALIAS = re.compile(
     LEAD
     + rf"({NAME})[，, ]?(?:的)?(本名|原名|真名|化名|又名|别名|绰号|人称|也叫|又称|就是)(?:叫|是|为)?[“「]?({NAME})(?=[”」，、。！？；\s]|$)"
 )
 MENTION = re.compile(rf"(?:提到|谈起|说起|想起|回忆起|听说|提起|记得)({NAME})(?=[，。！？、；]|$)")
-RELATION = re.compile(
-    LEAD
-    + rf"({NAME})(?:对|向)?(当众|公开|私下|暗中|表面上)?(?:仍然|开始|转而|不再|终于|依旧|仍|却|又)?(信任|相信|怀疑|提防|戒备|背叛|喜欢|爱慕|讨厌|保护|依赖|畏惧|追随|欺骗|原谅|憎恨|疏远)({NAME})(?=[，。！？；的\s]|$)"
-)
 DAY = re.compile(
     r"第([0-9一二三四五六七八九十百零两]+)(?:天|日)|初[一二三四五六七八九十]|[零一二三四五六七八九十百两0-9]+(?:年|月|天|日|时辰)(?:前|后)?|次日|昨日|当天|当晚|此后|从前"
 )
@@ -53,7 +49,7 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 6
+RETRACTION_VERSION = 7
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
@@ -83,7 +79,7 @@ PREDICATE = re.compile(
     rf"|(?P<false>{FALSE_NOUN}|假的?|虚假|失实|错的?|说错|有误|错误的?"
     r"|(?:被|遭)?(?:否认|辟谣|推翻|撤回|收回|纠正|更正))"
     r"|(?:街头|坊间|民间|私下)?"
-    r"(?:(?P<hypothesis>猜想|猜测|推测|揣测|假设|设想)|(?P<claim>传言|传闻|流言|谣传|谣言))"
+    r"(?:(?P<hypothesis>猜想|猜测|推测|揣测|假设|设想|梦境?|幻想)|(?P<claim>传言|传闻|流言|谣传|谣言))"
 )
 FABRICATION = re.compile(
     r"(?P<agent>(?:由)?[^的是不非没未里中]{1,6}?)?"
@@ -153,17 +149,20 @@ CONJECTURE = re.compile(r"假设|倘若|若由|或许|猜想|推测|假定|要�
 CONDITION = re.compile(r"假如|如果|若是|假使|倘使|一旦|只要|除非|倘能|猜测|设想")
 QUESTION = re.compile(r"[?？]|是否|究竟|难道|莫非|[吗么呢][。！!\s”」]*$")
 RECOVERY = re.compile(r"修复|修好|粘好|重铸|复原|恢复原状")
+INTACT = re.compile(r"完好无损|完好如初|完整无缺|完好|无损|完整")
 STATE_CHANGE = (
-    r"摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|完好无损|完好如初|完整无缺|"
-    rf"完好|无损|完整|{RECOVERY.pattern}"
+    r"摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|"
+    rf"{INTACT.pattern}|{RECOVERY.pattern}"
 )
 OBJECT_DENIAL = re.compile(
     r"是假的|属虚构|失实|被推翻|遭驳斥|并不成立|毫无依据"
     rf"|(?:没|未|不)(?:被)?(?:{STATE_CHANGE}|唯一)"
 )
 POSSIBLE_COPY = re.compile(r"仿制|复制|赝品|假货|另一|替身")
+NONACTUAL = re.compile(r"但愿|希望|盼望|祈愿|梦见|梦到|梦中|梦里")
 OBJECT = re.compile(
-    r"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来)([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
+    rf"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来|{NONACTUAL.pattern}|{RECALL.pattern}|{CONDITION.pattern})"
+    r"([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并非|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
     rf"({STATE_CHANGE}|位于|放在|藏在|落在|留在|归于|属于)"
 )
 # A temporal clause or a predicate without a subject is not a noun.
@@ -344,12 +343,45 @@ def indirect_report(prefix):
 
 def object_name(raw):
     """A short unclassified noun can be captured together with its reporting subject."""
+    raw = raw.removesuffix("并非")
+    for marker in (NONACTUAL, RECALL, CONDITION):
+        if (cue := marker.search(raw)) and len(raw) - cue.end() >= 2:
+            return raw[cue.end() :]
     actor = PERSON.match(raw)
     if actor and (channel := CHANNEL.match(raw, actor.end())):
         noun = raw[channel.end() :]
         if len(noun) >= 2:
             return noun
     return raw
+
+
+def predicate_scope(text, start):
+    """A following independent condition does not qualify this predicate."""
+    boundary = re.search("[，,]", text[start:])
+    if boundary:
+        stop = start + boundary.start()
+        following = text[stop + 1 :]
+        if CONDITION.search(following) or NONACTUAL.search(following) or OBJECT.search(following):
+            return text[:stop]
+    return text
+
+
+def clause_status(text, start):
+    """Read the mood of this predicate, including final particles outside short quotes."""
+    phrase = re.split("[，,。！？!?；;]", text[start:], maxsplit=1)[0].rstrip("呀啊吧呢啦了 ”」")
+    if NONACTUAL.search(text[:start]) or re.search(
+        r"(?:的话|(?:就|便|才)(?:好|行|够)|(?:该|能|有)?多好)$", phrase
+    ):
+        return "hypothesis"
+    if phrase.endswith("才怪"):
+        return "negated"
+    return None
+
+
+def object_assertion(sentence, name):
+    text = assertion_text(sentence)
+    start = text.find(name)
+    return predicate_scope(text, start) if start >= 0 else text
 
 
 def object_modality(text, name):
@@ -360,12 +392,21 @@ def object_modality(text, name):
         return "hypothesis"
     if any(p.search(text) for p in (CONJECTURE, CONDITION, QUESTION)):
         return "hypothesis"
+    start = text.find(name)
+    if start >= 0 and (status := clause_status(text, start)):
+        return status
     if NEGATION.search(text) or OBJECT_DENIAL.search(text):
         return "negated"
     if SPEECH.search(text) or indirect_report(text.partition(name)[0]):
         return "claim"
     if MODAL.search(text) or RECALL.search(text):
         return "uncertain"
+    if start >= 0 and (predicate := INTACT.search(text, start + len(name))):
+        # Only a closed predicate or an adverbial description establishes
+        # integrity. A longer complement may instead evaluate the proposition.
+        tail = re.split("[，,。！？!?；;]", text[predicate.end() :], maxsplit=1)[0].strip(" ”」")
+        if not re.fullmatch(r"(?:了|的)?[啊呀嘛啦]*|地.+|得.+", tail):
+            return "uncertain"
     return None
 
 
@@ -484,9 +525,10 @@ def day_number(value):
 def names(text):
     return list(
         dict.fromkeys(
-            m["name"]
+            name
             for m in PERSON.finditer(text)
-            if not SKIP.match(m["name"])
+            if (name := actor_span(m))
+            and not SKIP.match(name)
             # A qualifier with a cognition verb is not another character.
             and not (
                 (REFERENCE.match(m["name"]) or OPERATOR.match(m["name"]))
@@ -544,7 +586,7 @@ def object_cues(text):
             if re.search("在|位于|归于|属于", verb)
             else "destroyed"
         )
-        assertion = assertion_text(text)
+        assertion = object_assertion(text, name)
         modality = object_modality(assertion, name) or (
             "uncertain" if POSSIBLE_COPY.search(assertion) else "fact"
         )
@@ -598,7 +640,7 @@ def cues(text):
         # Believing a proposition does not establish that its object is a person.
         if label == "相信" and other not in people:
             continue
-        if who != other and not SKIP.match(who) and not SKIP.match(other):
+        if who != other and plausible_actor(who) and not SKIP.match(who) and not SKIP.match(other):
             if "不再" in relation[0]:
                 label = "不再" + label
             yield {
@@ -688,10 +730,10 @@ def cues(text):
                 return ""
             fragment = re.split(r"[，,；。！？：]", text[: match.start()])[-1]
             direct = re.search(
-                r"(?:由|是|让|叫|请|^)([\u3400-\u9fff]{2,4}?)(?:亲自|本人|最后|来|仍|才|又|最终|先|负责|只管|负责最后|却|已|独自)?$",
+                rf"(?:由|是|让|叫|请|^)({NAME})(?:{TRANSITION})?(?:{VISIBILITY})?(?:亲自|本人|最后|来|仍|才|又|最终|先|负责|只管|负责最后|却|已|独自)?$",
                 fragment,
             )
-            if direct and not SKIP.match(direct[1]):
+            if direct and plausible_actor(direct[1]) and not SKIP.match(direct[1]):
                 return direct[1]
             return next((name for name in people if name in fragment), "")
 

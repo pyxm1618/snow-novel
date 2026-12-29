@@ -29,6 +29,10 @@ async def manuscript(author):
         ("第二章：薄雾。", "为空"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 我看了两遍\n天晴。", "疑似章标题"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看完密信，拔剑！\n雾散。", "疑似章标题"),
+        (
+            "第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看了三遍，发现了逃犯\n雾散。",
+            "疑似章标题",
+        ),
     ],
 )
 async def test_whole_book_exposes_gaps_and_never_counts_empty_titles(
@@ -99,6 +103,27 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
 @pytest.mark.parametrize(
     "opening, first_text, break_before, heading, revelation",
     [
+        (
+            "第一章：画像",
+            "林屿递来通缉令。",
+            "\n",
+            "第二章：她看了三遍，终于认出了逃犯",
+            "捕快们扑向城门口。",
+        ),
+        (
+            "第一章画像",
+            "林屿递来通缉令。",
+            "",
+            "第２章画像看了三遍，终于认出了逃犯！",
+            "捕快们扑向城门口。",
+        ),
+        (
+            "第一章 初秋",
+            "雨声淹没了脚步声。",
+            "",
+            "第二章 遗书读了三遍，才懂父亲的用意。",
+            "院里停着一辆马车。",
+        ),
         (
             "第一章：早春",
             "初春的雪化了。",
@@ -189,6 +214,12 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
             for word in (
                 second["id"],
                 last["id"],
+                heading,
+                revelation,
+                "逃犯",
+                "捕快",
+                "遗书",
+                "马车",
                 "雾散",
                 "守门人",
                 "遗诏",
