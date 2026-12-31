@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 12
+PARSER_VERSION = 13
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -22,6 +22,9 @@ REFERENCE = re.compile(
     r"(?:读过|翻过|读完|看完|翻了|翻到|读了|读懂|再读|看过|写完|记得|重读|重写)"
     r"|^(?:等|留到|建议).{0,15}(?:再读|重读|再看)"
     rf"|^(?:翻|看|读|写)(?:完了|过了|了[几0-9０-９{NUMERALS}]+[遍次回]|到第)"
+)
+CHAPTER_ATTRIBUTION = re.compile(
+    r"(?:中|里|末尾?)?(?:所)?(?:说|写|讲|提|记载|描述|描写)(?:过|到)?的"
 )
 MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
 ENUMERATION = re.compile(
@@ -235,6 +238,27 @@ def numbered_continuation(tail, kind, layout):
     return "后续编号可能是章节列举，无法确认题名"
 
 
+def attributed_prose(tail, style):
+    """A chapter can be the source of a claim, including a quoted or disputed one."""
+    if style == "explicit":
+        return False
+    phrase = re.sub(r"[\s\u200b\u200c\u200d\u2060\ufeff]", "", tail)
+    if not (link := CHAPTER_ATTRIBUTION.match(phrase)):
+        return False
+    claim = phrase[link.end() :]
+    # Preserve standalone title phrases such as “写的家书” and “说的比唱的好”.
+    # Location or 所 links the clause to the chapter. A bare verb needs
+    # evidence of the following assertion, not just an attached object.
+    linked = phrase.startswith(("中", "里", "末", "所"))
+    if not any(c.isalnum() for c in claim):
+        return False
+    if linked and style == "compact":
+        return True
+    if (linked or style == "compact") and re.search(r"[，,；;。！？!?].+", claim):
+        return True
+    return bool(re.search(r".(?:是|并非|纯属|实属|与事实|与真相|有误|不实|失实)", claim))
+
+
 def title_boundary(
     suffix, kind, index, previous_title, preceding_line, section_start, before_blank, version
 ):
@@ -244,6 +268,8 @@ def title_boundary(
     tail = suffix.lstrip()
     if not tail:
         return True
+    if version >= 13 and kind in "章回" and attributed_prose(tail, style):
+        return False
     if version == 11 and ENUMERATION.match(tail):
         # Preserve the prefix-only decision for interrupted v11 uploads.
         return False

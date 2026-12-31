@@ -6,6 +6,8 @@ from typing import NamedTuple
 
 from .attribution import framing
 from .line_plan import explicit_change, intention
+from .local import day_number
+from .objects import linked_night
 from .projection import anchors
 
 
@@ -168,6 +170,26 @@ def object_claims(chain, original):
     return list(claims.values()), refs
 
 
+def object_witness(item, original):
+    passage = original[item["id"]].get("object_passage")
+    if not passage or item.get("author_corrected"):
+        return item
+    return dict(item, evidence=[passage])
+
+
+def same_night(first, last, original):
+    """Require both a personal retrospective reference and independent calendar evidence."""
+    if first.get("author_corrected") or last.get("author_corrected"):
+        return False
+    prior, current = original[first["id"]], original[last["id"]]
+    return current.get("personal") and linked_night(
+        prior.get("object_frame"),
+        current.get("object_frame"),
+        current.get("recalled_damage"),
+        day_number,
+    )
+
+
 def object_history(lib, chain, rules, original):
     """Use only exact story days to establish order. Keep narrative anchors intact."""
     # A quotation of an earlier state is not a second event or a repair.
@@ -205,9 +227,31 @@ def object_history(lib, chain, rules, original):
     dated.sort(key=lambda r: (story_day(r), priority.get(r["state"], 3)))
     for events, known in ((dated, True), (facts, False)):
         destroyed = {}
+        kept = None
         for item in events:
             current = refs[item["id"]]
             scope = current.scope
+            if item["state"] == "原样收存":
+                kept = item
+            elif item["state"] in {"destroyed", "restored", "transferred"}:
+                kept = None
+            elif (
+                kept
+                and not known
+                and not destroyed
+                and item["state"] == "intact"
+                and same_night(kept, item, original)
+            ):
+                alternatives = [*uncertain, *relevant, *repairs]
+                flag(
+                    lib,
+                    "doubt" if alternatives else "conflict",
+                    title + " · 原样收好与回述毁坏抵触",
+                    "前文写原样收好，次日却说昨晚亲手毁坏了这件物品，眼下仍完好。请核对收好后是否又有变化。",
+                    [object_witness(kept, original), object_witness(item, original)],
+                    alternatives,
+                    "同一人物、相邻日期及当下状态共同指向这次回述。",
+                )
             if item["state"] == "destroyed":
                 destroyed.pop(scope, None)
                 destroyed[scope] = item
@@ -252,20 +296,25 @@ def object_history(lib, chain, rules, original):
                 ),
             ]
             unique = same_scope and (prior.unique or current.unique)
-            confirmed = ordered and unique and not alternatives
+            linked = same_night(destruction, item, original)
+            confirmed = (ordered and unique or linked) and not alternatives
             description = (
-                f"按故事日，第 {first} 天写毁坏，第 {last} 天写完好。"
+                "前文写物件已毁坏，次日又回指昨晚亲手毁坏的同一件物品，眼下却完好。"
+                if linked
+                else f"按故事日，第 {first} 天写毁坏，第 {last} 天写完好。"
                 if ordered
                 else "两处分别写毁坏和完好，先后仍需核实。"
             )
             flag(
                 lib,
                 "conflict" if confirmed else "doubt",
-                title + " · 毁坏后又完好" if ordered else title + " · 毁坏与完好待核",
+                title + " · 毁坏后又完好" if ordered or linked else title + " · 毁坏与完好待核",
                 description + "请对照是否同一件、有无修复、复制或例外。",
-                [destruction, item],
+                [object_witness(destruction, original), object_witness(item, original)],
                 alternatives,
-                "明确了唯一性和先后。"
+                "同一人物、相邻日期及回述共同指向先前的毁坏。"
+                if linked and confirmed
+                else "明确了唯一性和先后。"
                 if confirmed
                 else "同名、行文先后或未核例外不足以单独证明穿帮。",
             )

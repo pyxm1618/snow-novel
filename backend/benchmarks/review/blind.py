@@ -4,14 +4,14 @@ import argparse
 import json
 import secrets
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from app.editorial.gateway import strict_object
+from app.editorial.gateway import Response, strict_object
 from app.editorial.policy import digest
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review.trace import blind_reads, check_original, exchanges
@@ -136,6 +136,7 @@ def product_text(plan, capture):
         and req["context"] in {"prefix", "target"}
         and req["version"] == plan.chapter_version
         and req["goal"] == plan.goal
+        and type(req["max_tokens"]) is int
         and req["max_tokens"] == plan.max_tokens
         and not req["criteria"]
         and not req["subject"]
@@ -196,6 +197,101 @@ def product_text(plan, capture):
     return "\n\n".join(lines)
 
 
+def check_timing(plan, capture, calls, assigned, now, product):
+    elapsed = capture["elapsed_ms"]
+    require(type(elapsed) is int and 0 < elapsed <= plan.max_wait_ms, "Missing timing or timeout")
+    wall = timedelta(milliseconds=elapsed)
+    # Gateway and benchmark measure whole ms. A positive sub-ms recording uses 1 ms.
+    tick = timedelta(milliseconds=1)
+    require(wall < now - assigned + tick, "Elapsed time exceeds assignment window")
+    created = datetime.fromisoformat(capture["report"]["created_at"]) if product else None
+    first, last = now, assigned
+    for call in calls:
+        start = datetime.fromisoformat(call["started_at"])
+        finish = datetime.fromisoformat(call["finished_at"])
+        require(assigned <= start <= finish <= now, "Missing, stale or inconsistent receipt")
+        if created is not None:
+            require(assigned <= created <= start, "Call outside product run")
+        first, last = min(first, start), max(last, finish)
+        if product or "elapsed_ms" in call:
+            duration = call["elapsed_ms"]
+            # The gateway timer excludes pre-call reservations and may round to zero.
+            require(
+                type(duration) is int
+                and 0 <= duration <= elapsed
+                and timedelta(milliseconds=duration) <= finish - start + tick / 2,
+                "Invalid call duration",
+            )
+    # Overlapping calls consume the same wall time. Include gaps between calls.
+    span = last - (created or first)
+    require(
+        span <= wall + tick / 2 and span <= timedelta(milliseconds=plan.max_wait_ms),
+        "Call span exceeds reported time or budget",
+    )
+
+
+def check_price(value, expected):
+    require(
+        isinstance(value, str)
+        and expected > 0
+        and Decimal(value).is_finite()
+        and Decimal(value) == expected,
+        "Different price or missing cost",
+    )
+
+
+def metering(plan, item, req, call, product):
+    # Use the gateway's strict wire types. A direct reading can be plain text,
+    # so the product-only JSON answer parser is not applicable here.
+    usage = Response.model_validate(item["reply"]).usage
+    inputs, outputs = usage.prompt_tokens, usage.completion_tokens
+    input_upper = len(item["request"].encode()) + 1024
+    hit, miss = usage.prompt_cache_hit_tokens, usage.prompt_cache_miss_tokens
+    reasoning = (usage.completion_tokens_details or {}).get("reasoning_tokens")
+    require(
+        usage.total_tokens == inputs + outputs
+        and 2 <= inputs <= input_upper
+        and outputs > 0
+        and (hit is None or hit <= inputs)
+        and (miss is None or miss <= inputs)
+        and (hit is None or miss is None or hit + miss == inputs)
+        and (reasoning is None or (type(reasoning) is int and 0 <= reasoning < outputs)),
+        "Invalid token usage",
+    )
+    if product or "max_tokens" in req or "reserved_cny" in call or "output_upper" in call:
+        require(
+            type(req["max_tokens"]) is int and outputs <= req["max_tokens"],
+            "Invalid output token limit",
+        )
+    for key, expected in (
+        ("input_tokens", inputs),
+        ("output_tokens", outputs),
+        ("input_upper", input_upper),
+        ("output_upper", req.get("max_tokens")),
+        ("cache_hit_tokens", hit),
+        ("cache_miss_tokens", miss),
+        ("reasoning_tokens", reasoning),
+    ):
+        if product or key in ("input_tokens", "output_tokens") or key in call:
+            require(
+                type(call[key]) is type(expected) and call[key] == expected,
+                "Call usage differs from wire",
+            )
+    in_rate = Decimal(plan.input_cny_per_million)
+    out_rate = Decimal(plan.output_cny_per_million)
+    amount = (inputs * in_rate + outputs * out_rate) / 1_000_000
+    check_price(call["cost_upper_cny"], amount)
+    if product or "input_lower" in call:
+        require(
+            type(call["input_lower"]) is int and 2 <= call["input_lower"] <= inputs,
+            "Invalid input token lower bound",
+        )
+    if product or "reserved_cny" in call:
+        reserved = (input_upper * in_rate + req["max_tokens"] * out_rate) / 1_000_000
+        check_price(call["reserved_cny"], reserved)
+    return usage.total_tokens, amount
+
+
 def independent(plan, capture, arm, ticket, used):
     require(
         capture["source"] == plan.source
@@ -206,10 +302,8 @@ def independent(plan, capture, arm, ticket, used):
     if arm != "direct":
         require(capture["build"] == getattr(plan, arm), "Wrong product revision")
     require(capture["fresh"] is True, "Replayed answer")
-    start = datetime.fromisoformat(ticket["assigned_at"])
-    now = datetime.now(UTC)
-    elapsed = capture["elapsed_ms"]
-    require(type(elapsed) is int and 0 < elapsed <= plan.max_wait_ms, "Missing timing or timeout")
+    assigned = datetime.fromisoformat(ticket["assigned_at"])
+    product = arm != "direct"
     total = 0
     cost = Decimal(0)
     wire = capture["wire"]
@@ -232,26 +326,21 @@ def independent(plan, capture, arm, ticket, used):
         isinstance(text, str) and text.strip() and len(text) <= plan.max_chars,
         "Outside reading budget",
     )
+    check_timing(plan, capture, calls, assigned, datetime.now(UTC), product)
     for item, call in zip(wire, calls, strict=True):
         req = json.loads(item["request"], object_pairs_hook=strict_object)
         reply = item["reply"]
         (choice,) = reply["choices"]
-        usage = reply["usage"]
         require(
             call["status"] == "received"
             and call["provider_id"] == reply["id"]
             and call["model"] == req["model"] == reply["model"] == plan.model
             and call["model_revision"] == reply.get("model_version") == plan.model_revision
             and choice["finish_reason"] == "stop"
+            and ("stop" not in call or call["stop"] == "stop")
             and choice["message"]["role"] == "assistant"
             and call["input_hash"] == digest(item["request"].encode())
-            and call["answer_hash"] == digest(choice["message"]["content"])
-            and call["input_tokens"] == usage["prompt_tokens"]
-            and call["output_tokens"] == usage["completion_tokens"]
-            and start
-            <= datetime.fromisoformat(call["started_at"])
-            <= datetime.fromisoformat(call["finished_at"])
-            <= now,
+            and call["answer_hash"] == digest(choice["message"]["content"]),
             "Missing, stale or inconsistent receipt",
         )
         for key in ("id", "provider_id"):
@@ -285,29 +374,36 @@ def independent(plan, capture, arm, ticket, used):
             ),
             "Different sampling or session settings",
         )
-        counts = [usage[k] for k in ("prompt_tokens", "completion_tokens")]
-        require(
-            all(type(v) is int and v > 0 for v in counts) and sum(counts) == usage["total_tokens"],
-            "Invalid token usage",
-        )
-        total += sum(counts)
-        amount = (
-            counts[0] * Decimal(plan.input_cny_per_million)
-            + counts[1] * Decimal(plan.output_cny_per_million)
-        ) / 1_000_000
-        require(amount == Decimal(call["cost_upper_cny"]), "Different price or missing cost")
+        tokens, amount = metering(plan, item, req, call, product)
+        total += tokens
         cost += amount
+    if product:
+        usage = capture["report"]["usage"]
+        require(
+            all(
+                type(usage[field]) is int
+                for field in (
+                    "calls",
+                    "unknown",
+                    "input_tokens",
+                    "output_tokens",
+                    "remaining_tokens",
+                )
+            )
+            and usage["remaining_tokens"] == plan.max_tokens - total,
+            "Invalid product usage",
+        )
+        check_price(usage["reserved_or_spent_cny"], cost)
     require(total <= plan.max_tokens and cost * 1_000_000 <= plan.max_micro_cny, "Over budget")
     return text, {
         "tokens": total,
         "cny_upper": str(cost),
-        "elapsed_ms": elapsed,
+        "elapsed_ms": capture["elapsed_ms"],
         "calls": len(wire),
     }
 
 
-def anonymize(folder, seal):
-    plan, ticket, _ = load_assignment(folder, seal)
+def intake(folder, plan, ticket):
     used = set()
     ledger = {}
     packets = []
@@ -335,7 +431,9 @@ def anonymize(folder, seal):
                     "capture": digest(capture),
                 }
                 continue
-            text, usage = independent(plan, capture, arm, ticket, used)
+            trial_ids = used.copy()
+            text, usage = independent(plan, capture, arm, ticket, trial_ids)
+            used = trial_ids
         except RuntimeError as exc:
             ledger[arm] = {"status": "excluded", "reason": str(exc)}
             continue
@@ -354,8 +452,14 @@ def anonymize(folder, seal):
             "packet": digest(packets[-1]),
             "capture": digest(capture),
         }
-    secrets.SystemRandom().shuffle(packets)
     require(set(ledger) == set(ARMS), "Unreconciled assignments")
+    return ledger, packets
+
+
+def anonymize(folder, seal):
+    plan, ticket, _ = load_assignment(folder, seal)
+    ledger, packets = intake(folder, plan, ticket)
+    secrets.SystemRandom().shuffle(packets)
     save(folder / "ledger.json", ledger)
     save(folder / "singles.json", [p["label"] for p in packets])
     for packet in packets:
@@ -398,8 +502,10 @@ class Return(Form):
     comparisons: list[Preference]
 
 
-def verify_packets(folder, ticket):
+def verify_packets(folder, plan, ticket):
     ledger = read(folder / "ledger.json")
+    verified, _ = intake(folder, plan, ticket)
+    require(digest(ledger) == digest(verified), "Receipt or usage changed after intake")
     singles = read(folder / "singles.json")
     require(set(ledger) == set(ARMS) and len(set(singles)) == len(singles), "Corrupt ledger")
     expected = set()
@@ -418,8 +524,8 @@ def verify_packets(folder, ticket):
 
 
 def firsts(folder, seal):
-    _, ticket, editor = load_assignment(folder, seal)
-    _, packets = verify_packets(folder, ticket)
+    plan, ticket, editor = load_assignment(folder, seal)
+    _, packets = verify_packets(folder, plan, ticket)
     form = Firsts.model_validate(read(folder / "firsts.json"))
     labels = [row.label for row in form.impressions]
     require(
@@ -440,7 +546,7 @@ def firsts(folder, seal):
 
 def tally(folder, seal, first_seal):
     plan, ticket, editor = load_assignment(folder, seal)
-    ledger, _ = verify_packets(folder, ticket)
+    ledger, _ = verify_packets(folder, plan, ticket)
     impressions = Firsts.model_validate(read(folder / "firsts.json"))
     pairs = read(folder / "comparisons.json")
     require(

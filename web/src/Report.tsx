@@ -1,3 +1,4 @@
+import { reviewMessages, ReviewGaps } from "./reviewMessages";
 import { useRef, useState } from "react";
 import { Bookmark, PenLine } from "lucide-react";
 import { z } from "zod";
@@ -393,6 +394,7 @@ export function Report(props: Props) {
   const task = useTask();
   const main = r.first_screen.map((id) => r.findings.find((f) => f.id === id));
   const extra = r.findings.filter((f) => !r.first_screen.includes(f.id));
+  const messages = reviewMessages(r);
   const v = r.verdict,
     sim = r.simulation;
   const missing = r.coverage.filter(
@@ -427,9 +429,7 @@ export function Report(props: Props) {
       {r.status === "partial" && (
         <Notice>本次仅完成部分审读，以下结果限于已核查的内容。</Notice>
       )}
-      {r.gaps.map((s, i) => (
-        <Notice key={i}>{s}</Notice>
-      ))}
+      <ReviewGaps messages={messages} />
       {incomplete && (
         <Notice>独立复核未完成，不能据此改判。请查看审读范围与遗漏。</Notice>
       )}
@@ -485,7 +485,7 @@ export function Report(props: Props) {
               {a.finding_ids.map((id) => (
                 <p key={id}>{r.findings.find((f) => f.id === id)?.judgment}</p>
               ))}
-              <p>{a.reason}</p>
+              <p>{messages.reasons.get(a.id) ?? a.reason}</p>
               <b>
                 {a.score === null
                   ? "不评分"

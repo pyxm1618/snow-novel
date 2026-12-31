@@ -15,6 +15,7 @@ from .author_prose import (
     opposite_direction,
     unsafe_prose,
 )
+from .claim_scope import obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .discovery import (
     compare_scenes,
@@ -24,6 +25,7 @@ from .discovery import (
     needs_forms,
     standards,
 )
+from .events import premise_issue
 from .first_read import ROLES, Probe, ReadPass, Short
 from .policy import ModelFailure, digest, packed
 from .premises import local_counterexample
@@ -233,19 +235,27 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         raise ScopeError("确定冲突必须核对两侧原文及事实")
     if candidate.kind == "plan" and req.scope == "outline" and candidate.perspective != "plan":
         raise ScopeError("大纲不能认作当前正文事实")
+    required = obligations(candidate)
+    extent = candidate.extent
+    if "first" in required:
+        extent = "first"
+    elif "whole" in required:
+        extent = "whole"
+    elif "book_trend" in required:
+        extent = "recurring"
     pending = ""
-    if candidate.extent in {"whole", "recurring"} and (
+    if extent in {"whole", "recurring"} and (
         req.scope not in {"book", "volume", "range", "character", "storyline"}
         or len({e.chapter_id for e in support}) < 2
     ):
         pending = "长期趋势需要在相应范围跨章举证"
-    if candidate.extent == "whole" and req.scope != "book":
+    if (extent == "whole" or "book_trend" in required) and req.scope != "book":
         pending = "未获全书评价范围"
-    if candidate.extent in {"whole", "first"} and gaps:
+    if extent in {"whole", "first"} and gaps:
         pending = "存在尚未核对的时点或场景"
-    if candidate.extent == "first" and req.scope == "outline":
+    if extent == "first" and req.scope == "outline":
         pending = "计划不能证明读者或角色已经获知"
-    if candidate.extent == "first":
+    if extent == "first":
         if candidate.perspective not in {"reader", "character"}:
             pending = "首次认知缺少明确的读者或角色视角"
         boundary = core[-1]
@@ -256,6 +266,8 @@ def bind(identity, route, candidate, core, sources, gaps, req):
             ):
                 pending = "当时可知的判断不能由截止点之后的文字证明"
                 break
+        if required.intersection({"whole", "book_trend"}):
+            pending = "当时可知与全书判断需要分开举证"
     if candidate.kind == "question":
         pending = "尚待核实的疑问"
     if opposite_direction(candidate.kind, *(getattr(candidate, k) for k in FINDING_TEXT)):
@@ -285,7 +297,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         finding,
         candidate.premises,
         candidate.impact,
-        candidate.extent,
+        extent,
         candidate.perspective,
         identity,
         candidate.criterion_ids,
@@ -395,9 +407,13 @@ def retain_checked(lane, opinion, check, background, observations, visible, focu
     if opinion.finding.status == "verified":
         verify_criteria(opinion, check, background, focused)
         verify_boundaries(opinion, check, observations.get("boundaries", []), visible)
-    if opinion.finding.status == "verified" and local_counterexample(opinion, visible):
-        opinion.finding.status = "pending"
-        opinion.finding.reason = "所引原句未能说明关键事实，邻近原文有相反记载，请复核。"
+    if opinion.finding.status == "verified":
+        reason = premise_issue(opinion, visible)
+        if not reason and local_counterexample(opinion, visible):
+            reason = "所引原句未能说明关键事实，邻近原文有相反记载，请复核。"
+        if reason:
+            opinion.finding.status = "pending"
+            opinion.finding.reason = reason
     lane.opinions.append(opinion)
 
 
@@ -411,7 +427,9 @@ async def check_candidates(session, lane, key, core, sources, inputs, candidates
     for op, candidate in candidates:
         hidden = {"dimension"} if route == "independent" else set()
         packet = {"id": op.finding.id, **candidate.model_dump(mode="json", exclude=hidden)}
-        if candidate.extent == "first":
+        # Keep the draft receipt intact. Ask for the proof required by the actual claim.
+        packet["extent"] = op.extent
+        if op.extent == "first":
             limited = cut_inputs(op, candidate, core, sources, observations, background)
             if limited is not None:
                 limited, allowed = limited
@@ -595,7 +613,7 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
     for opinion in lane.opinions:
         if opinion.extent == "first" and opinion.finding.status == "verified":
             await check_prefix(session, scope, opinion)
-        if opinion.extent == "whole":
+        if opinion.extent == "whole" and session.request.scope == "book":
             await check_whole(session, reading, opinion, bool(lane.gaps))
     if len(lane.opinions) + len(lane.failures) != lane.count:
         raise ModelFailure("原答候选总数与核实结果不一致")

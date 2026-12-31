@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from app.models import Edition, Head
-from app.parser import HEADING, NUMERALS, ordinal
+from app.parser import CHAPTER_ATTRIBUTION, HEADING, NUMERALS, ordinal
 
 from .attribution import assertion_frame, qualify
 from .local import (
@@ -36,18 +36,24 @@ PREVIOUS = re.compile(
     r"(?:我|作者)?(?:撤回|收回|更正|纠正)?(?:前|上)(?:面)?(?:的)?(?:那|这)?一?句(?:话)?"
 )
 CHAPTER = rf"(?:(?:前|上)一?|第([0-9０-９{NUMERALS}]{{1,32}}))([章回])"
-NAMED = re.compile(CHAPTER + r"(?:中|里|末尾?)?(?:所)?(?:说|写|讲|提|记载|描述|描写)(?:过|到)?的")
+NAMED = re.compile(CHAPTER + CHAPTER_ATTRIBUTION.pattern)
 SPACE = re.compile(rf"[{LAYOUT}]")
+INNER_END = re.compile(rf'[。！!]+[{LAYOUT}]*[”’」』"]')
 KINDS = {"object", "knowledge", "choice"}
+
+
+def statement(text):
+    phrase = SPACE.sub("", text)
+    while lead := INTRO.match(phrase):
+        phrase = phrase[lead.end() :]
+    return phrase
 
 
 def reference(text):
     """Return the explicit chapter number (if any) and the assertion being challenged."""
-    phrase = SPACE.sub("", text)
+    phrase = statement(text)
     if re.search("[？?]", phrase):
         return None
-    while lead := INTRO.match(phrase):
-        phrase = phrase[lead.end() :]
     if (
         (previous := PREVIOUS.match(phrase))
         and not MARK.search(phrase)
@@ -57,11 +63,19 @@ def reference(text):
         return None, ""
     if named := NAMED.match(phrase):
         target = phrase[named.end() :]
+        if target.startswith(("：", ":")) and target[1:2] in PAIRS:
+            target = target[1:]
         if target and target[0] in PAIRS:
             # Quoting the earlier assertion is distinct from quoting a
             # character's verdict. Require the denial outside the marks.
             original, close, verdict = target[1:].partition(PAIRS[target[0]])
-            if not original or not close or followup_status("上一句" + verdict) != "negated":
+            original = original.rstrip("。！!")
+            if (
+                not close
+                or not original
+                or BOUNDARY.search(original)
+                or followup_status("上一句" + verdict) != "negated"
+            ):
                 return None
             target = original + verdict
         if MARK.search(target):
@@ -102,16 +116,24 @@ def named_references(chapter, clipped):
         for sentence in SENTENCE.finditer(text):
             if sentence.start() and not BOUNDARY.search(text[sentence.start() - 1]):
                 continue
-            if not (ref := reference(sentence[0])) or not ref[1]:
+            start, end = sentence.span()
+            stop = BOUNDARY.search(text, start, end)
+            # The local sentence splitter ends at punctuation inside a quote.
+            # Extend only to the outer verdict, in the same visible paragraph.
+            if stop and (close := INNER_END.match(text, stop.start(), start + 900)):
+                verdict = SENTENCE.match(text, close.end(), start + 900)
+                if not verdict:
+                    continue
+                end = verdict.end()
+                stop = BOUNDARY.search(text, close.end(), end)
+            if not stop and (end != len(text) or (clipped and para is paragraphs[-1])):
                 continue
-            if (
-                (clipped and para is paragraphs[-1]) or sentence.end() != len(text)
-            ) and not BOUNDARY.search(sentence[0]):
+            if not (ref := reference(text[start:end])) or not ref[1]:
                 continue
             if source is None:
                 source = source_index(paragraphs, clipped=clipped)
-            if not source(position, sentence.start(), ""):
-                yield anchor(chapter, para, sentence.start(), sentence.end(), context=False)
+            if not source(position, start, ""):
+                yield anchor(chapter, para, start, end, context=False)
 
 
 def chapter_boundary(chapter, *, clipped=False, records=()):
@@ -124,6 +146,7 @@ def chapter_boundary(chapter, *, clipped=False, records=()):
     return {
         "last": last,
         "opening": opening(chapter, clipped=clipped),
+        "quoted_version": 1,
         "named": list(named_references(chapter, clipped)),
         "repeated": repeated_receptions(records),
     }
@@ -164,20 +187,22 @@ async def legacy_candidates(ctx, view, legacy):
     }
 
 
-async def missing_boundaries(ctx, view, bounds):
+async def missing_boundaries(ctx, view, bounds, outdated):
     ids = list(view.versions)
     legacy = {cid for cid, value in bounds.items() if value is None}
-    clues = await legacy_candidates(ctx, view, legacy) if legacy else {}
+    # Older receipts indexed unquoted references but stopped inside quotes.
+    # Revisit visible candidates without discarding their collision metadata.
+    clues = await legacy_candidates(ctx, view, outdated) if outdated else {}
     required = set()
-    pending = []
+    unknown = set()
     for left, right in pairwise(ids):
         direct, named, partial, _ = clues.get(right, (False, False, False, 0))
         if partial:
-            pending.append(right)
+            unknown.add(right)
         # Pending edits have no receipt yet. Read only a successor of an
         # indexed edition, never the entire pending tail of a new import.
         edited = right not in bounds and left in bounds
-        if direct or named or edited:
+        if (direct and right in legacy) or named or edited:
             required.add(right)
         if left in legacy and (direct or edited or (bounds.get(right) or {}).get("opening")):
             required.add(left)
@@ -190,10 +215,12 @@ async def missing_boundaries(ctx, view, bounds):
         async for cid, version, paragraphs in await ctx.db.stream(
             query.execution_options(yield_per=8)
         ):
-            bounds[str(cid)] = chapter_boundary(
-                {"id": str(cid), "version": version, "paragraphs": paragraphs}
-            )
-    unknown = {cid for cid in pending if bounds.get(cid) is None}
+            chapter = {"id": str(cid), "version": version, "paragraphs": paragraphs}
+            if old := bounds.get(str(cid)):
+                old["named"] = list(named_references(chapter, False))
+            else:
+                bounds[str(cid)] = chapter_boundary(chapter)
+            unknown.discard(str(cid))
     if unknown:
         locations = [str(i) for i, cid in enumerate(ids, 1) if cid in unknown]
         sample = "、".join(locations[:8]) + ("等" if len(locations) > 8 else "")
@@ -203,7 +230,7 @@ async def missing_boundaries(ctx, view, bounds):
         )
     # Old receipts have no per-term collision index. Keep an undated
     # attribution unresolved if this chapter spans several receipt dates.
-    return {cid for cid, (_, _, _, days) in clues.items() if days > 1}
+    return {cid for cid, (_, _, _, days) in clues.items() if cid in legacy and days > 1}
 
 
 async def chapter_numbers(ctx, view):
@@ -230,8 +257,9 @@ async def visible_pairs(ctx, view, *, before_day=None):
     if view.cut:
         bounds[view.cut["id"]] = chapter_boundary(view.cut, clipped=True)
     legacy_days = set()
-    if len(bounds) < len(view.chapters) or None in bounds.values():
-        legacy_days = await missing_boundaries(ctx, view, bounds)
+    outdated = {cid for cid, value in bounds.items() if not (value or {}).get("quoted_version")}
+    if len(bounds) < len(view.chapters) or outdated:
+        legacy_days = await missing_boundaries(ctx, view, bounds, outdated)
     pairs = defaultdict(list)
     earlier = set()
     numbered = None
@@ -353,7 +381,9 @@ def repeated_receptions(records):
 def denies_receipt(target, actor, state, content):
     if not target.startswith(actor) or not (verb := PERCEPTION[state].match(target, len(actor))):
         return False
-    return denied(target, target[: verb.end()] + content)
+    # Receipt terms omit the final aspect marker, verbatim quotations keep it.
+    subject = target[: verb.end()] + content
+    return denied(target, subject) or denied(target, subject + "了")
 
 
 def named_reception(row, sentence, target):
@@ -448,8 +478,12 @@ def qualified(row):
     # In particular, a comma after the story date can look like a fresh clause.
     if row["kind"] in KINDS:
         frame = assertion_frame(row)
-        if frame and ("章" in frame or "回" in frame) and (ref := reference(frame)) and ref[1]:
-            row = dict(row, source_modality="claim", chapter_reference=True)
+        if frame and ("章" in frame or "回" in frame):
+            # A source attribution alone rules out a new occurrence. Only
+            # reference() with the full verdict may withdraw the old one.
+            phrase = statement(frame)
+            if (named := NAMED.match(phrase)) and phrase[named.end() :]:
+                row = dict(row, source_modality="claim", chapter_reference=True)
     return qualify(row)
 
 

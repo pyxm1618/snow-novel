@@ -32,6 +32,7 @@ class Hit:
     state: str = ""
     channel: str = ""
     counter: tuple = ()
+    companion: dict | None = None
 
     def display(self, lib):
         e = self.evidence
@@ -42,7 +43,7 @@ class Hit:
             "kind": self.kind,
             "title": self.kind,
             "summary": e["quote"],
-            "evidence": [e],
+            "evidence": [e, self.companion] if self.companion else [e],
             "counter": list(self.counter),
             "chapter_id": e["chapter_id"],
             "state": self.state,
@@ -70,6 +71,29 @@ def visible_terms(lib, q):
             if any(v in q for v in labels):
                 terms.update(labels)
     return sorted(terms, key=lambda name: (name != q, -len(name), name))
+
+
+def companion_names(lib, q):
+    """Only expand an exact, unambiguous person lookup within a matching paragraph."""
+    owners = defaultdict(set)
+    for person in lib.bucket("person").values():
+        for label in (person["name"], *person["aliases"]):
+            owners[label].add(person["id"])
+    if len(owners[q]) != 1:
+        return None
+    person = lib.bucket("person")[next(iter(owners[q]))]
+    if person.get("ambiguous"):
+        return None
+    others = [
+        name
+        for name in (person["name"], *person["aliases"])
+        if name != q and len(owners[name]) == 1
+    ]
+    return (
+        re.compile("|".join(map(re.escape, sorted(others, key=len, reverse=True))))
+        if others
+        else None
+    )
 
 
 def classify(context, term):
@@ -134,10 +158,16 @@ def role_hits(lib, person_id, story_order, q):
     hits = []
     seen = set()
     labels = [person["name"], *person["aliases"]]
+    # The ordinary card can include the narrator's account of a forgery or a
+    # gesture. Only the local parser can mark a separately anchored message.
+    linked = {
+        row["id"]: row["delivery"]
+        for row in lib.rows
+        if row["source"] == "local" and row.get("delivery")
+    }
     for record in lib.bucket("knowledge").values():
         if (
             record.get("person_id") != person["id"]
-            or record.get("state") not in PERCEIVED
             or not record.get("channel")
             or record.get("author_corrected")
         ):
@@ -146,30 +176,44 @@ def role_hits(lib, person_id, story_order, q):
             record.get("story_order") is None or record["story_order"] >= story_order
         ):
             continue
-        # A role gets its own delivery clause only. No adjacent omniscient context,
-        # subsequent revelation, real-world state, plan or book-wide alias table.
-        for e in record["evidence"][:1]:
-            text = e["quote"]
-            if not any(name in text for name in labels):
+        evidence = record["evidence"]
+        if not evidence or not any(name in evidence[0]["quote"] for name in labels):
+            continue
+        state, label = record.get("state"), record["kind"]
+        delivery = linked.get(record["id"])
+        if delivery == "guess" and state == "guess":
+            e = evidence[0]
+        elif delivery:
+            if record.get("counter") or len(evidence) < 2:
                 continue
-            if re.search("其实|实际上|但他不知|却不知|殊不知|背地里|[。？！；，,].+", text):
+            if delivery == "letter" and state == "uncertain":
+                label = "信件内容（可能采信）"
+            elif delivery in {"heard", "witnessed"} and state == delivery:
+                label = record["channel"]
+            else:
                 continue
-            key = (e["chapter_id"], e["paragraph_id"], e["start"], e["end"])
-            if key in seen:
+            e = evidence[1]
+        else:
+            e = evidence[0]
+            if state not in PERCEIVED or re.search(
+                "其实|实际上|但他不知|却不知|殊不知|背地里|[。？！；，,].+", e["quote"]
+            ):
                 continue
-            seen.add(key)
-            safe = {**e, "context": ""}
-            hits.append(
-                Hit(
-                    record["kind"],
-                    safe,
-                    10 + len(grams(text) & grams(q)),
-                    (len(hits), 0),
-                    (record["state"],),
-                    record["state"],
-                    record["kind"],
-                )
+        key = (e["chapter_id"], e["paragraph_id"], e["start"], e["end"])
+        if key in seen:
+            continue
+        seen.add(key)
+        hits.append(
+            Hit(
+                label,
+                {**e, "context": ""},
+                10 + len(grams(e["quote"]) & grams(q)),
+                (len(hits), 0),
+                (state,),
+                state,
+                label,
             )
+        )
     return hits
 
 
@@ -236,9 +280,13 @@ def representative_passages(lib, hits):
 
 
 async def text_hits(ctx, lib, query, *, question):
+    from .movement import related_movements
+
     q = query.q.strip()
+    movements = related_movements(lib, q)
     terms = visible_terms(lib, q)
     indexed = await named_chapters(ctx, lib.view, terms)
+    companions = companion_names(lib, q) if not question and len(terms) > 1 else None
     # Inputs are literal strings; escape all punctuation, including regex metacharacters.
     exact = re.compile(re.escape(q), re.IGNORECASE)
     pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
@@ -287,6 +335,10 @@ async def text_hits(ctx, lib, query, *, question):
                 ):
                     continue
             if match is None:
+                if carried := movements.get((cid, p["id"])):
+                    kind = "同地点和容器的物件短称 · 待核"
+                    hits.append(Hit(kind, carried, 90, (i, j), (volume, kind)))
+                    continue
                 if question and (
                     cue := ALTERNATIVE.search(text)
                     or CONDITION.search(text)
@@ -345,6 +397,14 @@ async def text_hits(ctx, lib, query, *, question):
                 rank += 300
                 for counter in counters:
                     selected[counter["chapter_id"], counter["paragraph_id"]].append(counter)
+            companion = None
+            if direct and companions:
+                other = next(
+                    (m for m in companions.finditer(text) if m.end() <= start or m.start() >= end),
+                    None,
+                )
+                if other:
+                    companion = anchor(edition, p, other.start(), other.end())
             hits.append(
                 Hit(
                     kind,
@@ -353,6 +413,7 @@ async def text_hits(ctx, lib, query, *, question):
                     (i, j),
                     (volume, kind),
                     counter=tuple(counters),
+                    companion=companion,
                 )
             )
     if question and len(hits) > PAGE_SIZE:

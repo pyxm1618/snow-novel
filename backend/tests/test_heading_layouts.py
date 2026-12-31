@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", range(2, 12))
+@pytest.mark.parametrize("old_version", range(2, 13))
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -196,9 +196,13 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章：读了三遍才懂\n\n最后一页。\n"
     if old_version == 11:
         text += "\n第三章、三卷天书\n\n石匣。\n"
+    if old_version == 12:
+        text += "\n第二章所说的紫砂壶完好无损，纯属捏造。\n雪。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     if old_version == 11:
         text += "\n第106章、第二回合\n\n铜镜。"
+    if old_version == 12:
+        text += "\n第二章提到的木桥早已坍塌，与事实不符。\n雨。"
     raw = text.encode()
     expected, _ = sections(text, old_version)
     stage_batch = transfer.stage_batch
@@ -218,13 +222,18 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 12
+    assert transfer.PARSER_VERSION == 13
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
         await client.post(upload + "/publish", json={"catalog_version": 0})
     ).json() == resumed.json()
-    assert len(expected) == (105 if old_version >= 5 else 104)
+    if old_version == 12:
+        assert len(expected) == 107 and len(sections(text)[0]) == 105
+        assert recorded[2]["title"] == "第二章所说的紫砂壶完好无损，纯属捏造。"
+        assert expected[-1].title == "第二章提到的木桥早已坍塌，与事实不符。"
+    else:
+        assert len(expected) == (105 if old_version >= 5 else 104)
     if old_version == 5:
         assert "第三章 你记得远处的钟声" in [p["text"] for p in expected[1].paragraphs]
     if old_version == 6:

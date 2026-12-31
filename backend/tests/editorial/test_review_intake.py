@@ -1,5 +1,6 @@
 """Adversarial checks of the offline ledger. All examples here are synthetic."""
 
+import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
@@ -108,4 +109,187 @@ def test_invalid_pair_never_earns_a_vote(tmp_path):
     )
     with pytest.raises(RuntimeError, match="Foreign pair"):
         blind.tally(tmp_path, seal, first_seal)
+    assert not (tmp_path / "results.json").exists()
+
+
+def test_wall_time_covers_calls_including_gaps_without_double_counting(tmp_path):
+    _, plan, ticket = prepare(tmp_path)
+    plan.max_wait_ms = 100
+    start = datetime.fromisoformat(ticket["assigned_at"])
+
+    def at(ms):
+        return (start + timedelta(milliseconds=ms)).isoformat()
+
+    def call(begin, end):
+        return {"started_at": at(begin), "finished_at": at(end), "elapsed_ms": end - begin}
+
+    now = start + timedelta(seconds=1)
+    sample = {"report": {"created_at": at(0)}, "elapsed_ms": 100}
+    overlap = [call(25, 100), call(0, 75)]
+    blind.check_timing(plan, sample, overlap, start, now, True)
+    for calls, elapsed in [
+        (overlap, 99),
+        ([call(0, 10), call(90, 100)], 90),
+        ([call(90, 100)], 10),
+        ([call(0, 101)], 100),
+        ([call(0, 100)], 101),
+        ([call(10, 20)], 1),
+        ([call(20, 10)], 20),
+        ([dict(call(0, 1), elapsed_ms=2)], 100),
+    ]:
+        with pytest.raises(RuntimeError):
+            blind.check_timing(plan, dict(sample, elapsed_ms=elapsed), calls, start, now, True)
+    plan.max_wait_ms = 60000
+    with pytest.raises(RuntimeError, match="assignment window"):
+        blind.check_timing(plan, dict(sample, elapsed_ms=2000), overlap, start, now, True)
+
+
+def test_overlong_direct_receipt_cannot_hide_behind_short_total(tmp_path):
+    _, plan, ticket = prepare(tmp_path)
+    plan.max_wait_ms = 100
+    ticket["assigned_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    start = datetime.fromisoformat(ticket["assigned_at"])
+    capture = direct(plan, ticket)
+    call = capture["calls"][0]
+    call["started_at"] = start.isoformat()
+    call["finished_at"] = (start + timedelta(milliseconds=220)).isoformat()
+    for elapsed in (1, 100, 220):
+        capture["elapsed_ms"] = elapsed
+        with pytest.raises(RuntimeError, match="span|timeout"):
+            blind.independent(plan, capture, "direct", ticket, set())
+    capture["elapsed_ms"] = 100
+    call["finished_at"] = (start + timedelta(milliseconds=100)).isoformat()
+    plan.max_tokens, plan.max_micro_cny = 150, 300
+    blind.independent(plan, capture, "direct", ticket, set())
+    plan.max_micro_cny -= 1
+    with pytest.raises(RuntimeError, match="Over budget"):
+        blind.independent(plan, capture, "direct", ticket, set())
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("elapsed_ms", False),
+        ("elapsed_ms", 1.0),
+        ("elapsed_ms", 0),
+        ("elapsed_ms", -1),
+        ("call.elapsed_ms", -1),
+        ("call.elapsed_ms", False),
+        ("call.elapsed_ms", 0.0),
+        ("call.elapsed_ms", 2000),
+        ("call.input_tokens", 100.0),
+        ("call.output_tokens", 50.0),
+        ("call.cache_hit_tokens", 0),
+        ("call.cache_miss_tokens", 100),
+        ("call.reasoning_tokens", 0),
+        ("call.reserved_cny", "0"),
+        ("call.input_upper", 99),
+        ("call.output_upper", 4096.0),
+        ("call.cost_upper_cny", "NaN"),
+        ("call.cost_upper_cny", -1),
+        ("call.cost_upper_cny", True),
+        ("usage.total_tokens", 150.0),
+        ("usage.total_tokens", 151),
+        ("usage.prompt_tokens", True),
+        ("usage.completion_tokens", 50.0),
+        ("usage.prompt_cache_hit_tokens", -1),
+        ("usage.prompt_cache_hit_tokens", 101),
+        ("usage.prompt_cache_hit_tokens", 1.0),
+        ("usage.prompt_cache_miss_tokens", 101),
+        ("usage.prompt_cache_miss_tokens", False),
+        ("usage.completion_tokens_details", {"reasoning_tokens": 50}),
+        ("usage.completion_tokens_details", {"reasoning_tokens": True}),
+        ("usage.completion_tokens_details", {"reasoning_tokens": -1}),
+        ("usage.completion_tokens_details", {"reasoning_tokens": 1.0}),
+    ],
+)
+def test_malformed_receipts_stay_out_of_packets(tmp_path, field, value):
+    seal, plan, ticket = prepare(tmp_path)
+    capture = direct(plan, ticket)
+    group, _, key = field.rpartition(".")
+    record = {
+        "": capture,
+        "call": capture["calls"][0],
+        "usage": capture["wire"][0]["reply"]["usage"],
+    }
+    record[group][key] = value
+    blind.save(tmp_path / "direct.json", capture)
+    blind.save(tmp_path / "current.json", {"status": "failed", "reason": "offline failure"})
+    assert blind.anonymize(tmp_path, seal) == {"excluded": 1, "failed": 1, "untested": 1}
+    assert blind.read(tmp_path / "singles.json") == []
+    assert blind.read(tmp_path / "ledger.json")["current"]["reason"] == "offline failure"
+
+
+@pytest.mark.parametrize(
+    "hit,miss,valid",
+    [
+        (1000, 1000, False),
+        (10, 89, False),
+        (25, 76, False),
+        (0, 100, True),
+        (100, 0, True),
+        (7, None, True),
+        (None, 45, True),
+        (20, 80, True),
+    ],
+)
+def test_optional_cache_details_must_agree_with_prompt_and_call(tmp_path, hit, miss, valid):
+    seal, plan, ticket = prepare(tmp_path)
+    capture = direct(plan, ticket)
+    usage = capture["wire"][0]["reply"]["usage"]
+    for key, value in (("cache_hit_tokens", hit), ("cache_miss_tokens", miss)):
+        if value is not None:
+            usage["prompt_" + key] = value
+            capture["calls"][0][key] = value
+    usage["completion_tokens_details"] = {"reasoning_tokens": 49}
+    capture["calls"][0]["reasoning_tokens"] = 49
+    blind.save(tmp_path / "direct.json", capture)
+    status = "awaiting_review" if valid else "excluded"
+    assert blind.anonymize(tmp_path, seal) == {status: 1, "untested": 2}
+    if valid:
+        assert blind.read(tmp_path / "ledger.json")["direct"]["usage"]["cny_upper"] == "0.0003"
+        capture["calls"][0]["reasoning_tokens"] = 48
+        with pytest.raises(RuntimeError, match="usage differs"):
+            blind.independent(plan, capture, "direct", ticket, set())
+
+
+@pytest.mark.parametrize(
+    "section,field",
+    [
+        ("root", "elapsed_ms"),
+        ("call", "started_at"),
+        ("call", "finished_at"),
+        ("call", "cost_upper_cny"),
+        ("call", "output_tokens"),
+        ("usage", "total_tokens"),
+    ],
+)
+def test_missing_required_metering_excludes_incomplete_receipt(tmp_path, section, field):
+    seal, plan, ticket = prepare(tmp_path)
+    capture = direct(plan, ticket)
+    record = {
+        "root": capture,
+        "call": capture["calls"][0],
+        "usage": capture["wire"][0]["reply"]["usage"],
+    }
+    del record[section][field]
+    blind.save(tmp_path / "direct.json", capture)
+    assert blind.anonymize(tmp_path, seal) == {"excluded": 1, "untested": 2}
+
+
+def test_recheck_legacy_admission_even_with_matching_capture_digest(tmp_path):
+    seal, plan, ticket = prepare(tmp_path)
+    capture = direct(plan, ticket)
+    blind.save(tmp_path / "direct.json", capture)
+    assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 1, "untested": 2}
+    ledger = blind.read(tmp_path / "ledger.json")
+    # Simulate a legacy receipt admitted before cache reconciliation.
+    capture["wire"][0]["reply"]["usage"]["prompt_cache_hit_tokens"] = 101
+    ledger["direct"]["capture"] = blind.digest(capture)
+    for name, obj in (("direct", capture), ("ledger", ledger)):
+        (tmp_path / (name + ".json")).write_text(json.dumps(obj))
+    with pytest.raises(RuntimeError, match="Receipt or usage changed"):
+        blind.firsts(tmp_path, seal)
+    with pytest.raises(RuntimeError, match="Receipt or usage changed"):
+        blind.tally(tmp_path, seal, "unused")
     assert not (tmp_path / "results.json").exists()

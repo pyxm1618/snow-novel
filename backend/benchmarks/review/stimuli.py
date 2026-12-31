@@ -235,6 +235,7 @@ def prepare(folder):
 
 def direct(plan, ticket):
     """Unit-level stand-in for one open review, without any provider or network."""
+    start = datetime.now(UTC)
     raw = packed(
         {
             "model": plan.model,
@@ -245,13 +246,13 @@ def direct(plan, ticket):
         }
     ).decode()
     answer = "抽闩的迟疑值得留，压缩会让来客显得唐突。"
-    at = datetime.now(UTC).isoformat()
     reply = {
         "id": "provider-test",
         "model": plan.model,
         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": answer}}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
     }
+    finish = datetime.now(UTC)
     call = {
         "status": "received",
         "provider_id": reply["id"],
@@ -262,8 +263,8 @@ def direct(plan, ticket):
         "answer_hash": digest(answer),
         "input_tokens": 100,
         "output_tokens": 50,
-        "started_at": at,
-        "finished_at": at,
+        "started_at": start.isoformat(),
+        "finished_at": finish.isoformat(),
         "cost_upper_cny": "0.0003",
     }
     return {
@@ -271,7 +272,7 @@ def direct(plan, ticket):
         "fresh": True,
         "edition_sha256": plan.edition_sha256,
         "plan": ticket["plan"],
-        "elapsed_ms": 2000,
+        "elapsed_ms": max(1, round((finish - start).total_seconds() * 1000)),
         "calls": [call],
         "wire": [{"request": raw, "reply": reply}],
     }

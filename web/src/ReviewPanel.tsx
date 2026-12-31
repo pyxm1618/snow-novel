@@ -233,6 +233,7 @@ export function ReviewPanel({
     }
     void task.run(async () => {
       const rows = await list();
+      if (!panel.current) return;
       const latest = rows.find((x) =>
         chapter ? x.chapter_id === chapter.id : x.scope === "outline",
       );
@@ -377,6 +378,7 @@ export function ReviewPanel({
           )}
           {view !== "history" && (
             <button
+              disabled={task.busy}
               onClick={() =>
                 void task.run(async () => {
                   await list();
@@ -392,6 +394,13 @@ export function ReviewPanel({
           </button>
         </div>
       </header>
+      {task.busy && (
+        <small aria-live="polite">
+          {view === "result" && !review
+            ? "正在加载审稿记录…"
+            : "正在处理，请稍候…"}
+        </small>
+      )}
       <Notice>{task.error}</Notice>
       {readError && view === "result" && (
         <Notice>
@@ -442,6 +451,7 @@ export function ReviewPanel({
           {history.map((s) => (
             <button
               className="entry"
+              disabled={task.busy}
               key={s.run_id}
               onClick={() => load(s.run_id)}
             >

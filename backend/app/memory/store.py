@@ -119,6 +119,7 @@ async def corrections(ctx, view):
             }
     if inspect:
         from .local import SENTENCE, cues
+        from .objects import local_passage
         from .projection import namesake_denial, participant_keys
 
         chapters = [UUID(cid) for cid in inspect]
@@ -147,10 +148,13 @@ async def corrections(ctx, view):
                 # A superseded save need never have been indexed. Reparse
                 # the bound paragraph once with the ordinary mention rules.
                 if pid not in actors:
+                    paragraph = texts.get(pid, "")
                     local = {
                         key: name
-                        for sentence in SENTENCE.finditer(texts.get(pid, ""))
-                        for row in cues(sentence[0])
+                        for sentence in SENTENCE.finditer(paragraph)
+                        for row in cues(
+                            sentence[0], object_lead=local_passage(paragraph, sentence.start())
+                        )
                         for key, name in participant_keys(ctx.book_id, row)
                     }
                     actors[pid] = set(local)

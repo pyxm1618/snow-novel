@@ -1,3 +1,4 @@
+import { reviewMessages, ReviewGaps, ScoreReason } from "./reviewMessages";
 import { useEffect, useState } from "react";
 import {
   bookPath,
@@ -40,12 +41,23 @@ export function ScoreChanges({ items }: { items: ScoreChange[] }) {
             {item.new_score === item.previous_score ? "分数未变" : "分数调整"}
           </small>
           {item.previous_reason !== item.new_reason && (
-            <p>原依据　{item.previous_reason}</p>
+            <div>
+              原依据　
+              <ScoreReason
+                route={item.route}
+                score={item.previous_score}
+                reason={item.previous_reason}
+              />
+            </div>
           )}
-          <p>
+          <div>
             {item.previous_reason === item.new_reason ? "依据　" : "本次依据　"}
-            {item.new_reason}
-          </p>
+            <ScoreReason
+              route={item.route}
+              score={item.new_score}
+              reason={item.new_reason}
+            />
+          </div>
         </div>
       ))}
     </div>
@@ -194,6 +206,7 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
   const { editions, run, selected } = history;
   const current = editions[selected - 1];
   const previous = editions[selected - 2];
+  const messages = reviewMessages(current);
   const v = current.verdict;
   const deltas = v?.score_changes?.length
     ? v.score_changes
@@ -247,9 +260,7 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
       {stale && <Notice>正文或依赖已变更，此处仅回看历史。</Notice>}
       <SettingsSummary settings={current.settings} />
       <Checks checks={current.checks} />
-      {current.gaps.map((g, i) => (
-        <Notice key={i}>{g}</Notice>
-      ))}
+      <ReviewGaps messages={messages} />
       {current.simulation && (
         <article>
           <small>
@@ -345,7 +356,7 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
             <b>{a.score === null ? "未评分" : a.score + "/10"}</b>
           </div>
           <small>{routes[a.route] ?? a.route}</small>
-          <p>{a.reason}</p>
+          <p>{messages.reasons.get(a.id) ?? a.reason}</p>
           {a.finding_ids.map((id) => (
             <p key={id}>
               {current.findings.find((f) => f.id === id)?.judgment}

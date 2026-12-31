@@ -385,6 +385,28 @@ async def test_anonymous_replay(manuscript, provider, wire, tmp_path):
                 "build": getattr(plan, arm),
                 "wire": sent,
             }
+            # Mutate copies of genuine offline product receipts, including the
+            # gateway fields absent from the synthetic single-call reading.
+            for group, field, wrong in (
+                ("capture", "elapsed_ms", 1),
+                ("call", "cache_hit_tokens", 0),
+                ("call", "reasoning_tokens", 0),
+                ("call", "elapsed_ms", -1),
+                ("call", "reserved_cny", "0"),
+                ("call", "input_upper", 100),
+                ("usage", "unknown", False),
+                ("usage", "remaining_tokens", plan.max_tokens),
+                ("usage", "reserved_or_spent_cny", "0"),
+            ):
+                changed = deepcopy(captured)
+                record = {
+                    "capture": changed,
+                    "call": changed["trace"]["calls"][0],
+                    "usage": changed["report"]["usage"],
+                }[group]
+                record[field] = wrong
+                with pytest.raises(RuntimeError):
+                    blind.independent(plan, changed, arm, ticket, set())
         blind.save(tmp_path / (arm + ".json"), captured)
     assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 3}
     labels = blind.read(tmp_path / "singles.json")

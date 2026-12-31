@@ -691,3 +691,31 @@ test("本书和同名人物分别保存标准，修改大纲后仍能单独移�
   );
   await expect(panel.locator(".rulesPanel")).not.toContainText("停航的代价");
 });
+
+test("审稿记录在首次列表加载时明确禁用，返回后可打开", async ({ page }) => {
+  await start(page);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    "**/reviews",
+    async (route) => {
+      await pending;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  const record = button(page, "记录");
+  await button(page, "审稿").click();
+  try {
+    await expect(page.getByText("正在加载审稿记录…")).toBeVisible();
+    await expect(record).toBeDisabled();
+    await expect(button(page, "关闭审稿")).toBeEnabled();
+  } finally {
+    release();
+  }
+  await expect(record).toBeEnabled();
+  await record.click();
+  await expect(page.getByText("本书尚无审稿记录。")).toBeVisible();
+});

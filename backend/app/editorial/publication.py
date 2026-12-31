@@ -8,6 +8,7 @@ from pydantic import Field
 from .assessment import ReviewLane
 from .author_prose import CONFLICT, opposite_direction
 from .contracts import Contract
+from .events import shared_event
 from .first_read import Short
 from .models import Artifact
 from .policy import ModelBlocked, ModelFailure, digest, packed
@@ -53,15 +54,19 @@ def conflicting_facts(opinions):
         if op.finding.status != "verified":
             continue
         for fact in op.facts:
-            key = (fact.subject, fact.predicate, fact.object, fact.time, fact.channel)
-            buckets[key][fact.positive].add(op.finding.id)
-    return [
-        Dispute(
-            ids=sorted(values[True] | values[False]),
-            reason="同一主体、时间和命题存在相反依据，请独立复核",
-        )
+            claim = (fact.subject, fact.predicate, fact.object, fact.channel)
+            buckets[claim, fact.time][fact.positive].add(op.finding.id)
+            event = shared_event(fact, op.finding.evidence[fact.source])
+            if event:
+                buckets[claim, event][fact.positive].add(op.finding.id)
+    disputed = {
+        tuple(sorted(values[True] | values[False]))
         for values in buckets.values()
         if len(values) > 1
+    }
+    return [
+        Dispute(ids=list(ids), reason="同一主体、时间和命题存在相反依据，请独立复核")
+        for ids in sorted(disputed)
     ]
 
 

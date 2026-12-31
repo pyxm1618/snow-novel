@@ -27,6 +27,66 @@ RELATION = re.compile(
 )
 
 
+# These are weak subject cues only. A title can still be a documented
+# alias or an explicit identity in a model or author observation.
+NON_SUBJECT = re.compile(
+    r"(?:只有|还有|仅有|只剩|剩下)[一二三四五六七八九十几两]+"
+    r"|.*(?:有人|众人|旁人|路人|大伙|大家)"
+    r"|(?:昨夜|今夜|明早|明天|天明|天亮|早上|晚上|昨天|今晚)?[我你他她](?:就|才|去|来|要|再)*"
+    r"|(?:隔|沿|顺|趁|朝|向|对|冲)着.+|替.{2,3}"
+    r"|(?:抬|举|伸|挥)(?:起)?手(?:指)?|(?:被|叫|让).+[卷带吹冲拖抢赶送拉]"
+    r"|(?:特意|专门|故意|反而|反倒|倒是|连忙|赶紧|立刻|随即|渐渐|慢慢|缓缓|默默|轻轻|偷偷)"
+    r"|(?:信差|邮差|侍者|伙计|店员|侍卫|门卫|仆人|丫鬟|小厮|师父|师傅|母亲|父亲)"
+)
+INTRODUCED = re.compile(
+    rf"(?:另有|还有|又有)一(?:位|名)(?:名叫|叫作?|名为)?({NAME})(?=[，,](?:是|乃|为))"
+)
+
+
+CONFRONT = re.compile(
+    rf"(?:^|(?<=[，,。]))(?P<who>{NAME})(?:就|便)?(?:把|将)(?P<other>{NAME})(?P<verb>堵|拦|留|挡|叫)住?(?:在了?[\u3400-\u9fff]{{1,8}})?[。！]$"
+)
+
+# A noun after 把/将 is usually not a person. For a previously unseen
+# participant, require a conventional surname and a given name. This
+# intentionally misses unusual names rather than turning props into actors.
+PERSONAL_NAME = re.compile(
+    r"(?:欧阳|司马|上官|诸葛|慕容|夏侯|令狐|皇甫|东方|南宫|宇文|尉迟|公孙|独孤|长孙|端木|"
+    r"[王李张刘陈杨黄赵吴周徐孙马朱胡郭何林高罗郑梁谢宋唐许韩冯邓曹彭曾肖田董潘袁蔡蒋余于杜"
+    r"叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎"
+    r"贺顾毛郝龚邵万钱严赖覃武戴莫孔向汤常温康施文牛樊梅华季章傅齐兰安乔祝辛阮殷易凌包宁时"
+    r"盛霍裴邢邝穆柳蓝迟路祁庄曲童萧容冷池俞卓闻楚燕云景席姬洛甘裘翁连游岑费关蒙])"
+    r"[\u3400-\u9fff]{1,2}"
+)
+NON_PERSONAL = re.compile(
+    r"[的这那几]|(?:先生|小姐|夫人|公子|老爷|大夫|掌柜|师傅|师父|大人|将军|老师|大爷|姑娘|"
+    r"队长|经理|主任|老板|医生|警官|孩子|少年|老人|小孩|门卫|管家|卫兵|侍卫|学生|士兵|客人|"
+    r"路人|他人|别人|大家|众人|有人|[伯叔姨婶哥姐弟妹爷奶爸妈嫂]|"
+    r"[门桥道巷街口路墙窗洞河湖湾港镇村县城关山谷楼院寺庙亭阁站店宅府阶坡]|"
+    r"[车船马狗猫水火沙石块板箱盒袋伞包书信牌刀剑锁灯绳布])$"
+)
+
+
+def stopped_person(text, people):
+    if not people or ("把" not in text and "将" not in text):
+        return
+    encounter = CONFRONT.search(text)
+    if not encounter or encounter["verb"] == "留":
+        return
+    who, other = encounter["who"], encounter["other"]
+    if who not in people or who == other or other in people:
+        return
+    if re.search(r"[想要未没不拟若欲会能]|打算|准备|假装|计划|可能|试图", who):
+        return
+    if (
+        PERSONAL_NAME.fullmatch(other)
+        and plausible_actor(other)
+        and not NON_SUBJECT.fullmatch(other)
+        and not NON_PERSONAL.search(other)
+    ):
+        return other, encounter.span()
+
+
 def plausible_actor(label):
     # Adverbs are modifiers of a verb. A plural marker belongs to a
     # collective even if the weak name match also absorbed a movement verb.
@@ -49,7 +109,22 @@ def actor_span(match):
     ):
         # A direction verb belongs to the action, not to the preceding subject.
         name = name[:-1]
-    return name if plausible_actor(name) else None
+    if (
+        len(name) == 4
+        and name.endswith(("乳名", "小名"))
+        and text.startswith("叫", match.end("name"))
+    ):
+        name = name[:-2]
+    if (
+        not relation
+        and len(name) >= 3
+        and (
+            name.endswith("就")
+            or (name.endswith("便") and text.startswith(("把", "将"), match.end("name")))
+        )
+    ):
+        name = name[:-1]
+    return name if plausible_actor(name) and not NON_SUBJECT.fullmatch(name) else None
 
 
 def recheck_local_actor(row):

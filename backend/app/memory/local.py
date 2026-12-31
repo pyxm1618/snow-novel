@@ -6,9 +6,12 @@ from uuid import UUID
 
 from app.editorial.policy import digest
 
+from . import movement, objects
 from .actors import (
+    INTRODUCED,
     LEAD,
     NAME,
+    NON_SUBJECT,
     PERSON,
     RELATION,
     SKIP,
@@ -16,7 +19,9 @@ from .actors import (
     VISIBILITY,
     actor_span,
     plausible_actor,
+    stopped_person,
 )
+from .nicknames import childhood_alias
 from .sources import CONTENT_LEAD, END_QUOTE, source_index
 from .store import Extraction
 
@@ -158,18 +163,20 @@ QUESTION = re.compile(r"[?？]|是否|究竟|难道|莫非|[吗么呢][。！!\s
 RECOVERY = re.compile(r"修复|修好|粘好|重铸|复原|恢复原状")
 INTACT = re.compile(r"完好无损|完好如初|完整无缺|完好|无损|完整")
 STATE_CHANGE = (
-    r"摔碎|击碎|砸碎|破碎|碎成|碎了|烧毁|毁掉|毁了|焚毁|销毁|"
+    rf"{objects.RESULT}|{objects.DAMAGE}|破碎|碎成|碎了|毁了|"
     rf"{INTACT.pattern}|{RECOVERY.pattern}"
 )
 OBJECT_DENIAL = re.compile(
     r"是假的|属虚构|失实|被推翻|遭驳斥|并不成立|毫无依据"
     rf"|(?:没|未|不)(?:被)?(?:{STATE_CHANGE}|唯一)"
 )
-POSSIBLE_COPY = re.compile(r"仿制|复制|赝品|假货|另一|替身")
+POSSIBLE_COPY = re.compile(
+    r"仿制|复制|赝品|假货|另一|替身|同名|新买|新制|新换|换成|替换|换了|另[枚块柄只张个件面盏方口本把座对套]"
+)
 NONACTUAL = re.compile(r"但愿|希望|盼望|祈愿|梦见|梦到|梦中|梦里")
 OBJECT = re.compile(
     rf"(?:^|[，,。：、“]|将|把|枚|块|柄|只|张|个|件|的|那|这|唯一|原来|{NONACTUAL.pattern}|{RECALL.pattern}|{CONDITION.pattern}|{CONTENT_LEAD})"
-    r"([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并非|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
+    r"([\u3400-\u9fff]{1,6}?)(?:已经|已被|被|已|又|或许|可能|也许|依旧是|依然是|仍然是|仍是|还是|依旧|仍然|仍|竟然|却|还|竟|早已|彻底|重新|尚且|依然|安然|当场|完完全全|并未|没有|未被|没被|不是|并非|并没有|并不|从未|从不|一直|未|没|不|便会|就会|会|自动|自行){0,4}"
     rf"({STATE_CHANGE}|位于|放在|藏在|落在|留在|归于|属于)"
 )
 # A temporal clause or a predicate without a subject is not a noun.
@@ -177,8 +184,8 @@ IMPLICIT_RECOVERY = re.compile(
     r"(?:[\u3400-\u9fff0-9]{1,10}(?:时候|之际|以后|之后|之时|时|后))?"
     r"(?:便|就|才)?(?:将|会|能|可|又|已|已经|可以|将会)?(?:自动|自行)?"
 )
-DESTRUCTION = re.compile(
-    r"(?<!被)(?:摔碎|击碎|砸碎|烧毁|毁掉|焚毁|销毁)了?+"
+DIRECT_CHANGE = re.compile(
+    rf"(?<!被)({objects.DAMAGE}|{RECOVERY.pattern})了?+"
     r"(?![在于成为的后]|[一二三四五六七八九十两几数0-9]+[次遍下片半])"
     r"(?:[\u3400-\u9fff]{0,8}?唯一的?)?(?:那|这|一)?(?:枚|块|柄|只|张|个|件)?"
     r"([\u3400-\u9fff]{2,6})(?=[，。！？；\s]|$)"
@@ -394,7 +401,14 @@ def clause_status(text, start):
 def object_assertion(sentence, name):
     text = assertion_text(sentence)
     start = text.find(name)
-    return predicate_scope(text, start) if start >= 0 else text
+    if start >= 0:
+        tail = text[start + len(name) :].lstrip("，,")
+        predicate = INTACT.search(tail)
+        if predicate and objects.ELLIPSIS.fullmatch(tail[: predicate.start()]):
+            # A resumptive adverb can carry the explicit noun's own predicate.
+            return predicate_scope(text, len(text) - len(tail) + predicate.start())
+        return predicate_scope(text, start)
+    return text
 
 
 def object_modality(text, name):
@@ -456,7 +470,11 @@ def attach_retraction(row, chapter, locate, position, start):
     status = followup_status(para["text"][content : content + 120])
     if status == "negated":
         row["retracted"] = True
-    elif status in {"hypothesis", "claim"} and row["kind"] != "alias":
+    elif status in {"hypothesis", "claim"} and row["kind"] == "alias":
+        if row.get("category") != "人物":
+            return
+        row["state"] = "candidate"
+    elif status in {"hypothesis", "claim"}:
         row["qualification"] = status
     else:
         return
@@ -603,25 +621,69 @@ def reception_clauses(text):
         yield start, len(text)
 
 
-def object_cues(text):
-    # A transitive destruction verb points at its following noun, not the actor.
-    targets = {m.start(): m[1] for m in DESTRUCTION.finditer(text)}
-    objects = [
-        (m[1], m[2])
+def object_cues(text, lead=""):
+    for move in movement.movements(text, lead):
+        passage = lead + text if move.get("retrieval") else text
+        status = object_modality(passage, move["name"])
+        if move.get("retrieval") and status:
+            continue
+        yield {
+            "kind": "object",
+            "state": "located",
+            "modality": status or ("uncertain" if POSSIBLE_COPY.search(passage) else "fact"),
+            **move,
+        }
+    retold = objects.RETOLD.search(text)
+    stored = (
+        list(objects.STORED.finditer(text))
+        if "收" in text or "存" in text or "放回" in text
+        else []
+    )
+
+    # A transitive change of state points at its following noun, not the actor.
+    targets = {m.start(): m for m in DIRECT_CHANGE.finditer(text)}
+    matches = [
+        (m[1], m[2], m.start(1), m.start(2))
         for m in OBJECT.finditer(text)
         if m.start(2) not in targets
+        and not (retold and m.start(2) == retold.start("verb"))
+        and not any(keep.start() <= m.start(2) < keep.end() for keep in stored)
         and not (
             RECOVERY.fullmatch(m[2]) and IMPLICIT_RECOVERY.fullmatch(text[m.start(1) : m.start(2)])
         )
     ]
-    objects.extend((name, "毁坏") for name in targets.values())
-    for raw, verb in objects:
+    matches.extend((match[2], match[1], pos, pos) for pos, match in targets.items())
+    matches.extend((m[1] or m[2], "原样收存", m.start(), m.start()) for m in stored)
+    if retold and (present := INTACT.match(text, retold.end() + 1)) and text[retold.end()] in "，,":
+        matches.append(("", present[0], present.start(), present.start()))
+    # A bare adverb is not a second noun. It can resume a named object in the
+    # preceding clause, including a past action embedded in that noun phrase.
+    for raw, verb, start, predicate in matches:
         name = re.split(r"将|把|那|这|枚|块|只|张|唯一|柄|件|的|个|一(?:面|盏|方|口|本)", raw)[-1]
         name = object_name(name)
+        surface = text[start:predicate]
+        implicit = not raw or bool(surface and objects.ELLIPSIS.fullmatch(surface))
+        past = None
+        if (
+            implicit
+            and retold
+            and re.fullmatch("[，,]?", text[retold.end() : start])
+            and retold.end() <= start
+        ):
+            name = retold["name"]
+            past = retold
+        elif implicit or (name and name in (lead + text[:start])):
+            resolved = objects.antecedent(lead + text[:start], "" if implicit else name)
+            if resolved:
+                name = resolved
+            elif implicit:
+                continue
         if len(name) < 2 or SKIP.match(name):
             continue
         state = (
-            "intact"
+            "原样收存"
+            if verb == "原样收存"
+            else "intact"
             if re.search("完好|无损|完整", verb)
             else "restored"
             if RECOVERY.fullmatch(verb)
@@ -629,19 +691,32 @@ def object_cues(text):
             if re.search("在|位于|归于|属于", verb)
             else "destroyed"
         )
-        assertion = object_assertion(text, name)
+        assertion = text if implicit else object_assertion(text, name)
         modality = object_modality(assertion, name) or (
             "uncertain" if POSSIBLE_COPY.search(assertion) else "fact"
         )
+        details = {}
+        if past and state == "intact":
+            details["recalled_damage"] = past["when"]
+            details["personal"] = past["by"] in {"亲自", "亲手", "自己"}
+        if name not in text and object_modality(lead, name):
+            continue
+        if name not in text or past or state in {"原样收存", "destroyed"}:
+            frame = objects.event_frame(lead + text, name)
+            if frame:
+                details["object_frame"] = frame
+            if lead and (name not in text or frame):
+                details["lead_length"] = len(lead)
         yield {
             "kind": "object",
             "name": name,
             "state": state,
             "modality": modality,
+            **details,
         }
 
 
-def cues(text):
+def cues(text, *, object_lead=""):
     """All cues refer to a single bounded original passage, with no inferred witnesses."""
     people = names(text)
     recall = bool(RECALL.search(text))
@@ -656,6 +731,8 @@ def cues(text):
         if voiced
         else "appearance"
     )
+    if nickname := childhood_alias(text, object_lead, REPORT, MODAL):
+        yield nickname
     if alias := ALIAS.search(text):
         left, marker, right = alias.groups()
         object_name = re.match(r"^(?:这|那|一)?(?:枚|盏|只|辆|件|把|柄|张|块)(.+)$", left)
@@ -673,6 +750,17 @@ def cues(text):
             }
     for name in people:
         yield {"kind": "person", "name": name, "state": mode}
+    if (
+        mode == "appearance"
+        and (stop := stopped_person(text, people))
+        and not any(rule.search(text) for rule in (CONDITION, CONJECTURE, NEGATION, NONACTUAL))
+    ):
+        other, span = stop
+        yield {"kind": "person", "name": other, "state": mode, "clause": span, "encounter": True}
+    for introduction in INTRODUCED.finditer(text):
+        name = introduction[1]
+        if plausible_actor(name) and not (SKIP.match(name) or NON_SUBJECT.fullmatch(name)):
+            yield {"kind": "person", "name": name, "state": "mention"}
     for mention in MENTION.finditer(text):
         if len(mention[1]) <= 3 and not re.match(
             "夺|寻|找|拿|前往|这|此|离开|自己|他|她|当时", mention[1]
@@ -700,6 +788,11 @@ def cues(text):
         if not part_names:
             continue
         person = part_names[0]
+        if re.fullmatch(
+            r"(?:昨夜|昨晚|前晚|今早|今夜|昨天|明天|早上|晚上)[我你他她](?:就|已|早|才|也|还|早已|早就)?",
+            person,
+        ):
+            continue
         if message := channel(part[part.index(person) + len(person) :]):
             state, method = message
             if state in {"heard", "read", "witnessed", "received", "knows"} and MODAL.search(
@@ -714,7 +807,7 @@ def cues(text):
                 "state": state,
                 "channel": method,
             }
-    yield from object_cues(text)
+    yield from object_cues(text, object_lead)
     for transfer in TRANSFER.finditer(text):
         giver, count, name, owner = transfer.groups()
         quantity = day_number("第" + count + "天") if count else None
@@ -806,6 +899,8 @@ def cues(text):
 
 
 def extract(chapter, *, clipped=False):
+    from .knowledge import contextual_knowledge
+
     indexes = followup_locator(chapter, clipped=clipped)
     for pos, para in enumerate(chapter["paragraphs"]):
         text = para["text"]
@@ -829,9 +924,19 @@ def extract(chapter, *, clipped=False):
                 stamp["story_time"] = date[0]
                 if (number := day_number(date[0])) is not None:
                     stamp["story_order"] = number
-            for observation in cues(part):
+            for observation in cues(
+                part, object_lead=objects.local_passage(text, sentence.start())
+            ):
                 left, right = observation.pop("clause", (0, len(part)))
+                if observation.pop("encounter", False) and indexes[1](
+                    pos, sentence.start() + left, part[:left]
+                ):
+                    continue
                 if observation["kind"] == "alias":
+                    if "乳名" in part or "小名" in part:
+                        start = sentence.start() + left
+                        if indexes[1](pos, start, ""):
+                            observation["state"] = "candidate"
                     attach_retraction(observation, chapter, indexes[0], pos, sentence.end())
                 record = dict(
                     **observation,
@@ -841,9 +946,16 @@ def extract(chapter, *, clipped=False):
                         anchor(chapter, para, sentence.start() + left, sentence.start() + right)
                     ],
                 )
+                if length := record.pop("lead_length", None):
+                    record["object_passage"] = anchor(
+                        chapter, para, sentence.start() - length, sentence.start() + right
+                    )
                 if needs_frame(record):
                     complete_frame(record, chapter, indexes)
+                if record.get("retrieval"):
+                    record["evidence"].append(record["object_passage"])
                 yield record
+    yield from contextual_knowledge(chapter, indexes)
 
 
 def local_batch(chapter, run_id: UUID):

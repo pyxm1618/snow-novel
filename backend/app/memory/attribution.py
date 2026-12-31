@@ -170,7 +170,11 @@ def qualify_knowledge(row):
     # Old local indexes and model excerpts can span two different recipients.
     # Only a contiguous, uniquely attributable clause can reach the role.
     clauses = list(reception_clauses(quote))
-    if len(clauses) > 1:
+    # A locally bound visual identification or retrospective has one holder.
+    # Its second clause supplies the predicate and must remain attached.
+    if len(clauses) > 1 and not (
+        row["source"] == "local" and row.get("delivery") in {"guess", "witnessed"}
+    ):
         matches = [(l, r) for l, r in clauses if subject in quote[l:r]]
         if len(matches) != 1:
             return dict(row, state="uncertain", reason="复句中无法确定消息的持有者。")
