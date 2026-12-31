@@ -12,6 +12,21 @@ def proposition(fact):
     return {k: fact[k] for k in ("subject", "predicate", "object", "time", "channel")}
 
 
+def known_evidence(finding):
+    """Original citations and system checks both count as previously seen material."""
+    known = finding["evidence"] + finding["counter"]
+    if support := finding.get("checked_support"):
+        known.append(support)
+    return known
+
+
+def fact_evidence(finding):
+    """A system match only exists for one premise and one unrelated draft citation."""
+    if support := finding.get("checked_support"):
+        return [support]
+    return finding["evidence"]
+
+
 def blind_focus(report, target):
     """Private matching keys. Only neutral_questions builds the second editor's input."""
     named_grade = "finding_ids" in target
@@ -42,7 +57,7 @@ def blind_focus(report, target):
                 "perspective": basis["perspective"],
                 "extent": basis["extent"],
                 "objects": [proposition(f) for f in basis["facts"]],
-                "anchors": [coordinates(e) for e in item["evidence"]],
+                "anchors": [coordinates(e) for e in fact_evidence(item)],
                 "cut": basis.get("cut"),
             }
         )
@@ -147,7 +162,7 @@ def verify_submission(focus, report):
             if op["id"] not in matches:
                 continue
             facts = report["basis"][op["id"]]["facts"]
-            for index, ref in enumerate(op["evidence"]):
+            for index, ref in enumerate(fact_evidence(op)):
                 original_facts = [
                     n
                     for n, key in enumerate(question["objects"])

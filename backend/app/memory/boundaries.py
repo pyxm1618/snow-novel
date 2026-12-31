@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from app.models import Edition, Head
 from app.parser import CHAPTER_ATTRIBUTION, HEADING, NUMERALS, ordinal
 
+from .actors import DISPATCH
 from .attribution import assertion_frame, qualify
 from .local import (
     BOUNDARY,
@@ -326,6 +327,9 @@ def named_choice(row, sentence, target):
 
 
 PERCEPTION = {
+    # Preserve the dispatch verb in the compared phrase. A later denial of
+    # writing a letter must not retract a different act of sending one.
+    "sent": re.compile(rf"(?={DISPATCH}|写信|把|将)"),
     "heard": re.compile(r"(?:亲耳)?(?:听见|听到|听清)了?"),
     "witnessed": re.compile(r"(?:亲眼)?(?:看见|看到|目睹|见到)了?"),
     "read": re.compile(r"(?:读到|读了|读完)了?"),

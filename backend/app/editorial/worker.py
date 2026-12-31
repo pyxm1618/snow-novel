@@ -145,8 +145,11 @@ async def carry_choices(ctx, session, report):
     def basis(finding):
         # References must still bind to the same paragraph and context. Their
         # version changes after an unrelated edit to another part of the chapter.
+        original = {k: v for k, v in finding.items() if k not in {"id", "evidence", "counter"}}
+        if support := finding.get("checked_support"):
+            original["checked_support"] = {k: v for k, v in support.items() if k != "version"}
         return {
-            **{k: v for k, v in finding.items() if k not in {"id", "evidence", "counter"}},
+            **original,
             **{
                 kind: [{k: v for k, v in e.items() if k != "version"} for e in finding[kind]]
                 for kind in ("evidence", "counter")

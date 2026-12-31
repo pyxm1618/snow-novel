@@ -14,7 +14,7 @@ from .models import Artifact
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .session import groups
 from .store import in_book, latest
-from .verification import additional_text, coordinates, proposition, same_passage
+from .verification import additional_text, coordinates, known_evidence, proposition, same_passage
 
 COMPARE = """意见已经逐条核实，现在只决定已核 ID 的去向，不得改写或新增意见。不要投票、平均分或按长度、位置、重复次数排序。
 先查事实前提与建议方向。跨路对同一事同一时刻，发出、收到、读到、相信要分清。角色得知与读者得知是不同命题。
@@ -422,7 +422,7 @@ def compare_claim(item, now, known):
             continue
         # A shortened quotation cannot turn an old passage into a new counterexample.
         ranges = list(hold.get("ranges", [])) if hold else []
-        for anchor in old["evidence"] + old["counter"]:
+        for anchor in known_evidence(old):
             if (span := coordinates(anchor)) not in ranges:
                 ranges.append(span)
         if any(additional_text(e, ranges) for e in now["counter"]):

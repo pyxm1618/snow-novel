@@ -8,8 +8,10 @@ from app.editorial.policy import digest
 
 from . import movement, objects
 from .actors import (
+    DISPATCH,
     INTRODUCED,
     LEAD,
+    MESSAGE,
     NAME,
     NON_SUBJECT,
     PERSON,
@@ -138,7 +140,7 @@ CHANNELS = (
     ("heard", r"听见|听到|听清|听说|听闻|获悉|得知"),
     ("witnessed", r"亲眼(?:看见|看到)?|看见|看到|目睹|见到|瞥见"),
     ("received", r"收到|接到|接过"),
-    ("sent", r"发出|寄出|派人传|送出|写信"),
+    ("sent", rf"{DISPATCH}|写信"),
     ("claim", r"说|声称|告诉|宣称|自称"),
     ("knows", r"知道|明白"),
 )
@@ -603,6 +605,12 @@ def channel(text):
     # The governing verb wins. A speaker saying they saw something establishes
     # a claim, while hearing a claim establishes hearing it.
     if found := CHANNEL.search(text):
+        if found.lastgroup == "sent" and found[0] != "写信":
+            preceding = text[: found.start()]
+            if not MESSAGE.match(text, found.end()) and not (
+                (obj := re.search(r"[把将](.+)", preceding)) and MESSAGE.fullmatch(obj[1])
+            ):
+                return None
         return found.lastgroup, found[0]
     return None
 

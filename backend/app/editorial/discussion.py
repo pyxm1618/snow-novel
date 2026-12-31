@@ -37,7 +37,7 @@ from .reading import Locator, ScopeError, citation, reconcile
 from .rubric import align_goal, expected_route_scores
 from .runs import EMPTY_REPORT, target_of
 from .store import latest, records
-from .verification import additional_text
+from .verification import additional_text, known_evidence
 
 OBJECTION = """逐项对照原判断与查得的反证，说明哪个前提改变了，哪些批评仍成立，不能用票数或模型身份定事实。
 用 decision 明确本轮裁定，reason 解释依据，分清原判、各方意见和本轮决定。给出建议时只谈原文与取舍，不提供代写正文。
@@ -143,7 +143,7 @@ def official_change(ruling, action, support, prior, independent, missed):
         return independent or action.get("kind") == "evidence"
     if action.get("kind") == "plan" or missed:
         return False
-    known = [e for f in prior for e in f["evidence"] + f["counter"]]
+    known = [e for f in prior for e in known_evidence(f)]
     return any(additional_text(item.model_dump(mode="json"), known) for item in support)
 
 
@@ -408,7 +408,7 @@ async def adjudicate(session, scope, independent=None):
         findings = subjects
     supplied = [s for s in action.get("evidence", []) if in_scope(scope, s)]
     later = len(action.get("evidence", [])) - len(supplied)
-    evidence = [e for item in findings for e in item["evidence"] + item["counter"]]
+    evidence = [e for item in findings for e in known_evidence(item)]
     if independent:
         evidence.extend(
             entry["evidence"] for entries in independent["matched"].values() for entry in entries
@@ -666,9 +666,7 @@ async def compare_editions(session, scope, current):
     if not immediate and not fresh:
         return []
     inherited = {
-        (e["chapter_id"], e["paragraph_id"])
-        for f in prior["findings"]
-        for e in f["evidence"] + f["counter"]
+        (e["chapter_id"], e["paragraph_id"]) for f in prior["findings"] for e in known_evidence(f)
     }
     rows = [r for r in scope.context if (r.chapter_id, r.paragraph_id) in inherited]
     if len(packed([r.visible() for r in scope.target])) < session.window:

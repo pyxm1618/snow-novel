@@ -9,7 +9,7 @@ from .contracts import Contract, Index
 from .first_read import Short
 from .policy import ModelFailure
 from .proofs import clipped
-from .verification import additional_text, proposition, same_passage
+from .verification import additional_text, fact_evidence, known_evidence, proposition, same_passage
 
 
 class Link(Contract):
@@ -78,7 +78,7 @@ def in_scope(scope, ref):
 
 def references(item, basis):
     result = []
-    for index, ref in enumerate(item["evidence"]):
+    for index, ref in enumerate(fact_evidence(item)):
         facts = [n for n, f in enumerate(basis["facts"]) if f["source"] == index]
         if facts or not basis["facts"]:
             result.append({"evidence": ref, "facts": facts})
@@ -129,7 +129,9 @@ def evidence_map(targets, report, independent, replacements):
             # A correction may also introduce facts outside this claim. Only
             # the source of a matching proposition can supply a factual anchor.
             for fact in op.facts:
-                ref = op.finding.evidence[fact.source].model_dump(mode="json")
+                ref = (op.finding.checked_support or op.finding.evidence[fact.source]).model_dump(
+                    mode="json"
+                )
                 key = proposition(fact.model_dump())
                 linked = [i for i, old in enumerate(proof["facts"]) if proposition(old) == key]
                 if not linked:
@@ -250,9 +252,7 @@ async def verify_ruling(
         seen.add(key)
         if link.changes_premise:
             prior = next(f for f in targets if f["id"] == link.claim_id)
-            if ruling.basis != "new_text" or additional_text(
-                current, prior["evidence"] + prior["counter"]
-            ):
+            if ruling.basis != "new_text" or additional_text(current, known_evidence(prior)):
                 changed.add(link.claim_id)
     if {q[0] for q in seen} != set(range(len(quotes))) or {q[1] for q in seen} != set(claims):
         raise ModelFailure("裁定没有逐条核对每个引用与所问主张，原判保留")

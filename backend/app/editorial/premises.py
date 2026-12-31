@@ -1,8 +1,11 @@
-"""Flag direct, local counterexamples to an objective premise for human review."""
+"""Flag direct counterexamples to an objective premise for human review."""
 
 import re
 
+from .anchors import merge_intervals
+from .events import DATED, UNCERTAIN, action_pattern, events, story_time
 from .intent import QUOTED, compact
+from .reading import Locator, citation
 
 # These are vetoes, not inferences about a character or the story. A new time,
 # perspective or hypothetical must not become a competing observation.
@@ -20,6 +23,112 @@ DENIAL = re.compile(r"^(?:并|仍|还|一直|始终|从)?(?:没有|没|未曾|�
 ACTION = re.compile(r"^(?:轻轻|重重|悄悄|当场|亲自|直接|已经|又|便|就|也|正|已)*")
 NUMBER = r"[一二三四五六七八九十两几\d]+"
 CURRENT = {"此刻", "此时", "当下", "当时", "现在", "当前", "现场"}
+CORRECTION = re.compile(r"^(?:更正|订正|勘误|前文有误|原记录有误)[:,]")
+RETRACT = re.compile(r"^(?:上句|上一句|上文|上一条|上一段|这句|这条记录)(?:有误|不实|作废|记错了)$")
+
+
+def visible_statements(visible):
+    """Keep offsets in the original version. Don't read dialogue or a clipped fragment."""
+    quoted = False
+    chapter = None
+    for row in merge_intervals(visible):
+        if not row.chapter_id:
+            continue
+        if chapter != row.chapter_id:
+            chapter, quoted = row.chapter_id, False
+        masked = QUOTED.sub(lambda m: "□" * len(m[0]), row.text)
+        for part in re.finditer(r"[^。！!；;\n？?]*[。！!；;\n？?]|[^。！!；;\n？?]+$", masked):
+            in_quote = quoted
+            for mark in re.findall(r'[“”「」『』"‘’]', part[0]):
+                quoted = not quoted if mark == '"' else mark in "“「『‘"
+            if in_quote or quoted or part[0][-1] not in "。！!；;":
+                continue
+            if row.start and not part.start():
+                continue
+            yield row, part, compact(part[0][:-1])
+
+
+def adjacent(old, span, row, part):
+    if old.chapter_id != row.chapter_id:
+        return False
+    if old.ref == row.ref:
+        return span.end() == part.start()
+    return (
+        old.index + 1 == row.index
+        and span.end() == len(old.text)
+        and not row.start
+        and not part.start()
+    )
+
+
+def dated_evidence(fact, visible):
+    """Return a direct counterexample or support from the actual check, in manuscript order."""
+    pattern = action_pattern(fact, dated=True)
+    if not pattern or fact.subject in {"他", "她", "它", "他们", "她们", "它们", "有人"}:
+        return None, None
+    records = []
+    for row, part, sentence in visible_statements(visible):
+        if records and RETRACT.fullmatch(sentence):
+            _, old, span = records[-1]
+            if adjacent(old, span, row, part):
+                records.pop()
+            continue
+        if QUALIFIED.search(sentence) or UNCERTAIN.search(sentence):
+            continue
+        action = CORRECTION.sub("", sentence)
+        match = pattern.fullmatch(action)
+        if not match:
+            continue
+        if action != sentence:
+            # Only an explicit correction of this exact dated event can supersede it.
+            records.clear()
+        records.append((not match["negative"], row, part))
+    support = None
+    for positive, row, part in records:
+        quote = row.text[part.start() : part.end()]
+        if len(quote) <= 1200:
+            locator = Locator(ref=row.ref, start=row.start + part.start(), quote=quote)
+            if positive != fact.positive:
+                return citation(locator, visible), None
+            if not support:
+                support = citation(locator, visible)
+    return None, support
+
+
+def unsupported_assertion(finding, fact):
+    """A literal finding should not be established by a single wholly unrelated quote."""
+    if len(finding.evidence) != 1:
+        return False
+    quote = compact(finding.evidence[0].quote)
+    # Leave topical, elliptical and paraphrased citations to the semantic reviewer.
+    if any(compact(word) in quote for word in (fact.subject, fact.predicate, fact.object)):
+        return False
+    if set(fact.predicate).intersection(quote) and set(fact.object).intersection(quote):
+        return False
+    return any(
+        positive == fact.positive and (not when or when == story_time(fact.time))
+        for _, _, when, positive in events(fact, finding.judgment)
+    )
+
+
+def evidence_issue(opinion, visible):
+    if opinion.perspective != "text":
+        return None
+    finding = opinion.finding
+    for fact in opinion.facts:
+        if fact.channel != "objective" or finding.evidence[fact.source].chapter_id is None:
+            continue
+        counter, support = dated_evidence(fact, visible)
+        if counter:
+            if counter not in finding.counter:
+                finding.counter.append(counter)
+            return "本次核对的原文在同一时点记载了相反的动作，请对照引文和反例复核。"
+        if len(opinion.facts) == 1 and unsupported_assertion(finding, fact):
+            if not support:
+                return "所引原句未交代这一动作的主体、行为或对象，缺少可核实的依据。"
+            finding.checked_support = support
+            finding.reason = "原引文未写明这一动作，核验时另有同一时点的原文支持。"
+    return None
 
 
 def opposite_event(fact, sentence):
@@ -65,7 +174,7 @@ def local_counterexample(opinion, visible):
     if opinion.impact == "local" or opinion.extent != "local" or opinion.perspective != "text":
         return False
     for fact in opinion.facts:
-        if fact.channel != "objective":
+        if fact.channel != "objective" or DATED.fullmatch(story_time(fact.time)):
             continue
         source = opinion.finding.evidence[fact.source]
         if source.chapter_id is None:

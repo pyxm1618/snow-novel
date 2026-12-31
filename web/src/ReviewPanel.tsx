@@ -28,6 +28,7 @@ import {
 } from "./ReviewForm";
 import { archive, type Archive } from "./editions";
 import { Versions } from "./Versions";
+import { checkedExcerpt } from "./ReviewSources";
 import { Report } from "./Report";
 import {
   summarySchema,
@@ -144,7 +145,9 @@ export function ReviewPanel({
         item.condition,
         item.cost,
         item.priority_reason,
-        item.evidence[0]?.quote,
+        item.checked_support
+          ? "系统核验原文 · " + checkedExcerpt(item.checked_support)
+          : item.evidence[0]?.quote,
       ].join("").length > 210,
   );
   const [needsRoom, setNeedsRoom] = useState(false);

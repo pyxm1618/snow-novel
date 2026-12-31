@@ -408,6 +408,8 @@ async def test_anonymous_replay(manuscript, provider, wire, tmp_path):
                 with pytest.raises(RuntimeError):
                     blind.independent(plan, changed, arm, ticket, set())
         blind.save(tmp_path / (arm + ".json"), captured)
+    assert_corrupt_product_receipts_rejected(tmp_path, plan, ticket)
+    assert_linked_scores_reconciled(tmp_path, plan, ticket)
     assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 3}
     labels = blind.read(tmp_path / "singles.json")
     singles = [blind.read(tmp_path / (label + ".json")) for label in labels]
@@ -457,3 +459,217 @@ async def test_anonymous_replay(manuscript, provider, wire, tmp_path):
     assert all(p["winner"] == "uncertain" for p in result["pairs"])
     with pytest.raises(RuntimeError, match="changed"):
         blind.tally(tmp_path, seal, digest("wrong seal"))
+
+
+@pytest.mark.parametrize("primary", [0, 1, 3])
+async def test_anonymous_alternate_readings(manuscript, provider, wire, tmp_path, primary):
+    """Real product paths: no findings, detail + merged duplicate, extra reader + turning point."""
+    from benchmarks.review.stimuli import COUNTER, candidate
+
+    _, _, (book, texts, _) = manuscript
+    chapter = texts[0]
+    end = None
+    visible = bodies(chapter)
+    if primary == 3:
+        visible = (BAR, SOUND + HIDDEN[0][:2])
+        end = {"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(visible[-1])}
+    seal, plan, ticket = prepare(tmp_path, visible=visible)
+
+    def answer(schema, inputs, system):
+        if schema == "AtCut":
+            return {"known": "有人候在门边", "uncertain": "尚不知来意", "sources": []}
+        reply = stimulus(schema, inputs, system, False)
+        if schema == "Read" and primary == 3:
+            reply["turns"] = [COUNTER]
+        if schema == "Draft":
+            task = inputs["task"]
+            reply["inspections"] = [
+                {"item": item, "reason": "核对两段原文", "status": "checked"}
+                for item in task["inspection_items"]
+            ]
+            if not primary:
+                reply["candidates"] = []
+            elif primary == 1 and task["inspection_items"]:
+                reply["candidates"] *= 2
+            elif primary == 3 and not task["standards"]:
+                reply["candidates"] = [candidate(task, False, False)]
+        if schema == "Selection":
+            reply["first"] = [row["id"] for row in inputs["entries"]][:primary]
+        return reply
+
+    provider.answer = answer
+    start = time.monotonic()
+    report, trace, sent = await review(
+        book,
+        wire,
+        tmp_path,
+        f"alternate-{primary}",
+        mode="full",
+        scope="chapter",
+        context="target",
+        goal=plan.goal,
+        chapter_id=chapter["id"],
+        version=chapter["version"],
+        end=end,
+    )
+    capture = {
+        "source": plan.source,
+        "fresh": True,
+        "edition_sha256": plan.edition_sha256,
+        "plan": ticket["plan"],
+        "build": plan.current,
+        "report": report,
+        "elapsed_ms": round((time.monotonic() - start) * 1000),
+        "trace": trace,
+        "wire": sent,
+    }
+    assert len(report["front"]) == primary
+    blind.save(tmp_path / "current.json", capture)
+    if primary:
+        assert report["status"] == "complete"
+        blind.independent(plan, capture, "current", ticket, set())
+        assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 1, "untested": 2}
+        label = ticket["labels"]["current"]
+        packet = blind.read(tmp_path / (label + ".json"))
+        assert packet["text"].split("\n\n") == [
+            "\n".join(
+                row[k]
+                for k in ("judgment", "effect", "condition", "priority_reason", "cost", "quote")
+            )
+            for row in report["front"]
+        ]
+        if primary == 1:
+            assert any(d["status"] == "merged" for d in trace["decisions"])
+            assert any(d.get("where") == "detail" for d in trace["decisions"])
+            assert report["checks"]
+        else:
+            assert any(s["stage"] == "cut_reread" for s in trace["seals"])
+    else:
+        assert report["status"] == "partial"
+        assert blind.anonymize(tmp_path, seal) == {"failed": 1, "untested": 2}
+        assert blind.read(tmp_path / "singles.json") == []
+
+
+def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
+    """The paired values used by the legacy comparison may both be wrong."""
+    original = blind.read(folder / "current.json")
+
+    def check(mutated, expected):
+        with pytest.raises(RuntimeError, match=expected):
+            blind.independent(plan, mutated, "current", ticket, set())
+
+    for kind in ("decisions", "seals", "events", "dependencies"):
+        for duplicate in (False, True):
+            mutated = deepcopy(original)
+            items = mutated["trace"][kind]
+            if duplicate:
+                items.append(items[0])
+            else:
+                items.clear()
+            check(mutated, "Missing|Surplus|Inconsistent")
+
+    for stage, key, value in (
+        ("read", "status", "failed"),
+        ("read_sealed", "count", 0),
+        ("selected_cut", "offset", 0),
+        ("numbered", "ordinals", []),
+        ("checked", "checks", []),
+        ("submitted", "assessments", []),
+        ("submitted", "nominations", []),
+        ("submitted", "checked_hash", "wrong"),
+        ("priority", "placement", {}),
+        ("reconciled", "report_hash", "wrong"),
+    ):
+        mutated = deepcopy(original)
+        seal = next(s for s in mutated["trace"]["seals"] if s["stage"] == stage)
+        seal[key] = value
+        check(mutated, "Inconsistent seal")
+
+    mutated = deepcopy(original)
+    mutated["trace"]["seals"] = [s for s in mutated["trace"]["seals"] if s["stage"] == "read"]
+    check(mutated, "seal")
+    mutated = deepcopy(original)
+    mutated["trace"]["decisions"][0]["status"] = "withdrawn"
+    check(mutated, "decision")
+    mutated = deepcopy(original)
+    for section in ("report", "trace"):
+        mutated[section]["revision"] += 1
+    check(mutated, "edition")
+    mutated = deepcopy(original)
+    mutated["report"]["gaps"] = ["尚有一处未核"]
+    check(mutated, "complete")
+    mutated = deepcopy(original)
+    mutated["report"]["assessments"] = []
+    check(mutated, "public output")
+    mutated = deepcopy(original)
+    for report in [mutated["report"], mutated["trace"]["reports"][0]]:
+        report["first_screen"].pop()
+        report["front"].pop()
+    check(mutated, "published report")
+    mutated = deepcopy(original)
+    for report in [mutated["report"], mutated["trace"]["reports"][0]]:
+        report["front"][0]["effect"] = report["findings"][0]["effect"] = "另一种效果"
+    check(mutated, "published report")
+    mutated = deepcopy(original)
+    mutated["trace"]["reports"][0]["disputes"] = [
+        {"ids": original["report"]["first_screen"], "reason": "尚未解决"}
+    ]
+    check(mutated, "published report")
+
+    # Keep the call hashes consistent with the changed wire and all charges intact.
+    for stage in ("read", "draft", "check", "score", "priority"):
+        mutated = deepcopy(original)
+        i, call = next(
+            (i, c) for i, c in enumerate(mutated["trace"]["calls"]) if c["stage"] == stage
+        )
+        message = mutated["wire"][i]["reply"]["choices"][0]["message"]
+        answer = json.loads(message["content"])
+        if stage == "read":
+            answer["note"] = "另一份初读"
+        elif stage == "draft":
+            answer["candidates"].clear()
+        elif stage == "check":
+            answer["checks"][0]["verdict"] = "withdrawn"
+        elif stage == "score":
+            answer["assessments"][0]["score"] = 6
+        else:
+            answer["first"].pop()
+        message["content"] = json.dumps(answer, ensure_ascii=False)
+        call["answer_hash"] = digest(message["content"])
+        check(mutated, "Inconsistent seal")
+
+    mutated = deepcopy(original)
+    item = mutated["wire"][-1]
+    item["request"] = item["request"].replace(plan.goal, "异稿目标")
+    assert item != original["wire"][-1] and len(item["request"].encode()) == len(
+        original["wire"][-1]["request"].encode()
+    )
+    mutated["trace"]["calls"][-1]["input_hash"] = digest(item["request"].encode())
+    check(mutated, "Wire input")
+    mutated = deepcopy(original)
+    mutated["trace"]["calls"].pop()
+    mutated["wire"].pop()
+    check(mutated, "Missing product call")
+
+    used = set()
+    blind.independent(plan, original, "current", ticket, used)
+    check_replay = dict(original, build=plan.candidate)
+    with pytest.raises(RuntimeError, match="Reused run"):
+        blind.independent(plan, check_replay, "candidate", ticket, used)
+
+
+def assert_linked_scores_reconciled(folder, plan, ticket):
+    products = [arm for arm in ticket["labels"] if arm != "direct"]
+    old, recent = products
+    trial = folder / "changed-score"
+    trial.mkdir()
+    blind.save(trial / (old + ".json"), blind.read(folder / (old + ".json")))
+    changed = blind.read(folder / (recent + ".json"))
+    prior = changed["trace"]["dependencies"][-1]
+    assert prior["stage"] == "stability"
+    prior["scores"][0]["old"] += 1
+    blind.save(trial / (recent + ".json"), changed)
+    ledger, packets = blind.intake(trial, plan, ticket)
+    assert ledger[old]["status"] == "awaiting_review"
+    assert ledger[recent]["reason"] == "Inconsistent previous score"
+    assert [row["label"] for row in packets] == [ticket["labels"][old]]

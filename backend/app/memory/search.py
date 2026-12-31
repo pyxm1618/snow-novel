@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from .attribution import PERCEIVED
 from .boundaries import in_chapters, visible_pairs
 from .library import load, progress
-from .local import MENTION, MODAL, RECALL, RULE, SPEECH, anchor, names
+from .local import DAY, MENTION, MODAL, RECALL, RULE, SPEECH, anchor, day_number, names
 from .models import Observation
 from .projection import anchors, projection
 from .store import corrections, indexed_scope, manuscript, observations, scoped, window
@@ -425,32 +425,78 @@ async def text_hits(ctx, lib, query, *, question):
     return hits, seen
 
 
-def dated_hits(lib, query, question):
-    # Matching a day in one sentence does not authorize surrounding sentences,
-    # including other events written later in the very same paragraph.
-    hits = []
-    seen = set()
-    pattern = re.compile(re.escape(query.q.strip()), re.IGNORECASE)
-    for row in lib.rows:
-        if row.get("story_order") is None or row["story_order"] >= query.story_order:
+def dated_passages(rows, before):
+    # A person cue often covers the sentence that contains the narrower
+    # knowledge cue. Keep its original bounds but inherit the qualification.
+    paragraphs = defaultdict(list)
+    corrections = defaultdict(list)
+    for row in rows:
+        day = row.get("story_order")
+        if day is None or day >= before:
             continue
-        for witness in row["evidence"]:
-            key = (witness["chapter_id"], witness["paragraph_id"], witness["start"], witness["end"])
-            if key in seen:
-                continue
-            seen.add(key)
-            if not pattern.search(witness["quote"]) and not question:
-                continue
-            hits.append(
-                Hit(
-                    "已知故事时点",
-                    {**witness, "context": ""},
-                    10 + len(grams(witness["quote"]) & grams(query.q)),
-                    (len(hits), 0),
-                    (row["story_order"],),
-                )
+        for counter in row.get("counter", []):
+            corrections[counter["chapter_id"], counter["version"], counter["paragraph_id"]].append(
+                counter
             )
-    return hits, len(seen)
+        for witness in row["evidence"]:
+            key = witness["chapter_id"], witness["version"], witness["paragraph_id"], day
+            paragraphs[key].append((witness, row))
+    for (cid, version, pid, day), spans in paragraphs.items():
+        outer, related = None, []
+        for witness, row in sorted(spans, key=lambda pair: (pair[0]["start"], -pair[0]["end"])):
+            if any(
+                e["start"] <= witness["start"] and witness["end"] <= e["end"]
+                for e in corrections.get((cid, version, pid), ())
+            ):
+                continue
+            if outer is None or witness["end"] > outer["end"]:
+                if outer is not None:
+                    yield day, outer, related
+                outer, related = witness, []
+            related.append(row)
+        if outer is not None:
+            yield day, outer, related
+
+
+DATED_GAP = "有原句受到更正或限定，但反证日期无法核实，已暂时排除整组材料。请在全文中查证。"
+
+
+def dated_hits(lib, query, question, *, gaps=None):
+    hits = []
+    seen = 0
+    pattern = re.compile(re.escape(query.q.strip()), re.IGNORECASE)
+    terms = grams(query.q)
+    for day, witness, rows in dated_passages(lib.rows, query.story_order):
+        seen += 1
+        if not question and not pattern.search(witness["quote"]):
+            continue
+        counters = anchors(e for row in rows for e in row.get("counter", []))
+        # Reconciliation can rule out a claim using an undated correction.
+        # Its wording is not authorized by the date of the original claim.
+        visible = tuple(
+            {**e, "context": ""}
+            for e in counters
+            if len(stamps := list(DAY.finditer(e["quote"]))) == 1
+            and day_number(stamps[0][0]) == day
+        )
+        if len(visible) != len(counters):
+            if gaps is not None and DATED_GAP not in gaps:
+                gaps.append(DATED_GAP)
+            continue
+        uncertain = bool(counters) or any(row.get("state") == "uncertain" for row in rows)
+        kind = "后文已更正" if visible else "原文说法待核" if uncertain else "已知故事时点"
+        hits.append(
+            Hit(
+                kind,
+                {**witness, "context": ""},
+                10 + len(grams(witness["quote"]) & terms),
+                (len(hits), 0),
+                (day,),
+                state="uncertain" if uncertain else "",
+                counter=visible,
+            )
+        )
+    return hits, seen
 
 
 async def term_library(ctx, view, q):
@@ -494,6 +540,34 @@ async def reader_library(ctx, view, story_order):
     return await load(ctx, view, before_day=story_order)
 
 
+def question_corrections(lib, results, dated):
+    # Include general and contextual passages too. A model can cite any
+    # substring of a selected window, not just the word matching the query.
+    by_paragraph = defaultdict(list)
+    for row in lib.rows:
+        if row.get("counter"):
+            for original in row["evidence"]:
+                key = original["chapter_id"], original["paragraph_id"]
+                by_paragraph[key].append((original, row["counter"]))
+    for hit in results:
+        passage = hit["evidence"][0]
+        links = []
+        key = passage["chapter_id"], passage["paragraph_id"]
+        for original, counters in by_paragraph.get(key, ()):
+            start = max(original["start"], passage["start"])
+            end = min(original["end"], passage["end"])
+            if start >= end or original["version"] != passage["version"]:
+                continue
+            for counter in counters:
+                # The dated search already applied its stricter visibility
+                # check. Never reintroduce a withheld passage here.
+                if dated and dict(counter, context="") not in hit["counter"]:
+                    continue
+                links.append((start, end, counter))
+        if links:
+            hit["corrections"] = links
+
+
 async def lookup(ctx, query, *, question=False):
     if not query.q.strip():
         raise HTTPException(422, "请输入要查的词句或问题")
@@ -526,7 +600,7 @@ async def lookup(ctx, query, *, question=False):
         if not hits and not ambiguous:
             gaps.append("未定位经本人接收或相信的材料，不能据此断言不知情。")
     elif query.story_order is not None:
-        hits, seen = dated_hits(lib, query, question)
+        hits, seen = dated_hits(lib, query, question, gaps=gaps)
     else:
         hits, seen = await text_hits(ctx, lib, query, question=question)
         if question:
@@ -534,6 +608,8 @@ async def lookup(ctx, query, *, question=False):
     if query.story_order is not None:
         gaps.append("只计入明确早于所选故事日的材料。同日先后不明和未知日期已排除。")
     if question and not hits:
+        if DATED_GAP in gaps:
+            raise HTTPException(404, DATED_GAP)
         raise HTTPException(404, "该范围没有可查原句或可确认的本人获知记录，不能据此断言不知情")
     start = (query.page - 1) * PAGE_SIZE
     ordered = balanced(hits)
@@ -549,6 +625,8 @@ async def lookup(ctx, query, *, question=False):
     if not hits and not ambiguous:
         gaps.append("所选范围未查到词句，仍可能存在其他称呼或表述。")
     results = [h.display(lib) for h in page]
+    if question and not query.person_id:
+        question_corrections(lib, results, query.story_order is not None)
     if not question and not query.person_id and query.story_order is None:
         for record in results:
             term = record["summary"]

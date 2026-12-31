@@ -2,7 +2,6 @@ import { reviewMessages, ReviewGaps, ScoreReason } from "./reviewMessages";
 import { useEffect, useState } from "react";
 import {
   bookPath,
-  chapterName,
   errorText,
   localTime,
   type Catalog,
@@ -17,6 +16,7 @@ import {
   type Review,
   type ScoreChange,
 } from "./review";
+import { FindingSources, Quotes } from "./ReviewSources";
 import { Notice } from "./ui";
 import { profiles } from "./ReviewForm";
 import { FrozenRules } from "./StandardDetails";
@@ -217,16 +217,6 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
     run.status === "stale" ||
     run.revision !== catalog.revision ||
     run.memory_version !== catalog.memory_version;
-  function links(items: Evidence[]) {
-    return items.map((e, i) => (
-      <button key={i} className="quote" onClick={() => jump(e)}>
-        <small>
-          {chapterName(catalog, e.chapter_id)} · 版 {e.version} ↗
-        </small>
-        <span>{e.quote}</span>
-      </button>
-    ));
-  }
   return (
     <section className="editions">
       <div className="spread">
@@ -269,7 +259,11 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
           </small>
           <h3>{current.simulation.impression}</h3>
           <p>{current.simulation.question}</p>
-          {links(current.simulation.evidence)}
+          <Quotes
+            catalog={catalog}
+            jump={jump}
+            items={current.simulation.evidence}
+          />
           <p>{current.simulation.comparison}</p>
         </article>
       )}
@@ -304,7 +298,7 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
         <article>
           <h3>{verdicts[v.decision]}</h3>
           <p>{v.reason}</p>
-          {links(v.evidence)}
+          <Quotes catalog={catalog} jump={jump} items={v.evidence} />
           {v.common && <p>共识　{v.common}</p>}
           {v.difference && <p>分歧　{v.difference}</p>}
           <small>{v.independence}</small>
@@ -337,13 +331,7 @@ export function Versions({ history, catalog, jump, load, select }: Props) {
           {item.condition && <p>条件　{item.condition}</p>}
           {item.priority_reason && <p>优先　{item.priority_reason}</p>}
           {item.cost && <p>取舍　{item.cost}</p>}
-          {links(item.evidence)}
-          {item.counter.length > 0 && (
-            <>
-              <h4>反证</h4>
-              {links(item.counter)}
-            </>
-          )}
+          <FindingSources item={item} catalog={catalog} jump={jump} />
           <p>{item.alternative}</p>
           <p>{item.direction}</p>
           <small>{item.reason}</small>

@@ -293,3 +293,56 @@ def test_recheck_legacy_admission_even_with_matching_capture_digest(tmp_path):
     with pytest.raises(RuntimeError, match="Receipt or usage changed"):
         blind.tally(tmp_path, seal, "unused")
     assert not (tmp_path / "results.json").exists()
+
+
+@pytest.mark.parametrize(
+    "wrong", ["0.000_3", "0.0003 ", "0.000３", "sNaN", "Infinity", "-0", "0.0003_"]
+)
+def test_non_numeric_cost_rejected_before_blinding(tmp_path, wrong):
+    seal, plan, ticket = prepare(tmp_path)
+    capture = direct(plan, ticket)
+    capture["calls"][0]["cost_upper_cny"] = wrong
+    blind.save(tmp_path / "direct.json", capture)
+    assert blind.anonymize(tmp_path, seal) == {"excluded": 1, "untested": 2}
+
+
+@pytest.mark.parametrize("damage", ["assignment", "excluded", "packet", "ledger", "order"])
+def test_readbacks_check_all_recordings_and_packets(tmp_path, damage):
+    seal, plan, ticket = prepare(tmp_path)
+    blind.save(tmp_path / "direct.json", direct(plan, ticket))
+    blind.save(tmp_path / "current.json", {"bad": 1})
+    assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 1, "excluded": 1, "untested": 1}
+    blind.save(tmp_path / "firsts.json", {"author": "writer", "impressions": []})
+    first_seal = blind.firsts(tmp_path, seal)
+    name = {
+        "assignment": "assignment",
+        "excluded": "current",
+        "packet": ticket["labels"]["direct"],
+        "ledger": "ledger",
+        "order": "singles",
+    }[damage]
+    path = tmp_path / (name + ".json")
+    value = blind.read(path)
+    if damage == "assignment":
+        value["order"].reverse()
+    elif damage == "excluded":
+        value["bad"] += 1
+    elif damage == "packet":
+        value["text"] = "不同的判断"
+    elif damage == "ledger":
+        value["direct"]["usage"]["calls"] += 1
+    else:
+        value *= 2
+    path.write_text(json.dumps(value))
+    for stage, args in [(blind.firsts, ()), (blind.tally, (first_seal,))]:
+        with pytest.raises(RuntimeError, match="assignment|changed|Unexpected packet"):
+            stage(tmp_path, seal, *args)
+    assert not (tmp_path / "results.json").exists()
+
+
+def test_intake_requires_the_frozen_plan_even_for_relaxed_limits(tmp_path):
+    _, plan, ticket = prepare(tmp_path)
+    blind.save(tmp_path / "direct.json", direct(plan, ticket))
+    plan.max_micro_cny += 1
+    with pytest.raises(RuntimeError, match="Changed plan"):
+        blind.intake(tmp_path, plan, ticket)

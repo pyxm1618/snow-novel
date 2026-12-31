@@ -28,29 +28,15 @@ import { VerdictScores, SettingsSummary, Checks } from "./Versions";
 import { Grant, grant, profiles } from "./ReviewForm";
 import { Notice, useTask } from "./ui";
 
-interface Context {
-  catalog: Catalog;
-  jump: (e: Evidence) => void;
-}
-export function Quotes({
-  catalog,
-  jump,
-  items,
-}: { items: Evidence[] } & Context) {
-  return (
-    <>
-      {items.map((e, i) => (
-        <button key={i} className="quote" onClick={() => jump(e)}>
-          <small>
-            {chapterName(catalog, e.chapter_id)} · 版 {e.version} ↗
-          </small>
-          <span>{e.quote}</span>
-        </button>
-      ))}
-    </>
-  );
-}
-interface Props extends Context {
+import {
+  checkedExcerpt,
+  FindingSources,
+  Quotes,
+  type SourceProps,
+} from "./ReviewSources";
+export { Quotes } from "./ReviewSources";
+
+interface Props extends SourceProps {
   review: Review;
   send: Send;
   load: (id: string) => void;
@@ -70,10 +56,12 @@ function Critique({
   const summary = top && props.review.front?.find((f) => f.id === item.id);
   const text = summary || item;
   const source =
+    item.checked_support ||
     (summary && item.evidence.find((e) => e.quote.includes(summary.quote))) ||
     item.evidence[0];
-  const quote =
-    summary && source?.quote.includes(summary.quote)
+  const quote = item.checked_support
+    ? checkedExcerpt(item.checked_support)
+    : summary && source?.quote.includes(summary.quote)
       ? summary.quote
       : source?.quote;
 
@@ -119,6 +107,7 @@ function Critique({
       {source && (
         <div className="spread citation">
           <small>
+            {item.checked_support && <strong>系统核验原文 · </strong>}
             {chapterName(props.catalog, source.chapter_id)} · 版{" "}
             {source.version}　{quote}
           </small>
@@ -148,13 +137,7 @@ function Critique({
               <p>{item.cost}</p>
             </div>
           )}
-        <Quotes {...props} items={item.evidence} />
-        {item.counter.length > 0 && (
-          <>
-            <h4>反证</h4>
-            <Quotes {...props} items={item.counter} />
-          </>
-        )}
+        <FindingSources item={item} catalog={props.catalog} jump={props.jump} />
         {item.alternative && <p>另一种解读　{item.alternative}</p>}
         {approved && item.direction && <p>{item.direction}</p>}
         <small>

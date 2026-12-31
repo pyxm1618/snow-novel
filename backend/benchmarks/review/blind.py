@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import secrets
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from app.editorial.gateway import Response, strict_object
 from app.editorial.policy import digest
 from benchmarks.exercise import check_quotes, require
+from benchmarks.review.replay import same, verify_previous, verify_product
 from benchmarks.review.trace import blind_reads, check_original, exchanges
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -66,6 +68,26 @@ def save(path, value):
         json.dump(value, out, indent=2, ensure_ascii=False)
 
 
+def assignment(plan, ticket):
+    return {
+        "order": list(ticket["labels"]),
+        "plan": plan.model_dump(),
+        "plan_sha256": ticket["plan"],
+        "direct_messages": direct_messages(plan),
+    }
+
+
+def money(value):
+    # Decimal accepts underscores, whitespace and non-ASCII digits as valid money.
+    require(
+        isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?", value),
+        "Invalid monetary value",
+    )
+    number = Decimal(value)
+    require(number.is_finite() and number > 0, "Missing unit price or cost")
+    return number
+
+
 def freeze(folder):
     plan = Plan.model_validate(read(folder / "plan.json"))
     rubric = Rubric.model_validate(read(folder / "rubric.json"))
@@ -76,7 +98,7 @@ def freeze(folder):
         "Need two builds and a visible manuscript",
     )
     for price in (plan.input_cny_per_million, plan.output_cny_per_million):
-        require(Decimal(price).is_finite() and Decimal(price) > 0, "Missing unit price")
+        money(price)
     order = list(ARMS)
     secrets.SystemRandom().shuffle(order)
     ticket = {
@@ -86,15 +108,7 @@ def freeze(folder):
         "labels": {k: secrets.token_hex(12) for k in order},
     }
     save(folder / "private.json", ticket)
-    save(
-        folder / "assignment.json",
-        {
-            "order": order,
-            "plan": plan.model_dump(),
-            "plan_sha256": ticket["plan"],
-            "direct_messages": direct_messages(plan),
-        },
-    )
+    save(folder / "assignment.json", assignment(plan, ticket))
     return digest(ticket)
 
 
@@ -121,7 +135,17 @@ def load_assignment(folder, seal):
         and ticket["rubric"] == digest(rubric.model_dump()),
         "Assignment changed after freeze",
     )
+    same(read(folder / "assignment.json"), assignment(plan, ticket), "frozen assignment")
     return plan, ticket, rubric.editor
+
+
+def visible_quote(row, finding):
+    """Match the author's short quote, omitting identifying navigation metadata."""
+    if not (support := finding.get("checked_support")):
+        return row["quote"]
+    quote = support["quote"]
+    excerpt = quote[:42] + "…" if len(quote) > 42 else quote
+    return "系统核验原文 · " + excerpt
 
 
 def product_text(plan, capture):
@@ -155,26 +179,10 @@ def product_text(plan, capture):
             for t, v in zip(trace["target"], plan.visible, strict=True)
         ],
     }
+    verify_product(plan, capture, chapter)
     blind_reads(chapter, report, trace, capture["wire"], [], ["literary", "commercial", "free"])
     drafts = {}
-    for call, inputs, answer in exchanges(report, trace, capture["wire"]):
-        if task := inputs.get("task"):
-            require(
-                task["intention"] == plan.goal
-                and not any(
-                    task.get(k)
-                    for k in (
-                        "genre",
-                        "platform",
-                        "audience",
-                        "author_character_notes",
-                        "plan_only",
-                        "book_criteria",
-                        "author_requests_to_verify",
-                    )
-                ),
-                "Additional private context",
-            )
+    for call, _, answer in exchanges(report, trace, capture["wire"]):
         if call["stage"] == "draft":
             for n, item in enumerate(answer["candidates"], 1):
                 drafts[f"{call['route']}.{call['id']}.{n}"] = item
@@ -192,7 +200,9 @@ def product_text(plan, capture):
             and all(row[k] == source[k] for k in keys),
             "Unverified or changed front",
         )
-        lines.append("\n".join(row[k] for k in (*keys, "quote")))
+        fields = [row[k] for k in keys]
+        fields.append(visible_quote(row, source))
+        lines.append("\n".join(fields))
     require(lines, "Empty report")
     return "\n\n".join(lines)
 
@@ -232,10 +242,7 @@ def check_timing(plan, capture, calls, assigned, now, product):
 
 def check_price(value, expected):
     require(
-        isinstance(value, str)
-        and expected > 0
-        and Decimal(value).is_finite()
-        and Decimal(value) == expected,
+        money(value) == expected,
         "Different price or missing cost",
     )
 
@@ -277,8 +284,8 @@ def metering(plan, item, req, call, product):
                 type(call[key]) is type(expected) and call[key] == expected,
                 "Call usage differs from wire",
             )
-    in_rate = Decimal(plan.input_cny_per_million)
-    out_rate = Decimal(plan.output_cny_per_million)
+    in_rate = money(plan.input_cny_per_million)
+    out_rate = money(plan.output_cny_per_million)
     amount = (inputs * in_rate + outputs * out_rate) / 1_000_000
     check_price(call["cost_upper_cny"], amount)
     if product or "input_lower" in call:
@@ -307,13 +314,33 @@ def independent(plan, capture, arm, ticket, used):
     total = 0
     cost = Decimal(0)
     wire = capture["wire"]
+    common = {"source", "edition_sha256", "plan", "fresh", "elapsed_ms", "wire"}
+    require(
+        set(capture) == common | ({"report", "trace", "build"} if product else {"calls"})
+        and isinstance(wire, list)
+        and all(
+            isinstance(item, dict)
+            and set(item) == {"request", "reply"}
+            and isinstance(item["request"], str)
+            and isinstance(item["reply"]["choices"], list)
+            and len(item["reply"]["choices"]) == 1
+            and isinstance(item["reply"]["choices"][0], dict)
+            and set(item["reply"]["choices"][0]["message"]) == {"role", "content"}
+            for item in wire
+        ),
+        "Unexpected capture fields",
+    )
     if arm == "direct":
         require(len(wire) == 1, "Open reading needs one independent response")
         (call,) = capture["calls"]
         calls = [call]
         request = json.loads(wire[0]["request"], object_pairs_hook=strict_object)
         require(
-            request["messages"] == direct_messages(plan), "Direct input differs from assignment"
+            request["messages"] == direct_messages(plan)
+            and (
+                "response_format" not in request or request["response_format"] == {"type": "text"}
+            ),
+            "Direct input differs from assignment",
         )
         text = wire[0]["reply"]["choices"][0]["message"]["content"]
     else:
@@ -322,6 +349,9 @@ def independent(plan, capture, arm, ticket, used):
         run_id = capture["report"]["run_id"]
         require(isinstance(run_id, str) and run_id.strip() and run_id not in used, "Reused run")
         used.add(run_id)
+        operation = capture["report"]["request"]["operation_id"]
+        require(operation not in used, "Reused operation")
+        used.add(operation)
     require(
         isinstance(text, str) and text.strip() and len(text) <= plan.max_chars,
         "Outside reading budget",
@@ -370,7 +400,10 @@ def independent(plan, capture, arm, ticket, used):
                 and req.get("reasoning_effort") == "high"
                 and "temperature" not in req
                 if plan.thinking
-                else req.get("thinking") == {"type": "disabled"} and req.get("temperature") == 0
+                else req.get("thinking") == {"type": "disabled"}
+                and type(req.get("temperature")) in (int, float)
+                and req["temperature"] == 0
+                and "reasoning_effort" not in req
             ),
             "Different sampling or session settings",
         )
@@ -404,7 +437,14 @@ def independent(plan, capture, arm, ticket, used):
 
 
 def intake(folder, plan, ticket):
+    require(
+        digest(plan.model_dump()) == ticket["plan"]
+        and set(ticket["labels"]) == set(ARMS)
+        and len(set(ticket["labels"].values())) == len(ARMS),
+        "Changed plan or duplicate assignment",
+    )
     used = set()
+    products = {}
     ledger = {}
     packets = []
     for arm in ARMS:
@@ -413,8 +453,10 @@ def intake(folder, plan, ticket):
             ledger[arm] = {"status": "untested"}
             continue
         try:
-            capture = read(file)
+            raw = file.read_bytes()
+            capture = json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object)
             require(isinstance(capture, dict), "Invalid recording")
+            fingerprint = digest(capture)
             if capture.get("status") in {"failed", "blocked"}:
                 require(
                     set(capture) == {"status", "reason"}
@@ -422,24 +464,34 @@ def intake(folder, plan, ticket):
                     and capture["reason"].strip(),
                     "Failure requires evidence",
                 )
-                ledger[arm] = {**capture, "capture": digest(capture)}
+                ledger[arm] = {**capture, "capture": fingerprint}
                 continue
             if arm != "direct" and capture["report"]["status"] != "complete":
                 ledger[arm] = {
                     "status": "failed",
                     "reason": "Incomplete report",
-                    "capture": digest(capture),
+                    "capture": fingerprint,
                 }
                 continue
             trial_ids = used.copy()
             text, usage = independent(plan, capture, arm, ticket, trial_ids)
             used = trial_ids
+            if arm != "direct":
+                products[arm] = capture
         except RuntimeError as exc:
-            ledger[arm] = {"status": "excluded", "reason": str(exc)}
+            ledger[arm] = {"status": "excluded", "reason": str(exc), "recording": digest(raw)}
             continue
-        except (ValueError, TypeError, IndexError, KeyError, ArithmeticError) as exc:
+        except (
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            ArithmeticError,
+            RecursionError,
+        ) as exc:
             ledger[arm] = {
                 "status": "excluded",
+                "recording": digest(raw),
                 "reason": f"Malformed recording ({type(exc).__name__})",
             }
             continue
@@ -450,8 +502,16 @@ def intake(folder, plan, ticket):
             "label": label,
             "usage": usage,
             "packet": digest(packets[-1]),
-            "capture": digest(capture),
+            "capture": fingerprint,
         }
+    for arm, other in (("current", "candidate"), ("candidate", "current")):
+        if arm in products and other in products:
+            try:
+                verify_previous(products[arm], products[other])
+            except RuntimeError as exc:
+                row = ledger[arm]
+                packets = [p for p in packets if p["label"] != row["label"]]
+                ledger[arm] = {"status": "excluded", "reason": str(exc), "capture": row["capture"]}
     require(set(ledger) == set(ARMS), "Unreconciled assignments")
     return ledger, packets
 
@@ -459,7 +519,9 @@ def intake(folder, plan, ticket):
 def anonymize(folder, seal):
     plan, ticket, _ = load_assignment(folder, seal)
     ledger, packets = intake(folder, plan, ticket)
-    secrets.SystemRandom().shuffle(packets)
+    # Freeze generated random labels before seeing the reports. Their independent
+    # order can then be checked again without trusting a mutable singles list.
+    packets.sort(key=lambda p: p["label"])
     save(folder / "ledger.json", ledger)
     save(folder / "singles.json", [p["label"] for p in packets])
     for packet in packets:
@@ -507,7 +569,7 @@ def verify_packets(folder, plan, ticket):
     verified, _ = intake(folder, plan, ticket)
     require(digest(ledger) == digest(verified), "Receipt or usage changed after intake")
     singles = read(folder / "singles.json")
-    require(set(ledger) == set(ARMS) and len(set(singles)) == len(singles), "Corrupt ledger")
+    require(set(ledger) == set(ARMS), "Corrupt ledger")
     expected = set()
     for arm, row in ledger.items():
         if row["status"] == "awaiting_review":
@@ -519,7 +581,7 @@ def verify_packets(folder, plan, ticket):
                 and digest(read(folder / (arm + ".json"))) == row["capture"],
                 "Report, capture or label changed",
             )
-    require(set(singles) == expected, "Unexpected packet")
+    require(singles == sorted(expected), "Unexpected packet or reading order")
     return ledger, expected
 
 
@@ -529,8 +591,8 @@ def firsts(folder, seal):
     form = Firsts.model_validate(read(folder / "firsts.json"))
     labels = [row.label for row in form.impressions]
     require(
-        form.author != editor and set(labels) <= packets and len(set(labels)) == len(labels),
-        "Missing independence or duplicate/foreign label",
+        form.author != editor and set(labels) <= packets and labels == sorted(set(labels)),
+        "Missing independence or duplicate/foreign/out-of-order label",
     )
     pairs = []
     for i, left in enumerate(labels):

@@ -125,6 +125,7 @@ const finding = z.object({
   cost: str,
   priority_reason: str,
   evidence,
+  checked_support: evidenceSchema.optional(),
   counter: evidence,
   status: z.enum(["verified", "pending", "withdrawn", "failed"]),
   reason: str,

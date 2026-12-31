@@ -1,4 +1,4 @@
-"""Conservative checks on an explicit action at the cited location."""
+"""Conservative checks on explicit actions in the visible manuscript."""
 
 import re
 
@@ -25,7 +25,13 @@ CLOCK = {
     "当下": "此刻",
 }
 CLOCK_WORD = re.compile("|".join(sorted(CLOCK, key=len, reverse=True)))
-DAY = r"(?:前一日|前一天|次日|翌日|当日|当天|[昨今明前后][日天晚夜早]|第[一二三四五六七八九十两\d]+[日天]|[一二三四五六七八九十\d]+月[初一二三四五六七八九十\d]+日?)"
+DATE = r"(?:第[一二三四五六七八九十两\d]+[日天]|[一二三四五六七八九十\d]+月[初一二三四五六七八九十\d]+日?)"
+DAY = rf"(?:前一日|前一天|次日|翌日|当日|当天|[昨今明前后][日天晚夜早]|{DATE})"
+DATED = re.compile(
+    rf"(?:{DATE}|初[一二三四五六七八九十]|[一二三四五六七八九十\d]+日)"
+    r"(?:正午|午夜|黎明|天亮|早晨|清晨|中午|上午|午后|下午|傍晚|黄昏|夜里|深夜|夜半|"
+    r"[子丑寅卯辰巳午未申酉戌亥]时|[一二三四五六七八九十两\d]+[点时])?"
+)
 MOMENT = re.compile(
     rf"(?:{DAY})?(?:{'|'.join(CLOCK.values())}|早晨|清晨|中午|上午|午后|下午|傍晚|黄昏|"
     rf"夜里|深夜|夜半|当时|[子丑寅卯辰巳午未申酉戌亥]时|[一二三四五六七八九十两\d]+[点时])|{DAY}"
@@ -42,12 +48,29 @@ def story_time(label):
     return CLOCK_WORD.sub(lambda m: CLOCK[m[0]], compact(label))
 
 
-def action_pattern(fact):
+def action_pattern(fact, *, dated=False):
     subject, verb, obj = (
         re.escape(compact(v)) for v in (fact.subject, fact.predicate, fact.object)
     )
+    modifier, denial = MODIFIER, DENIAL
+    if dated:
+        # Across passages neither "now" nor an hour without its day identifies an event.
+        when = story_time(fact.time)
+        if not DATED.fullmatch(when):
+            return None
+        # Only normalize time labels. A clock word may also occur in a person's name.
+        labels = [when] + [
+            when.removesuffix(value) + key for key, value in CLOCK.items() if when.endswith(value)
+        ]
+        label = "(?:" + "|".join(map(re.escape, labels)) + ")"
+        actor = rf"(?:{label},?{subject}|{subject}{label})"
+        # "曾", "又", "还没有" can describe a different occurrence or an earlier state.
+        modifier = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|已)*+"
+        denial = r"(?:并|根本)?(?:没有|没|未曾|未|不曾)"
+    else:
+        actor = rf"{subject}(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern})?"
     return re.compile(
-        rf"{subject}(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern})?{MODIFIER}(?:(?P<negative>{DENIAL}){MODIFIER})?{verb}(?:了|过|着)?{obj}"
+        rf"{actor}{modifier}(?:(?P<negative>{denial}){modifier})?{verb}(?:了|过|着)?{obj}"
     )
 
 

@@ -1,5 +1,6 @@
 """A single authorized question, on one version, using only frozen original passages."""
 
+from itertools import groupby
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -14,6 +15,7 @@ from app.platform import ExternalUncertain, Job, Stale, chapter, enqueue
 from app.schemas import Title
 
 from .contracts import Search
+from .projection import anchors
 from .search import lookup
 from .store import add_entry, entry, identity, versions
 
@@ -36,6 +38,40 @@ class Answer(Contract):
 SYSTEM = INSTRUCTION + "\n" + packed(Answer.model_json_schema()).decode()
 
 
+def coordinates(evidence):
+    return {key: evidence[key] for key in ("chapter_id", "version", "paragraph_id", "start", "end")}
+
+
+def frozen_passages(results, order):
+    # A full-text search may also rank the correction as its own hit.
+    # Keep one copy with the statement so a tight window cannot split them.
+    paired = [coordinates(c) for r in results for _, _, c in r.get("corrections", [])]
+    selections = []
+    links = []
+    for idx, row in enumerate(results):
+        original = row["evidence"][0]
+        corrections = row.get("corrections", [])
+        if not corrections and coordinates(original) in paired:
+            continue
+        passages = [original]
+        for start, end, correction in corrections:
+            claim = dict(coordinates(original), start=start, end=end)
+            links.append((claim, coordinates(correction)))
+            if not contains(original, correction):
+                passages.append(correction)
+        for evidence in anchors(passages):
+            selections.append(
+                {
+                    **coordinates(evidence),
+                    "priority": idx,
+                    "state": row.get("state"),
+                    "channel": row.get("channel"),
+                    "chapter_order": order[evidence["chapter_id"]],
+                }
+            )
+    return selections, links
+
+
 async def submit(ctx, body):
     if not body.question.strip():
         raise HTTPException(422, "请填写要查证的问题")
@@ -54,23 +90,7 @@ async def submit(ctx, body):
         story_order=body.story_order,
     )
     result = await lookup(ctx, query, question=True)
-    order = result["order"]
-    selections = []
-    for idx, row in enumerate(result["results"]):
-        evidence = row["evidence"][0]
-        selections.append(
-            {
-                "priority": idx,
-                "chapter_id": evidence["chapter_id"],
-                "version": evidence["version"],
-                "paragraph_id": evidence["paragraph_id"],
-                "start": evidence["start"],
-                "end": evidence["end"],
-                "state": row.get("state"),
-                "channel": row.get("channel"),
-                "chapter_order": order[evidence["chapter_id"]],
-            }
-        )
+    selections, links = frozen_passages(result["results"], result["order"])
     job = await enqueue(ctx, "memory.ask", {}, str(body.operation_id))
     add_entry(
         ctx,
@@ -80,6 +100,7 @@ async def submit(ctx, body):
             "request": body.model_dump(mode="json"),
             "policy": settings_ref(permit, rate),
             "selections": selections,
+            "corrections": links,
             "gaps": result["gaps"],
         },
     )
@@ -115,13 +136,21 @@ def package(question, rows, rate):
     budget = rate.input_limit - len(SYSTEM.encode()) - len(packed(request["question"])) - 1200
     chosen = []
     gaps = question["gaps"].copy()
-    for selection, order, text in rows:
-        source = {"text": text, "start": selection["start"]}
-        if role:
-            source.update(state=selection["state"], channel=selection["channel"])
-        size = len(packed(source)) * 2 + 40
+    # A claim and its corrections share a priority. Select the whole
+    # group before sorting into reading order, even at the budget boundary.
+    for _, group in groupby(rows, key=lambda item: item[0]["priority"]):
+        passages = []
+        size = 0
+        for selection, order, text in group:
+            source = {"text": text, "start": selection["start"]}
+            if role:
+                source.update(state=selection["state"], channel=selection["channel"])
+            elif request.get("story_order") is not None and selection["state"]:
+                source["state"] = selection["state"]
+            size += len(packed(source)) * 2 + 40
+            passages.append((selection, order, source))
         if size <= budget:
-            chosen.append((selection, order, source))
+            chosen.extend(passages)
             budget -= size
     if not chosen:
         raise ModelBlocked("本次预算或模型窗口不足以容纳可核原句")
@@ -156,7 +185,44 @@ def package(question, rows, rate):
     )
 
 
-def bind(job, response, visible, gaps):
+def same_paragraph(a, b):
+    return all(a[k] == b[k] for k in ("chapter_id", "version", "paragraph_id"))
+
+
+def contains(a, b):
+    return same_paragraph(a, b) and a["start"] <= b["start"] and a["end"] >= b["end"]
+
+
+def overlaps(a, b):
+    return same_paragraph(a, b) and a["start"] < b["end"] and b["start"] < a["end"]
+
+
+def excerpt(bounds, visible):
+    for span in visible:
+        if (span.chapter_id, span.version, span.paragraph_id) == (
+            bounds["chapter_id"],
+            bounds["version"],
+            bounds["paragraph_id"],
+        ) and span.start <= bounds["start"] < bounds["end"] <= span.end:
+            quote = span.text[bounds["start"] - span.start : bounds["end"] - span.start]
+            return dict(bounds, quote=quote, context="")
+    raise ModelFailure("无法在本次可见材料中同时定位原文和更正。")
+
+
+def missing_corrections(links, positive, counter):
+    for claim, correction in links:
+        if any(contains(e, correction) for e in counter):
+            continue
+        # A quotation from inside the correction can itself repeat the
+        # disputed claim while omitting the verdict.
+        if any(
+            overlaps(e, claim) or (overlaps(e, correction) and not contains(e, correction))
+            for e in positive
+        ):
+            yield claim, correction
+
+
+def bind(job, response, visible, gaps, links):
     reply = Answer.model_validate(response)
     try:
         positive = [citation(e, visible).model_dump(mode="json") for e in reply.evidence]
@@ -165,9 +231,16 @@ def bind(job, response, visible, gaps):
         raise ModelFailure("模型所引原句与可见范围不符") from None
     if any(item in positive for item in counter):
         raise ModelFailure("正反两方引文指向同一位置，需重核")
-    gaps = list(dict.fromkeys(gaps + reply.gaps))
+    if missing := list(missing_corrections(links, positive, counter)):
+        positive = anchors(excerpt(claim, visible) for claim, _ in missing)
+        counter = anchors(excerpt(change, visible) for _, change in missing)
+        answer = "原文中有更正或反证，不能单凭所引说法确认这件事。请对照下方引文。"
+        gaps = [*gaps, "模型答复未完整列出关联反证，仅展示可核对的原文和更正。"]
+    else:
+        answer = reply.answer
+        gaps = list(dict.fromkeys(gaps + reply.gaps))
     return {
-        "answer": reply.answer,
+        "answer": answer,
         "gaps": gaps,
         "status": "partial" if gaps else "complete",
         "results": [
@@ -214,7 +287,7 @@ async def answer(job):
             response_schema=Answer,
             stage="answer",
         )
-        result = bind(job, response, visible, gaps)
+        result = bind(job, response, visible, gaps, question.get("corrections", []))
     except (ExternalUncertain, ModelBlocked, ModelFailure) as exc:
         if isinstance(exc, ExternalUncertain):
             status, reason = "uncertain", "模型费用待核，请勿重复发送"

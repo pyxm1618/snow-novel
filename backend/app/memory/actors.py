@@ -11,11 +11,19 @@ IDENTITY = r"本名|又名|原名|别名|绰号|化名|就是"
 MODIFIER = re.compile(
     r"曾|又|已|才|也|仍|却|还|终于|从未|没有|不再|并不|并未|不曾|未曾|不|没|未|亲自|亲耳|亲眼|当面|忽然|故意|悄悄"
 )
+DISPATCH = r"发出|寄出|派人传|送出"
+MESSAGE = re.compile(
+    r"(?:了|过)?(?:给[\u3400-\u9fff]{2,4})?(?:这|那)?(?:[一二三四五六七八九十两几0-9]+)?"
+    r"(?:封|条|份|则|道|张|个|枚|件)?(?:加急|紧急|秘密|匿名|求救|求援|告急|撤退|约定的)?"
+    r"(?:短信|密信|书信|家信|回信|急信|信件|信函|信笺|信号|信(?!物|任)|书函|请柬|请帖|邀请函|"
+    r"电报|密电|邮件|消息|口信|通知|警报|情报|暗号|命令|军令|密令|纸条|字条|便条|文书|话)"
+)
 PERSON = re.compile(
     LEAD
     + rf"(?P<name>{NAME})(?=(?:(?P<access>(?:{TRANSITION})?(?:{VISIBILITY}))(?!(?:{IDENTITY})))?(?:{MODIFIER.pattern})*+"
     r"(?:猜想|猜测|推测|决定|定计|下令|拍板|负责|执行|出手|选择|提出|拒绝|答应|喊|说|宣布|告诉|听|看见|看到|目睹|瞥见|看着|相信|深信|确信|误信|误以为|知道|得知|认出|发现|问|答道|低声|递|端|接过|拉住|跑|走|站|坐|转身|回到|写信|读|收到|收信|撒谎|谎称|骗称|声称|假称|宣称|自称|以为|信任|怀疑|提防|欺骗|摇头|点头|解释|回忆|想起|对|向|把|将|从|拿|取|笑|哭|推|敲|想要|发誓|立誓|打算|望|抬|叫|"
-    rf"{IDENTITY}))"
+    rf"(?:(?<=[已曾])经|早已|刚刚|刚|就|便|想|要|欲|准备|计划|可能|否认|称已|称)?"
+    rf"(?P<send>{DISPATCH})|{IDENTITY}))"
 )
 SKIP = re.compile(
     r"^(?:前|上)一?(?:章|回)(?:中|里|末)?所?$"
@@ -36,7 +44,7 @@ NON_SUBJECT = re.compile(
     r"|(?:隔|沿|顺|趁|朝|向|对|冲)着.+|替.{2,3}"
     r"|(?:抬|举|伸|挥)(?:起)?手(?:指)?|(?:被|叫|让).+[卷带吹冲拖抢赶送拉]"
     r"|(?:特意|专门|故意|反而|反倒|倒是|连忙|赶紧|立刻|随即|渐渐|慢慢|缓缓|默默|轻轻|偷偷)"
-    r"|(?:信差|邮差|侍者|伙计|店员|侍卫|门卫|仆人|丫鬟|小厮|师父|师傅|母亲|父亲)"
+    r"|(?:信中|信里|信上|信件中|信纸上|信差|邮差|侍者|伙计|店员|侍卫|门卫|仆人|丫鬟|小厮|师父|师傅|母亲|父亲)"
 )
 INTRODUCED = re.compile(
     rf"(?:另有|还有|又有)一(?:位|名)(?:名叫|叫作?|名为)?({NAME})(?=[，,](?:是|乃|为))"
@@ -95,9 +103,36 @@ def plausible_actor(label):
     )
 
 
+# In a locative inversion the participant follows the verb. A directional
+# suffix alone is not evidence against a name or an established alias.
+LOCATIVE = re.compile(r"(?:[前后旁边上下里外内间中侧口处端畔角]|附近|对面)$")
+POSTPOSED = re.compile(
+    r"(?:(?:还|又|正|已|仍|竟|却|忽然|突然|静静地|悄悄地)*"
+    r"(?:站着|坐着|站了|坐了|走(?:进|出|过|上|下)?来(?:了)?))"
+    r"(?:[一二三四五六七八九十两几数0-9]+(?:个|位|名|人|群|队|对|排)|"
+    r"有人|众人|[男女]人|老人|少年|少女|孩子|侍卫|守卫|客人|士兵)"
+)
+
+
 def actor_span(match):
     """Only a relation at this exact occurrence can refine the generic actor cue."""
     text = match.string
+    if LOCATIVE.search(match["name"]) and POSTPOSED.match(text, match.end("name")):
+        return None
+    if match["send"]:
+        # Sending and emitting a sound share a verb. Only a message and a
+        # plausible named sender justify introducing a new person here.
+        label = match["name"]
+        if not (
+            PERSONAL_NAME.fullmatch(label)
+            and not NON_PERSONAL.search(label)
+            and not re.search(
+                r"[与和让请叫被替想称拟未没不正已将要才又也向给会能]",
+                label[1:],
+            )
+            and MESSAGE.match(text, match.end("send"))
+        ):
+            return None
     relation = RELATION.match(text, match.start())
     name = match["name"]
     if relation and relation.start(1) == match.start("name"):

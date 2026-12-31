@@ -28,7 +28,7 @@ from .discovery import (
 from .events import premise_issue
 from .first_read import ROLES, Probe, ReadPass, Short
 from .policy import ModelFailure, digest, packed
-from .premises import local_counterexample
+from .premises import evidence_issue, local_counterexample
 from .proofs import check_prefix, check_whole, cut_inputs
 from .reading import Locator, Scope, ScopeError, citation
 from .rubric import Inspection, dimensions, retain_inspections, rubric, verify_criteria
@@ -411,6 +411,8 @@ def retain_checked(lane, opinion, check, background, observations, visible, focu
         reason = premise_issue(opinion, visible)
         if not reason and local_counterexample(opinion, visible):
             reason = "所引原句未能说明关键事实，邻近原文有相反记载，请复核。"
+        if not reason:
+            reason = evidence_issue(opinion, visible)
         if reason:
             opinion.finding.status = "pending"
             opinion.finding.reason = reason
@@ -497,6 +499,19 @@ async def check_candidates(session, lane, key, core, sources, inputs, candidates
                 [*core, *sources],
                 session.request.mode == "focused",
             )
+            if opinion.finding.checked_support:
+                # Preserve the draft's citations and fact indices, including on replay.
+                await session.record(
+                    "dependency",
+                    "support." + opinion.finding.id,
+                    {
+                        "stage": stage,
+                        "receipt": call["id"],
+                        "finding_id": opinion.finding.id,
+                        "fact": 0,
+                        "checked_support": opinion.finding.checked_support.model_dump(mode="json"),
+                    },
+                )
 
 
 async def evaluate(session, scope: Scope, reading: ReadPass):

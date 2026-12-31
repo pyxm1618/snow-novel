@@ -157,7 +157,40 @@ def qualify_choice(row):
     )
 
 
+def qualify_dispatch(row):
+    frame = assertion_frame(row)
+    quote = row["evidence"][0]["quote"]
+    method = row.get("channel") or ""
+    if not method or method not in quote:
+        return dict(row, state="uncertain", reason="原文缺少可定位的送出动作。")
+    prefix, _, tail = quote.partition(method)
+    # The established "写信：…" channel describes a written communication.
+    # Drafting alone, especially an unsent draft, cannot prove dispatch.
+    draft = method == "写信" and (
+        not tail.startswith(("：", ":"))
+        or re.search(r"(?:没|未|不).{0,3}(?:寄|发|送)", frame or "")
+    )
+    if (
+        not frame
+        or draft
+        or row.get("source_modality")
+        or row.get("qualification")
+        or retracted(row)
+        or any(rule.search(frame[: frame.find(method)]) for rule in (REPORT, CONDITION, CONJECTURE))
+        or QUESTION.search(frame)
+        or re.search(
+            r"想|欲|拟|要|准备|计划|打算|假装|否认|称|没|未|不|可能|让|请|命令|决定|试图|被",
+            prefix.partition(row["subject"])[2],
+        )
+        or re.search(r"是假的|遭否认|不属实|并没有寄|并未寄", frame)
+    ):
+        return dict(row, state="uncertain", reason="原文不足以确认消息已经送出。")
+    return row
+
+
 def qualify_knowledge(row):
+    if row.get("state") == "sent" and row["source"] == "local":
+        return qualify_dispatch(row)
     if row.get("state") not in PERCEIVED:
         return row
     before, quote, after = framing(row["evidence"][0], row["source"])

@@ -197,12 +197,12 @@ def stimulus(schema, inputs, system, inject):
     raise AssertionError(f"Unexpected provider stage: {schema}")
 
 
-def prepare(folder):
+def prepare(folder, *, visible=(BAR, SOUND)):
     plan = {
         "source": "offline-http",
-        "edition_sha256": digest([BAR, SOUND]),
+        "edition_sha256": digest(list(visible)),
         "chapter_version": 1,
-        "visible": [BAR, SOUND],
+        "visible": list(visible),
         "goal": GOALS[0],
         "current": "a" * 40,
         "candidate": "b" * 40,
