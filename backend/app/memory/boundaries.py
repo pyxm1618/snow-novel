@@ -114,7 +114,7 @@ def named_references(chapter, clipped):
                 yield anchor(chapter, para, sentence.start(), sentence.end(), context=False)
 
 
-def chapter_boundary(chapter, *, clipped=False):
+def chapter_boundary(chapter, *, clipped=False, records=()):
     """Record offsets, not a claim about an adjacent (possibly unpublished) edition."""
     last = None
     for para in reversed(chapter["paragraphs"]):
@@ -125,6 +125,7 @@ def chapter_boundary(chapter, *, clipped=False):
         "last": last,
         "opening": opening(chapter, clipped=clipped),
         "named": list(named_references(chapter, clipped)),
+        "repeated": repeated_receptions(records),
     }
 
 
@@ -145,6 +146,9 @@ async def legacy_candidates(ctx, view, legacy):
             func.bool_or(compact.regexp_match(PREVIOUS.pattern) | (compact == "")),
             func.bool_or(compact.regexp_match(NAMED.pattern)),
             func.bool_or(cropped),
+            func.count(func.distinct(func.coalesce(Observation.story_order, -1))).filter(
+                Observation.kind == "knowledge"
+            ),
         )
         .where(
             scoped(ctx, Observation),
@@ -155,8 +159,8 @@ async def legacy_candidates(ctx, view, legacy):
         .group_by(Observation.chapter_id)
     )
     return {
-        str(cid): (direct, named, partial)
-        for cid, direct, named, partial in await ctx.db.execute(query)
+        str(cid): (direct, named, partial, days)
+        for cid, direct, named, partial, days in await ctx.db.execute(query)
     }
 
 
@@ -167,7 +171,7 @@ async def missing_boundaries(ctx, view, bounds):
     required = set()
     pending = []
     for left, right in pairwise(ids):
-        direct, named, partial = clues.get(right, (False, False, False))
+        direct, named, partial, _ = clues.get(right, (False, False, False, 0))
         if partial:
             pending.append(right)
         # Pending edits have no receipt yet. Read only a successor of an
@@ -197,6 +201,9 @@ async def missing_boundaries(ctx, view, bounds):
             f"可见范围内第 {sample} 章共 {len(locations)} 章沿用旧索引。"
             "已检查段首和原有引文，其余正文中的跨章更正仍待核实。"
         )
+    # Old receipts have no per-term collision index. Keep an undated
+    # attribution unresolved if this chapter spans several receipt dates.
+    return {cid for cid, (_, _, _, days) in clues.items() if days > 1}
 
 
 async def chapter_numbers(ctx, view):
@@ -213,7 +220,7 @@ async def chapter_numbers(ctx, view):
     return numbers
 
 
-async def visible_pairs(ctx, view):
+async def visible_pairs(ctx, view, *, before_day=None):
     if len(view.chapters) < 2:
         return {}
     query = select(Batch.chapter_id, Batch.coverage["boundary"]).where(
@@ -222,11 +229,13 @@ async def visible_pairs(ctx, view):
     bounds = {str(cid): value for cid, value in await ctx.db.execute(query)}
     if view.cut:
         bounds[view.cut["id"]] = chapter_boundary(view.cut, clipped=True)
+    legacy_days = set()
     if len(bounds) < len(view.chapters) or None in bounds.values():
-        await missing_boundaries(ctx, view, bounds)
+        legacy_days = await missing_boundaries(ctx, view, bounds)
     pairs = defaultdict(list)
     earlier = set()
     numbered = None
+    legacy_ambiguous = False
     for left, right in pairwise(view.chapters):
         earlier.add(left["id"])
         end = (bounds.get(left["id"]) or {}).get("last")
@@ -245,7 +254,21 @@ async def visible_pairs(ctx, view):
                     numbered = await chapter_numbers(ctx, view)
                 origin = numbered.get(number)
             if origin in earlier:
+                if before_day is not None and not DAY.match(target) and origin in legacy_days:
+                    legacy_ambiguous = True
+                    continue
+                if (
+                    before_day is not None
+                    and not DAY.match(target)
+                    and any(
+                        denies_receipt(target, actor, state, content)
+                        for actor, state, content in (bounds.get(origin) or {}).get("repeated", ())
+                    )
+                ):
+                    continue
                 pairs[origin].append((None, target, correction))
+    if legacy_ambiguous:
+        view.reference_gap += "旧索引中存在多个获知日期，未注明日期的更正仍待核实。"
     return pairs
 
 
@@ -281,37 +304,63 @@ PERCEPTION = {
 }
 
 
-def named_reception(row, sentence, target):
+def receipt_terms(row, sentence):
     actor = row["subject"]
-    channel = PERCEPTION.get(row["state"])
-    if (
-        not channel
-        or not target.startswith(actor)
-        or not (verb := channel.match(target, len(actor)))
-    ):
-        return False
+    channel = PERCEPTION[row["state"]]
     # A local quote is one reception. A short model quote can omit the actor.
     quote = SPACE.sub("", row["evidence"][0]["quote"])
     if actor in quote:
         sentence = quote
     elif sentence.count(actor) != 1:
-        return False
+        return
     for clause in re.split("[，,。！？；;]", sentence):
         if not clause.startswith(actor) or not (old := channel.match(clause, len(actor))):
             continue
         content = clause[old.end() :].removesuffix("了")
-        if content and denied(target, target[: verb.end()] + content):
-            return True
+        if content:
+            yield content
         # "听见铜钟响了" and "听到钟声" can refer to the same sound.
         if row["state"] == "heard" and (
             sound := re.fullmatch(r"([\u3400-\u9fff]{1,6})响起?", content)
         ):
             noun = sound[1]
-            if not re.search("未|没|不|和|与|及", noun) and any(
-                denied(target, target[: verb.end()] + root + "声") for root in {noun, noun[-1]}
-            ):
-                return True
-    return False
+            if not re.search("未|没|不|和|与|及", noun):
+                yield noun + "声"
+                yield noun[-1] + "声"
+
+
+def repeated_receptions(records):
+    """A story-day filter must never make an ambiguous reference unique.
+
+    Record only terms that recur on different days, without the dates or
+    any later passages. Role readers still select only their own earlier rows.
+    """
+    first_day = {}
+    repeated = set()
+    for row in records:
+        if row["kind"] != "knowledge" or row["state"] not in PERCEPTION:
+            continue
+        if row.get("source_modality") or row.get("retracted") or row.get("qualification"):
+            continue
+        for term in receipt_terms(row, ""):
+            key = row["subject"], row["state"], term
+            day = row.get("story_order")
+            if first_day.setdefault(key, day) != day:
+                repeated.add(key)
+    return sorted(repeated)
+
+
+def denies_receipt(target, actor, state, content):
+    if not target.startswith(actor) or not (verb := PERCEPTION[state].match(target, len(actor))):
+        return False
+    return denied(target, target[: verb.end()] + content)
+
+
+def named_reception(row, sentence, target):
+    return row["state"] in PERCEPTION and any(
+        denies_receipt(target, row["subject"], row["state"], term)
+        for term in receipt_terms(row, sentence)
+    )
 
 
 def named_object(row, sentence, target):

@@ -468,3 +468,49 @@ async def test_old_previews_recover_later_references_and_identify_unread_ranges(
     assert not any("旧索引" in g for g in fresh["progress"]["gaps"])
     [record] = [r for r in fresh["events"] if r["chapter_id"] == original["id"]]
     verify(record, original, correction, correction["paragraphs"][1]["text"])
+
+
+@pytest.mark.parametrize(
+    "later, denial, count",
+    [
+        ("铜鼓", "辛夷听到鼓声", 1),
+        ("战鼓", "辛夷听到鼓声", 1),
+        ("战鼓", "辛夷听到铜鼓声", 0),
+        ("铜钟", "辛夷听到鼓声", 0),
+        ("铜鼓", "第三天辛夷听到鼓声", 0),
+        ("铜鼓", "第五天辛夷听到鼓声", 1),
+    ],
+)
+async def test_story_filter_does_not_make_a_named_correction_unique(book, later, denial, count):
+    original = await numbered(
+        book, "第二章 初闻", "第三天，辛夷听见铜鼓响了。", f"第五天，辛夷听见{later}响了。"
+    )
+    await numbered(book, "第三章 帘幕", "暮色深了。")
+    last = await numbered(book, "第四章 回看", f"第二章所说的{denial}是假的。")
+    await book.work()
+    [person] = (await book.get("/memory/people"))["people"]
+    scope = {"person_id": person["id"], "story_order": 4}
+    first = await search(book, "铜鼓", through=original["id"], **scope)
+    assert first["results"][0]["evidence"][0]["paragraph_id"] == original["paragraphs"][0]["id"]
+    current = await search(book, "铜鼓", through=last["id"], **scope)
+    assert len(current["results"]) == count
+    if count:
+        assert current["results"] == first["results"]
+    assert "第五天" not in str(current) and "第四章" not in str(current)
+
+
+async def test_old_dated_receipts_cannot_be_disambiguated_by_hiding_the_later_day(book):
+    original = await book.append("第三天，江舟听见弦声。", "第五天，江舟听见弦声。")
+    denial = await book.append("前章所说的江舟听到弦声，纯属虚构。")
+    work = [local_batch(chapter, uuid4()) for chapter in [original, denial]]
+    for batch in work:
+        del batch.coverage["boundary"]
+    async with book.context() as ctx:
+        await ctx.lock()
+        await publish(ctx, work)
+    await book.work()
+    [person] = (await book.get("/memory/people"))["people"]
+    role = await search(book, "弦声", person_id=person["id"], story_order=4)
+    assert len(role["results"]) == 1
+    assert role["results"][0]["evidence"][0]["paragraph_id"] == original["paragraphs"][0]["id"]
+    assert "第五天" not in str(role) and "纯属" not in str(role)

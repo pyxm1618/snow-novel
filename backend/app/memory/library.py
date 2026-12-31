@@ -27,7 +27,9 @@ async def load(ctx, view, *, before_day=None):
             )
         )
         rows = [r for r in rows if r["kind"] != "goal" or r["id"] not in dismissed]
-    return projection(view, rows, changes, pairs=await visible_pairs(ctx, view))
+    return projection(
+        view, rows, changes, pairs=await visible_pairs(ctx, view, before_day=before_day)
+    )
 
 
 async def progress(ctx, lib):

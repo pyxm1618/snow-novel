@@ -862,6 +862,6 @@ def local_batch(chapter, run_id: UUID):
             "codepoints": sum(len(p["text"]) for p in paras),
             "scenes": sum(r["kind"] == "scene" for r in records),
             "source_hash": digest([[p["id"], p["text"]] for p in paras]),
-            "boundary": chapter_boundary(chapter),
+            "boundary": chapter_boundary(chapter, records=records),
         },
     )
