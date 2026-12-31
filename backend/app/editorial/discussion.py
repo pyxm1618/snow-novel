@@ -21,6 +21,7 @@ from .author_prose import check_ruling, check_ruling_score, checked_score
 from .contracts import Contract, Evidence, Finding, Verdict
 from .discovery import find_sources, standards
 from .editions import differences
+from .events import reason_issue
 from .first_read import Read, ReadPass, Short
 from .grounding import in_scope, restrict_to_cut, verify_ruling
 from .policy import ModelBlocked, ModelFailure, digest, packed
@@ -245,7 +246,7 @@ def original_opinion(report, item):
 
 async def regrade(session, assessment, opinions, task):
     linked = [
-        op.finding.model_dump(mode="json")
+        op
         for op in opinions
         if op.finding.status == "verified"
         and op.finding.route == assessment.route
@@ -266,14 +267,16 @@ async def regrade(session, assessment, opinions, task):
             "dimension": assessment.dimension,
             "criterion_id": assessment.criterion_id,
             "route": assessment.route,
-            "verified": linked,
+            "verified": [op.finding.model_dump(mode="json") for op in linked],
             "task": task,
         },
         Regrade,
     )
     assessment.score, assessment.reason = checked_score(
-        grade.score, grade.reason, {f["kind"] for f in linked}, assessment.dimension
+        grade.score, grade.reason, {op.finding.kind for op in linked}, assessment.dimension
     )
+    if issue := reason_issue(linked, assessment.reason, "复评理由"):
+        assessment.score, assessment.reason = None, issue
     await session.record(
         "seal",
         "ruling.rescore." + assessment.id,
@@ -505,6 +508,11 @@ async def adjudicate(session, scope, independent=None):
             replacements = await verify_replacements(
                 session, scope, ruling, inputs, rows, receipt, target, old
             )
+    if decision in {"uphold", "modify"}:
+        supported_opinions = replacements or [original_opinion(old, f) for f in subjects]
+        for field_label, prose in (("裁定理由", reason), ("共识", ruling.common)):
+            if issue := reason_issue(supported_opinions, prose, field_label):
+                raise ModelFailure(issue + "本次裁定未生效，保留原判")
     confirmed = set()
     if decision != "unknown":
         required = subjects

@@ -8,7 +8,7 @@ from pydantic import Field
 from .assessment import ReviewLane
 from .author_prose import CONFLICT, opposite_direction
 from .contracts import Contract
-from .events import shared_event
+from .events import reason_issue, shared_event
 from .first_read import Short
 from .models import Artifact
 from .policy import ModelBlocked, ModelFailure, digest, packed
@@ -105,7 +105,7 @@ def retained_nomination(eligible, first, reasons):
     return None
 
 
-def reconcile_selection(answer, group, *, final=True):
+def reconcile_selection(answer, group, *, final=True, opinions=None):
     ids = {p["id"] for p in group}
     first = answer.first
     reasons = {choice.id: choice.reason for choice in answer.placements}
@@ -139,6 +139,12 @@ def reconcile_selection(answer, group, *, final=True):
         and not any(p["impact"] == "core" and p["id"] in first for p in eligible)
     ):
         raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
+    # A new factual error in the placement does not disprove the checked
+    # opinion. Keep the original response in the receipt, not as its rationale.
+    if opinions:
+        for identity, reason in reasons.items():
+            if issue := reason_issue([opinions[identity]], reason, "排序理由"):
+                reasons[identity] = issue
     return Ranking(first, reasons, [*answer.disputes, *conflicts])
 
 
@@ -147,6 +153,7 @@ async def rank(session, route, opinions, nominated=(), scores=()):
     available = [op for op in opinions if op.finding.status == "verified"]
     if not available:
         return Ranking([], {}, [])
+    by_identity = {op.finding.id: op for op in available}
     packets = []
     for op in available:
         packet = op.packet()
@@ -176,7 +183,9 @@ async def rank(session, route, opinions, nominated=(), scores=()):
                 },
                 Selection,
             )
-            result = reconcile_selection(response, chunk, final=len(chunks) == 1)
+            result = reconcile_selection(
+                response, chunk, final=len(chunks) == 1, opinions=by_identity
+            )
             chosen.update(result.choices)
             disputes.extend(result.disputes)
             await session.record(

@@ -4,6 +4,7 @@ import re
 from functools import lru_cache
 from uuid import UUID
 
+from app.editorial.events import CLOCK_TIME
 from app.editorial.policy import digest
 
 from . import movement, objects
@@ -55,7 +56,7 @@ DAY = re.compile(
 # skip a leading story date, even when the author omitted the pause.
 STORY_LEAD = re.compile(
     r"^\s*(?P<day>第[0-9一二三四五六七八九十百零两]+[天日])"
-    r"(?P<clock>凌晨|一早|清晨|早晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|晚上|夜里|深夜|[子丑寅卯辰巳午未申酉戌亥]时)?"
+    rf"(?P<clock>一早|{CLOCK_TIME})?"
     r"[，,\s]*"
 )
 RECALL = re.compile(r"回忆|想起|当初|当年|记得|忆起|那时|曾经|昔日|往日")

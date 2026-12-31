@@ -2,10 +2,12 @@
 
 import re
 
+from app.memory.sources import source_index
 from app.parser import ordinal
 
 from .anchors import merge_intervals
-from .intent import QUOTED, assertion_groups, compact
+from .author_prose import FINDING_TEXT
+from .intent import ALTERNATE, CONDITION, QUOTED, REPORTED, compact
 
 # Keep the day, era and any other qualifier. Only exchange the clock expression.
 CLOCK = {
@@ -55,7 +57,7 @@ CHECK_LEAD = re.compile(
     r"^(?:原文|引文|正文|核验(?:结果)?|核对(?:后)?)(?:明确)?(?:(?:可见|表明|显示|记载|写明|确认|发现|是)[:,]?|[:,])"
 )
 MODIFIER = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|也|就|便|已|曾|又|仍|才|却)*+"
-DENIAL = r"(?:并|仍|还|一直|始终|从|根本)?(?:没有|没|未曾|未|不曾|从未|并未|不)"
+DENIAL = r"(?:并|仍|还|一直|始终|从|根本)?(?:没有|没能|未能|没|未曾|未|不曾|从未|并未|不)"
 UNCERTAIN = re.compile(
     r"[“”「」『』\"‘’？?]|如果|若是|倘若|假如|要是|也许|可能|似乎|仿佛|听说|"
     r"以为|相信|误信|误以|声称|猜测|传言|传闻|据说|回忆|梦见|说过|谎称|否认|是否|能否"
@@ -92,6 +94,26 @@ def time_supports(observed, claimed):
     return clock == part[0] or part[0] in PERIODS.get(clock, ())
 
 
+def dated_label(when):
+    """Expand an explicit ordinal day only. Calendar dates and relative days stay distinct."""
+    day = DAY_NUMBER.match(when)
+    prefix = ""
+    if day:
+        digits = "零一二三四五六七八九"
+        value = ordinal(day[1])
+        forms = {day[1], str(value)}
+        if 0 < value < 100:
+            tens, ones = divmod(value, 10)
+            lead = (digits[tens] if tens > 1 else "") + ("十" if tens else "")
+            forms.add(lead + (digits[ones] if ones else ""))
+        prefix = "第(?:" + "|".join(sorted(forms)) + ")[日天]"
+        when = when[day.end() :]
+    labels = [when] + [
+        when.removesuffix(value) + key for key, value in CLOCK.items() if when.endswith(value)
+    ]
+    return prefix + "(?:" + "|".join(map(re.escape, labels)) + ")"
+
+
 def action_pattern(fact, *, dated=False):
     subject, verb, obj = (
         re.escape(compact(v)) for v in (fact.subject, fact.predicate, fact.object)
@@ -103,99 +125,232 @@ def action_pattern(fact, *, dated=False):
         if not DATED.fullmatch(when):
             return None
         # Only normalize time labels. A clock word may also occur in a person's name.
-        labels = [when] + [
-            when.removesuffix(value) + key for key, value in CLOCK.items() if when.endswith(value)
-        ]
-        label = "(?:" + "|".join(map(re.escape, labels)) + ")"
+        label = dated_label(when)
         actor = rf"(?:{label},?{subject}|{subject}{label})"
         # "曾", "又", "还没有" can describe a different occurrence or an earlier state.
         modifier = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|已)*+"
-        denial = r"(?:并|根本)?(?:没有|没|未曾|未|不曾)"
+        denial = r"(?:并|根本)?(?:没有|没能|未能|没|未曾|未|不曾)"
     else:
-        actor = rf"{subject}(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern})?"
+        actor = rf"{subject}(?:(?:在|于)?(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern}))?"
     return re.compile(
         rf"{actor}{modifier}(?:(?P<negative>{denial}){modifier})?{verb}(?:了|过|着)?{obj}"
     )
 
 
-def events(fact, text):
-    """Read complete clauses, preserving context even when the citation is trimmed."""
+def different_dated_action(fact, quote, channels):
+    """Is the only cited statement a different, explicitly dated action?
+
+    Require two literal components and a complete replacement for the third.
+    This is missing support, never evidence that the claimed act did not happen.
+    """
+    when = story_time(fact.time)
+    if not DATED.fullmatch(when) or UNCERTAIN.search(quote) or QUALIFIER.search(quote):
+        return False
+    words = [compact(word) for word in (fact.subject, fact.predicate, fact.object)]
+    missing = [i for i, word in enumerate(words) if word not in quote]
+    if len(missing) != 1:
+        return False
+    index = missing[0]
+    parts = list(map(re.escape, words))
+    parts[index] = r"([\u3400-\u9fff]{2,4}?)"
+    subject, verb, obj = parts
+    date = dated_label(when)
+    act = rf"{MODIFIER}(?:{DENIAL}{MODIFIER})?{verb}(?:了|过|着)?{obj}"
+    for actor in (rf"{date},?{subject}", rf"{subject}{date}"):
+        match = re.fullmatch(actor + act, quote.strip("。!;"))
+        if match:
+            replacement = match[1]
+            if index == 1:
+                expected, cited = channels.fullmatch(words[index]), channels.fullmatch(replacement)
+                if expected and cited:
+                    # Receiving, reading and hearing can share a suffix without
+                    # describing the same action. Keep same-channel paraphrases.
+                    return expected.lastgroup != cited.lastgroup
+            # Short aliases, ellipses and paraphrases need semantic review.
+            return not set(replacement).intersection(words[index]) and not re.search(
+                r"他|她|它|这|那|有人|自己|对方|本人", replacement
+            )
+    return False
+
+
+# A comma can separate narrative clauses without closing the scope of a
+# speaker, a conditional or a proposed revision. Do not recover an isolated
+# "fact" by dropping that governing clause, including in the editor's prose.
+QUALIFIER = re.compile(
+    r"若|假设|倘|一旦|只要|即使|就算|要不是|本来|原本|或许|好像|看来|大概|"
+    r"认为|觉得|表示|说|宣称|转述|告诉|听闻|传来消息|猜想|怀疑|质疑|并非|不代表|"
+    r"计划|打算|梦中|假定|设想|建议|试想|改成|改为|改作|不妨|不如|读作|可以理解为|"
+    r"另一种|旧稿|原稿中|初稿|前一版|旧版|原先的判断"
+)
+SHIFT = re.compile(r"^(?:后来|稍后|此前|之后|之前|随后|先前|直到|过了)")
+ATTRIBUTION = re.compile(
+    r"[,，](?:这|那|此事|以上)(?:也|都)?(?:只|仅|不过)?是(?:[^,，。]{0,12}的)?"
+    r"(?:说法|传闻|传言|假设|推测|猜测|臆想|想象|误会|谎言|误解|误读)"
+)
+CONTRAST = re.compile(r"^(?:但是?|然而|不过|可是|事实上|其实|实际上)")
+FIELD_LABELS = {
+    "dimension": "维度",
+    "judgment": "判断",
+    "direction": "修改方向",
+    "effect": "作用",
+    "priority_reason": "优先理由",
+    "condition": "适用条件",
+    "cost": "代价",
+    "alternative": "另一种读法",
+}
+
+
+def finding_statements(finding):
+    for field in FINDING_TEXT:
+        yield FIELD_LABELS[field], getattr(finding, field)
+    yield "核验理由", finding.reason
+
+
+def combine_moment(previous, current):
+    """Keep the day when a later clause supplies just the clock."""
+    if (day := re.match(DAY, previous)) and re.fullmatch(CLOCK_TIME, current):
+        return day[0] + current
+    return current or previous
+
+
+def events(fact, text, *, editorial=False):
+    """Read bound actions at the original offsets, even after a narrative lead-in."""
     pattern = action_pattern(fact)
     actor = compact(fact.subject)
     claimed = story_time(fact.time)
-    # Preserve original codepoint offsets and never split a quotation into assertions.
     masked = QUOTED.sub(lambda m: "□" * len(m[0]), text)
     for sentence in re.finditer(r"[^。！!；;\n？?]+[？?]?", masked):
-        if UNCERTAIN.search(sentence[0]):
+        if sentence[0].endswith(("?", "？")) or ATTRIBUTION.search(sentence[0]):
             continue
         moment = ""
         for part in re.finditer(r"[^，,]+", sentence[0]):
             clause = compact(part[0])
             if not clause:
                 continue
+            if editorial:
+                clause = CHECK_LEAD.sub("", CONTRAST.sub("", clause))
             when = story_time(clause)
             if when == claimed or MOMENT.fullmatch(when):
-                moment = when
+                moment = combine_moment(moment, when)
                 continue
             at = clause.find(actor)
-            if at < 0:
+            prefix = story_time(clause[:at]) if at >= 0 else ""
+            match = pattern.fullmatch(clause[at:]) if at >= 0 else None
+            if match and (not prefix or prefix == claimed or MOMENT.fullmatch(prefix)):
+                when = combine_moment(moment, story_time(match["when"] or prefix))
+                start = sentence.start() + part.start()
+                yield start, start + len(part[0]), when, not match["negative"]
+                moment = ""
+                continue
+            if (
+                UNCERTAIN.search(clause)
+                or QUALIFIER.search(clause)
+                or CONDITION.match(clause)
+                or ALTERNATE.match(clause)
+                or REPORTED.match(clause)
+                or ":" in clause
+                or SHIFT.match(clause)
+            ):
                 break
-            if at:
-                moment = story_time(clause[:at])
-                if moment != claimed and not MOMENT.fullmatch(moment):
-                    break
-            match = pattern.fullmatch(clause[at:])
-            if not match:
-                break
-            moment = story_time(match["when"]) if match["when"] else moment
-            start = sentence.start() + part.start()
-            yield start, start + len(part[0]), moment, not match["negative"]
-            moment = ""
+            if lead := MOMENT.match(when):
+                moment = lead[0]
+
+
+def reported_events(fact, prose):
+    """Compare literal assertions only, leaving the submitted prose untouched."""
+    return events(fact, compact(prose), editorial=True)
 
 
 def assertion_issue(fact, prose, observed, label, other_times):
-    """Only compare literal assertions of this actor, action and object."""
     claimed = story_time(fact.time)
-    for clauses in assertion_groups(prose):
-        statement = CHECK_LEAD.sub("", ",".join(clauses))
-        for _, _, time, positive in events(fact, statement):
-            if time and time != claimed and (time, positive) in other_times:
-                # Another occurrence in this same finding has its own citation.
+    for _, _, time, positive in reported_events(fact, prose):
+        if any(value == positive and time_supports(moment, time) for moment, value in other_times):
+            # Another occurrence has a separate premise and must pass its own check.
+            continue
+        if positive != fact.positive:
+            if not time and len(observed) > 1 and any(v == positive for _, v in observed):
                 continue
-            if positive != fact.positive:
-                if (
-                    time == claimed
-                    or (not time and len(observed) <= 1)
-                    or (time and time_supports(claimed, time))
-                ):
-                    return f"{label}对同一动作的肯否与事实前提相反，请对照引文复核。"
-            elif (
-                time
-                and observed
-                and not any(
-                    time_supports(moment, time) and value == positive for moment, value in observed
+            if (
+                not time
+                or time_supports(claimed, time)
+                or any(
+                    value == fact.positive and time_supports(moment, time)
+                    for moment, value in observed
                 )
             ):
-                return f"引文未能支持{label}所述动作的发生时间，请核实。"
+                return f"{label}对同一动作的肯否与事实前提相反，请对照引文复核。"
+        elif (
+            time
+            and observed
+            and not any(
+                time_supports(moment, time) and value == positive for moment, value in observed
+            )
+        ):
+            return f"引文未能支持{label}所述动作的发生时间，请核实。"
     return None
+
+
+def matching_times(fact, facts):
+    return {
+        (story_time(other.time), other.positive)
+        for other in facts
+        if other is not fact
+        and other.channel == fact.channel
+        and other.subject == fact.subject
+        and other.predicate == fact.predicate
+        and other.object == fact.object
+    }
+
+
+def reason_issue(opinions, reason, label):
+    """Later stages can reuse only the premises actually linked to this explanation."""
+    linked = [
+        (fact, op.finding.checked_support or op.finding.evidence[fact.source])
+        for op in opinions
+        if op.perspective != "plan"
+        for fact in op.facts
+        if fact.channel == "objective" and op.finding.evidence[fact.source].chapter_id
+    ]
+    facts = [fact for fact, _ in linked]
+    for fact, source in linked:
+        claimed = story_time(fact.time)
+        observed = [
+            (when, positive)
+            for _, _, when, positive in events(fact, source.quote)
+            if positive == fact.positive and time_supports(when, claimed)
+        ] or [(claimed, fact.positive)]
+        if issue := assertion_issue(fact, reason, observed, label, matching_times(fact, facts)):
+            return issue
+    return None
+
+
+def cited_actions(fact, source, visible):
+    rows = merge_intervals(
+        row
+        for row in visible
+        if row.chapter_id == str(source.chapter_id) and row.version == source.version
+    )
+    for index, row in enumerate(rows):
+        if row.paragraph_id != source.paragraph_id:
+            continue
+        # Only a contiguous visible prefix can establish a speaker across paragraphs.
+        first = index
+        while first and not rows[first].start and rows[first - 1].index + 1 == rows[first].index:
+            first -= 1
+        speaker = source_index([{"text": r.text} for r in rows[first : index + 1]], clipped=True)
+        for start, end, time, positive in events(fact, row.text):
+            if row.start + start >= source.end or source.start >= row.start + end:
+                continue
+            lead = re.split(r"[。！？!?；;\n]", row.text[:start])[-1]
+            if speaker(index - first, start, lead):
+                continue
+            yield time, positive
 
 
 def cited_issue(fact, opinion, visible):
     finding = opinion.finding
     source = finding.evidence[fact.source]
-    rows = merge_intervals(
-        row
-        for row in visible
-        if row.chapter_id == str(source.chapter_id)
-        and row.version == source.version
-        and row.paragraph_id == source.paragraph_id
-    )
-    observed = [
-        (time, positive)
-        for row in rows
-        for start, end, time, positive in events(fact, row.text)
-        if row.start + start < source.end and source.start < row.start + end
-    ]
+    observed = list(cited_actions(fact, source, visible))
     claimed = story_time(fact.time)
     if observed:
         same = {value for time, value in observed if time_supports(time, claimed)}
@@ -211,20 +366,17 @@ def cited_issue(fact, opinion, visible):
         if len(same) > 1:
             return "引文中同一时点的动作有相反记载，请核实事件和时点。"
         if fact.positive not in same:
-            if not any(time == claimed for time, _ in observed) and claimed not in CURRENT:
+            if (
+                not any(time_parts(time) == time_parts(claimed) for time, _ in observed)
+                and claimed not in CURRENT
+            ):
                 return "引文中的相反动作缺少对应时点，请核实是否为同一事件。"
             return "引文明确记载的动作与所列事实前提相反，请复核。"
-    other_times = {
-        (story_time(other.time), other.positive)
-        for other in opinion.facts
-        if other.channel == fact.channel
-        and other.subject == fact.subject
-        and other.predicate == fact.predicate
-        and other.object == fact.object
-    }
-    return assertion_issue(
-        fact, finding.judgment, observed, "判断", other_times
-    ) or assertion_issue(fact, finding.reason, observed, "核验理由", other_times)
+    other_times = matching_times(fact, opinion.facts)
+    for label, prose in finding_statements(finding):
+        if issue := assertion_issue(fact, prose, observed, label, other_times):
+            return issue
+    return None
 
 
 def premise_issue(opinion, visible):
@@ -256,5 +408,5 @@ def shared_event(fact, source):
         source.paragraph_id,
         source.start,
         source.end,
-        story_time(fact.time),
+        time_parts(story_time(fact.time)),
     )

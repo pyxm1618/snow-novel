@@ -563,6 +563,11 @@ test("复审选段出现同句歧义时停止并重新选择", async ({ page }) 
   await page.keyboard.insertText("玉佩是假的。两句重复。");
   await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 2");
   await panel.getByText("按现稿重新审阅", { exact: true }).click();
+  // Saving the chapter and publishing its memory are separate operations.
+  await expect(panel.locator("details[open] .grant")).toContainText(
+    "书稿版 2 · 整理版 2",
+    { timeout: 18000 },
+  );
   const recheck = page.waitForResponse((r) => r.url().endsWith("/rereview"));
   await button(page, "发起复审").click();
   expect((await recheck).status()).toBe(409);
@@ -581,5 +586,19 @@ test("复审选段出现同句歧义时停止并重新选择", async ({ page }) 
     version: 2,
     start: { offset: 12 },
     end: { offset: 16 },
+    revision: 2,
+    memory_version: 2,
   });
+
+  // The same selection sent with the previous memory must still be rejected.
+  const stale = await page.request.post(res.url(), {
+    headers: { "X-Snow-Novel": "1" },
+    data: {
+      ...res.request().postDataJSON(),
+      operation_id: randomUUID(),
+      memory_version: 1,
+    },
+  });
+  expect(stale.status()).toBe(409);
+  expect(stale.headers()["x-review-reselect"]).toBe("required");
 });

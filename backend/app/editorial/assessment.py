@@ -25,7 +25,7 @@ from .discovery import (
     needs_forms,
     standards,
 )
-from .events import premise_issue
+from .events import premise_issue, reason_issue
 from .first_read import ROLES, Probe, ReadPass, Short
 from .policy import ModelFailure, digest, packed
 from .premises import evidence_issue, local_counterexample
@@ -648,7 +648,12 @@ async def score(session, lane, shortlist):
         }[route]
         if lane.count:
             reasons = list(
-                dict.fromkeys(o.finding.reason for o in lane.opinions if o.finding.reason)
+                dict.fromkeys(
+                    op.finding.reason
+                    for op in lane.opinions
+                    if op.finding.reason
+                    and not (op.finding.status == "pending" and op.criterion_ids)
+                )
             )
             lane.gaps.append(f"{label}核验后没有可用于评分的意见。" + "。".join(reasons))
         else:
@@ -683,7 +688,19 @@ async def score(session, lane, shortlist):
         grade = by_name.get(dimension)
         score = grade.score if grade else None
         ids = grade.finding_ids if grade else []
-        reason = grade.reason if grade else "；".join(lane.gaps) or "没有已核实的本路依据，暂不评分"
+        if grade:
+            reason = grade.reason
+        else:
+            # The report retains coverage notices separately. Explain an empty
+            # grade with the held findings for this criterion, never another one.
+            held = dict.fromkeys(
+                op.finding.reason
+                for op in lane.opinions
+                if op.finding.status == "pending"
+                and criterion_id in op.criterion_ids
+                and op.finding.reason
+            )
+            reason = "；".join(held or lane.gaps) or "没有已核实的本路依据，暂不评分"
         kinds = {op.finding.kind for op in shortlist if op.finding.id in ids}
         score, reason = checked_score(score, reason, kinds, dimension)
         if (
@@ -695,6 +712,10 @@ async def score(session, lane, shortlist):
             ids = []
             reason = f"{dimension} 的评分没有绑定已核实的本路同一标准意见"
             lane.gaps.append(reason)
+        elif grade and ids:
+            linked = [op for op in shortlist if op.finding.id in ids]
+            if issue := reason_issue(linked, reason, "评分理由"):
+                score, reason = None, issue
         lane.assessments.append(
             Assessment(
                 id=f"{route}.score.{n}",

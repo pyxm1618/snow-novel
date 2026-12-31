@@ -3,16 +3,31 @@
 import re
 from itertools import groupby
 
-from app.memory.boundaries import direct_denial, named_references, reference
-from app.memory.sources import source_index
+from app.memory import local
+from app.memory.boundaries import denied, direct_denial, named_references, reference
+from app.memory.local import STORY_LEAD
+from app.memory.projection import namesake_denial
+from app.memory.sources import introduction, source_index
 
 from .anchors import merge_intervals
-from .events import CURRENT, DATED, UNCERTAIN, action_pattern, events, story_time, time_supports
+from .events import (
+    CURRENT,
+    DATED,
+    UNCERTAIN,
+    action_pattern,
+    different_dated_action,
+    events,
+    finding_statements,
+    reported_events,
+    story_time,
+    time_supports,
+)
 from .intent import QUOTED, compact
 from .reading import Locator, citation
 
 # These are vetoes, not inferences about a character or the story. A new time,
 # perspective or hypothetical must not become a competing observation.
+INDEFINITE_ACTORS = {"他", "她", "它", "他们", "她们", "它们", "有人"}
 QUALIFIED = re.compile(
     r'[“”「」『』"‘’？?]|如果|假如|只要|要是|倘若|也许|可能|仿佛|好像|似乎|据说|听说|'
     r"以为|觉得|猜测|传闻|回忆|梦见|声称|表示|说|喊|问|想|拟|准备|打算|险些|差点|是否|能否"
@@ -67,10 +82,19 @@ def adjacent(old, span, row, part):
 def dated_evidence(fact, visible):
     """Return a direct counterexample or support from the actual check, in manuscript order."""
     pattern = action_pattern(fact, dated=True)
-    if not pattern or fact.subject in {"他", "她", "它", "他们", "她们", "它们", "有人"}:
+    if not pattern or fact.subject in INDEFINITE_ACTORS:
         return None, None
+    # A plan, letter or attributed claim can begin in the preceding paragraph.
+    # Use only an adjacent visible introduction and release it after the first sentence.
+    introduced = {
+        (row.chapter_id, row.version, row.index + 1)
+        for row in merge_intervals(visible)
+        if (lead := row.text.rstrip()).endswith((":", "：")) and introduction(lead[:-1])
+    }
     records = []
     for row, part, sentence in visible_statements(visible):
+        if not part.start() and (row.chapter_id, row.version, row.index) in introduced:
+            continue
         if records and RETRACT.fullmatch(sentence):
             _, old, span = records[-1]
             if adjacent(old, span, row, part):
@@ -99,18 +123,18 @@ def dated_evidence(fact, visible):
 
 
 def unsupported_assertion(finding, fact):
-    """A literal finding should not be established by a single wholly unrelated quote."""
+    """A literal assertion needs an anchor for this action, not just a related word."""
     if len(finding.evidence) != 1:
         return False
     quote = compact(finding.evidence[0].quote)
-    # Leave topical, elliptical and paraphrased citations to the semantic reviewer.
-    if any(compact(word) in quote for word in (fact.subject, fact.predicate, fact.object)):
-        return False
-    if set(fact.predicate).intersection(quote) and set(fact.object).intersection(quote):
+    related = any(compact(word) in quote for word in (fact.subject, fact.predicate, fact.object))
+    paraphrase = set(fact.predicate).intersection(quote) and set(fact.object).intersection(quote)
+    if (related or paraphrase) and not different_dated_action(fact, quote, local.CHANNEL):
         return False
     return any(
-        positive == fact.positive and (not when or when == story_time(fact.time))
-        for _, _, when, positive in events(fact, finding.judgment)
+        positive == fact.positive and (not when or time_supports(story_time(fact.time), when))
+        for _, prose in finding_statements(finding)
+        for _, _, when, positive in reported_events(fact, prose)
     )
 
 
@@ -128,8 +152,35 @@ def complete_prefix(rows):
     )
 
 
+def action_denied(fact, clause, when, target):
+    """Compare an already parsed event, without requiring a memory-index verb.
+
+    Keep the complete actor, modifiers and polarity from the witness. Only the
+    aspect particle immediately between the known verb and object may vary.
+    """
+    if stamp := STORY_LEAD.match(target):
+        if not time_supports(when, story_time(stamp["day"] + (stamp["clock"] or ""))):
+            return False
+        target = target[stamp.end() :]
+    target = compact(target)
+    action = compact(clause)
+    subject = compact(fact.subject)
+    # events() has validated any attached leading time and provided its value.
+    action = action[action.index(subject) :]
+    if denied(target, action):
+        return True
+    verb, obj = compact(fact.predicate), compact(fact.object)
+    if action.endswith(verb + "了" + obj):
+        return denied(target, action.removesuffix("了" + obj) + obj)
+    if action.endswith(verb + obj):
+        return denied(target, action.removesuffix(obj) + "了" + obj)
+    return False
+
+
 def named_denial(fact, source, visible):
     """Resolve a unique, direct retraction using only the current check's actual spans."""
+    if fact.channel != "objective" or fact.subject in INDEFINITE_ACTORS:
+        return None
     origin = str(source.chapter_id)
     if not any(
         row.chapter_id != origin and ("章" in row.text or "回" in row.text) for row in visible
@@ -143,6 +194,8 @@ def named_denial(fact, source, visible):
     originals = chapters.get(origin)
     if not originals or not complete_prefix(originals) or originals[0].version != source.version:
         return None
+    if any(namesake_denial(row.text, fact.subject) for row in originals):
+        return None
     first = originals[0]
     speaker = source_index(chapter_passages(originals), clipped=True)
     statements = []
@@ -151,19 +204,22 @@ def named_denial(fact, source, visible):
             continue
         raw = row.text[part.start() : part.end()]
         matches = list(events(fact, raw))
-        if len(matches) != 1:
-            continue
-        start, end, when, positive = matches[0]
-        if end != len(raw) - 1 or positive != fact.positive:
-            continue
-        cited = (
-            row.paragraph_id == source.paragraph_id
-            and part.start() + start < source.end
-            and source.start < part.start() + end
-            and time_supports(when, story_time(fact.time))
-        )
-        statements.append((raw, cited))
-    if not any(cited for _, cited in statements):
+        for start, end, when, positive in matches:
+            if positive != fact.positive:
+                continue
+            # In a compound sentence, another matching clause can disprove
+            # uniqueness even if it cannot independently support this citation.
+            cited = (
+                len(matches) == 1
+                and end == len(raw) - 1
+                and (not start or story_time(raw[:start]).rstrip(",") == when)
+                and row.paragraph_id == source.paragraph_id
+                and part.start() + start < source.end
+                and source.start < part.start() + end
+                and time_supports(when, story_time(fact.time))
+            )
+            statements.append((raw, raw[start:end], when, cited))
+    if not any(cited for _, _, _, cited in statements):
         return None
     for rows in chapters.values():
         later = rows[0]
@@ -178,7 +234,7 @@ def named_denial(fact, source, visible):
             if "reversal" in correction:
                 continue
             quote = correction["quote"]
-            number, _ = reference(quote)
+            number, target = reference(quote)
             if number is None:
                 if first.chapter_order + 1 != later.chapter_order:
                     continue
@@ -187,7 +243,12 @@ def named_denial(fact, source, visible):
                 or sum(block[0].chapter_number == number for block in chapters.values()) != 1
             ):
                 continue
-            if [cited for raw, cited in statements if direct_denial(raw, quote)] != [True]:
+            affected = [
+                cited
+                for raw, clause, when, cited in statements
+                if action_denied(fact, clause, when, target) or direct_denial(raw, quote)
+            ]
+            if affected != [True]:
                 continue
             row = next(r for r in rows if r.paragraph_id == correction["paragraph_id"])
             return citation(Locator(ref=row.ref, start=correction["start"], quote=quote), visible)

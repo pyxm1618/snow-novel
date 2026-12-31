@@ -8,9 +8,9 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 
 from .attribution import PERCEIVED
-from .boundaries import in_chapters, visible_pairs
+from .boundaries import dated_counter, in_chapters, visible_pairs
 from .library import load, progress
-from .local import DAY, MENTION, MODAL, RECALL, RULE, SPEECH, anchor, day_number, names
+from .local import MENTION, MODAL, RECALL, RULE, SPEECH, anchor, names
 from .models import Observation
 from .projection import anchors, projection
 from .store import corrections, indexed_scope, manuscript, observations, scoped, window
@@ -476,8 +476,7 @@ def dated_hits(lib, query, question, *, gaps=None):
         visible = tuple(
             {**e, "context": ""}
             for e in counters
-            if len(stamps := list(DAY.finditer(e["quote"]))) == 1
-            and day_number(stamps[0][0]) == day
+            if dated_counter(e["quote"], day, query.story_order)
         )
         if len(visible) != len(counters):
             if gaps is not None and DATED_GAP not in gaps:

@@ -5,7 +5,7 @@ from collections import defaultdict
 from itertools import pairwise
 from uuid import UUID
 
-from sqlalchemy import any_, bindparam, func, select
+from sqlalchemy import Text, any_, bindparam, func, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
@@ -16,6 +16,8 @@ from .attribution import assertion_frame, qualify
 from .local import (
     BOUNDARY,
     CHANNELS,
+    CONDITION,
+    CONJECTURE,
     CONTENT,
     DAY,
     DECIDE,
@@ -24,7 +26,10 @@ from .local import (
     INTACT,
     INTRO,
     LAYOUT,
+    NEGATION,
+    QUESTION,
     SENTENCE,
+    SPEECH,
     STORY_LEAD,
     anchor,
     day_number,
@@ -51,10 +56,38 @@ def statement(text):
     return phrase
 
 
+def attribution(text):
+    """Separate the narrator's date from the date inside a named assertion."""
+    phrase = statement(text)
+    stamp = STORY_LEAD.match(phrase)
+    if stamp:
+        phrase = statement(phrase[stamp.end() :])
+    return phrase, stamp
+
+
+def dated_counter(text, day, before):
+    """Authorize the correction itself, independently of the event it challenges."""
+    phrase, stamp = attribution(text)
+    if stamp and NAMED.match(phrase):
+        when = day_number(stamp["day"])
+        if when is None or when >= before:
+            return False
+        # An additional date is allowed only on the cited event itself.
+        if ref := reference(text):
+            target = ref[1]
+            event = STORY_LEAD.match(target)
+            if event and day_number(event["day"]) == day:
+                target = target[event.end() :]
+            return not DAY.search(target)
+        return False
+    stamps = list(DAY.finditer(text))
+    return len(stamps) == 1 and day_number(stamps[0][0]) == day
+
+
 def reference(text):
     """Return the explicit chapter number (if any) and the assertion being challenged."""
     phrase = statement(text)
-    if re.search("[？?]", phrase):
+    if re.search("[？?]", phrase) or phrase.rstrip("。！!；;").endswith("吧"):
         return None
     if (
         (previous := PREVIOUS.match(phrase))
@@ -63,6 +96,7 @@ def reference(text):
         and not re.search("[，,]", phrase[previous.end() :].lstrip("，,"))
     ):
         return None, ""
+    phrase, _ = attribution(phrase)
     if named := NAMED.match(phrase):
         target = phrase[named.end() :]
         if target.startswith(("：", ":")) and target[1:2] in PAIRS:
@@ -182,7 +216,7 @@ def chapter_boundary(chapter, *, clipped=False, records=()):
     return {
         "last": last,
         "opening": opening(chapter, clipped=clipped),
-        "quoted_version": 2,
+        "quoted_version": 4,
         "named": list(named_references(chapter, clipped)),
         "repeated": repeated_claims(records),
     }
@@ -302,28 +336,47 @@ async def visible_pairs(ctx, view, *, before_day=None):
     required = {
         cid for cid in version_one if bounds[cid].get("named") or bounds[cid].get("opening")
     }
+    # Prior indexes omitted dated introductions, including those beyond
+    # scene previews. Fetch only matching visible editions, never a cut suffix.
+    previous = [cid for cid, b in bounds.items() if b and b.get("quoted_version") in {1, 2}]
+    if previous:
+        compact = func.regexp_replace(
+            Edition.paragraphs.cast(Text),
+            "\\\\[nrt]|[[:space:]　\u00a0\u200b\u200c\u200d\u2060\ufeff]",
+            "",
+            "g",
+        )
+        candidates = select(Edition.chapter_id).where(
+            scoped(ctx, Edition),
+            indexed_scope(ctx, Edition, view),
+            in_chapters(Edition.chapter_id, previous),
+            compact.regexp_match(NAMED.pattern),
+        )
+        required.update(str(cid) for cid in await ctx.db.scalars(candidates))
     if len(bounds) < len(view.chapters) or outdated or required:
         legacy_days = await missing_boundaries(ctx, view, bounds, outdated, required)
-    # V1 indexed collisions for only some verbs. A server-side aggregate
-    # supplies an ambiguity flag, never a later date or passage.
-    if (
-        before_day is not None
-        and version_one
-        and any((b or {}).get("named") for b in bounds.values())
-    ):
+    # V1 lacked several verbs. V2 and V3 did not index collisions for
+    # non-receipts. Return only ambiguity flags, never later passages.
+    older = {cid for cid, b in bounds.items() if b and b.get("quoted_version") in {1, 2, 3}}
+    ambiguous_misses = set()
+    if before_day is not None and older and any((b or {}).get("named") for b in bounds.values()):
         grouped = (
             select(Observation.chapter_id)
             .where(
                 scoped(ctx, Observation),
                 indexed_scope(ctx, Observation, view),
-                in_chapters(Observation.chapter_id, version_one),
+                in_chapters(Observation.chapter_id, older),
+                in_chapters(Observation.chapter_id, version_one)
+                | (Observation.detail["state"].astext == "missed"),
                 Observation.source == "local",
                 Observation.kind.in_(KINDS),
             )
             .group_by(Observation.chapter_id)
             .having(func.count(func.distinct(func.coalesce(Observation.story_order, -1))) > 1)
         )
-        legacy_days.update(str(cid) for cid in await ctx.db.scalars(grouped))
+        ambiguous = {str(cid) for cid in await ctx.db.scalars(grouped)}
+        legacy_days.update(ambiguous & version_one)
+        ambiguous_misses = ambiguous - version_one
     pairs = defaultdict(list)
     earlier = set()
     numbered = None
@@ -340,13 +393,25 @@ async def visible_pairs(ctx, view, *, before_day=None):
                 if end:
                     pairs[left["id"]].append((end, "", correction))
                 continue
+            if before_day is not None:
+                _, stamp = attribution(correction["quote"])
+                if stamp and ((day := day_number(stamp["day"])) is None or day >= before_day):
+                    continue
             origin = left["id"]
             if number:
                 if numbered is None:
                     numbered = await chapter_numbers(ctx, view)
                 origin = numbered.get(number)
             if origin in earlier:
-                if before_day is not None and not DAY.match(target) and origin in legacy_days:
+                if (
+                    before_day is not None
+                    and not DAY.match(target)
+                    and (
+                        origin in legacy_days
+                        or origin in ambiguous_misses
+                        and PERCEPTION["missed"].search(target)
+                    )
+                ):
                     legacy_ambiguous = True
                     continue
                 if (
@@ -411,6 +476,9 @@ PERCEPTION = {
 }
 PERCEPTION.update(
     {
+        # Keep both the negation and the verb in the compared text. A
+        # retracted non-receipt establishes neither receipt nor knowledge.
+        "missed": re.compile(rf"(?=(?:并)?(?:{dict(CHANNELS)['missed']}))"),
         "received": re.compile(r"收到了?|(?=接到|接过)"),
         "knows": re.compile(r"知道了?|(?=明白)"),
         "sent": re.compile(rf"(?={dict(CHANNELS)['sent']}|把|将)"),
@@ -551,6 +619,15 @@ def matched_claim(row, ending, target):
     frame = assertion_frame(row)
     if not frame or BOUNDARY.search(SPACE.sub("", frame).rstrip("。！？；;!?")):
         return None
+    # Non-receipts do not go through the role-access checks for positive
+    # observations. Require a direct, unqualified witness here as well.
+    if row.get("state") == "missed" and (
+        row.get("qualification")
+        or row.get("retracted")
+        or NEGATION.search(row["subject"])
+        or any(rule.search(frame) for rule in (SPEECH, QUESTION, CONDITION, CONJECTURE))
+    ):
+        return None
     if ending:
         pid, end = ending
         evidence = row["evidence"][0]
@@ -620,23 +697,25 @@ def withdraw(row, part, correction):
     return result
 
 
-def qualified(row):
-    # A sentence referring back to a receipt is not another receipt.
-    # In particular, a comma after the story date can look like a fresh clause.
-    if row["kind"] in KINDS:
-        frame = assertion_frame(row)
-        if frame and ("章" in frame or "回" in frame):
-            # A source attribution alone rules out a new occurrence. Only
-            # reference() with the full verdict may withdraw the old one.
-            phrase = statement(frame)
-            if (named := NAMED.match(phrase)) and phrase[named.end() :]:
-                row = dict(row, source_modality="claim", chapter_reference=True)
-    return qualify(row)
+def cited_observation(row):
+    """An attribution is evidence about a prior statement, not a fresh occurrence.
+
+    A person witness can cover the entire cited sentence and inherit its inner
+    date. It cannot expose a later verdict via a dated search either.
+    """
+    if row["kind"] not in KINDS and row["kind"] != "person":
+        return False
+    frame = assertion_frame(row)
+    if not frame or ("章" not in frame and "回" not in frame):
+        return False
+    phrase, _ = attribution(frame)
+    named = NAMED.match(phrase)
+    return bool(named and phrase[named.end() :])
 
 
 def reconcile(observations, pairs):
     """Only examine the cited chapter. A non-unique named match cannot erase either event."""
-    rows = [qualified(row) for row in observations]
+    rows = [qualify(row) for row in observations if not cited_observation(row)]
     if not pairs:
         return rows
     candidates = defaultdict(list)
