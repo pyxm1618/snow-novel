@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from .attribution import PERCEIVED
 from .boundaries import dated_counter, in_chapters, visible_pairs
 from .library import load, progress
-from .local import MENTION, MODAL, RECALL, RULE, SPEECH, anchor, names
+from .local import MENTION, MODAL, RECALL, RULE, SPEECH, anchor, event_at, followup_status, names
 from .models import Observation
 from .projection import anchors, projection
 from .store import corrections, indexed_scope, manuscript, observations, scoped, window
@@ -110,6 +110,107 @@ def classify(context, term):
     return "原文命中"
 
 
+# The excerpt is for reading. Only cues governing the selected occurrence
+# qualify a lookup, even if another occurrence shares that excerpt.
+PAUSE = re.compile(
+    r"[。！？!?；;，,：:“”「」『』‘’]|而是|但是|然而|可是|同时|随后|接着|转而|并且|却(?!没|并未)"
+    r"|但(?!愿)|而且|而|(?:又|还|并|也)(?=想起|提起|提到|回忆|拿|取|推|说)"
+)
+INTRODUCES = re.compile(
+    r"(?:说道|说过?|声称|喊道|答道|告诉.{0,4}|听说|据说|回忆[起道]?|想起|记得|提到|提起|否认"
+    r"|反驳|纠正|更正|改口|谎称|误以为|当年|那时|当初|昔日)$"
+)
+CONDITIONAL = re.compile("如果|假如|若是|倘若|假使|一旦|只要|除非")
+NEGATIVE = re.compile(
+    MODAL.pattern
+    + r"|否认|反驳|改口|撤回|纠正|更正|例外|谎称|误以为|(?<![沉淹出])没(?=找到|见|来|到|去|拿|能|听|读|收|说|提|进|推|看)|并不"
+)
+MENTIONS = re.compile("提到|谈起|说起|提起|谈及|提及|听说")
+RETRACTS_PREVIOUS = re.compile(
+    r"(?:随后|随即|后来)?[\u3400-\u9fff·]{0,4}?(?<![没未不])(?<!没有)(?<!未曾)(?<!不曾)"
+    r"(?:否认|反驳|撤回|收回|纠正|更正)了?(?:这|那|此|上述|刚才的?|前面那?|上一)"
+    r"(?:一?句(?:话)?|一?说法|个说法|一?番话|一?消息|件事)(?=[。！？!?，,；;”」]|$)"
+)
+
+
+def lookup_prefix(text, start):
+    # Track open quotations across sentence breaks, but discard the voices
+    # of speakers whose quotations have already ended.
+    quotes = []
+    lead = ""
+    left = 0
+    for pause in PAUSE.finditer(text, 0, start):
+        mark = pause[0]
+        previous = text[left : pause.start()].strip()
+        left = pause.end()
+        if mark in "“「『‘":
+            quotes.append(lead + previous)
+        elif mark in "”」』’" and quotes:
+            quotes.pop()
+        elif mark in "，,：:":
+            if CONDITIONAL.search(previous) or INTRODUCES.search(previous):
+                lead = previous
+                continue
+            if lead and (
+                not previous or CONDITIONAL.search(lead) and not re.search("就|便|则", previous)
+            ):
+                continue
+        lead = ""
+
+    return left, "".join(quotes) + lead + text[left:start], bool(quotes)
+
+
+def lookup_kind(text, start, end):
+    # Keep an immediately following qualification, including one outside
+    # closing quotes. A new noun's predicate cannot retract this assertion.
+    stop = PAUSE.search(text, end)
+    right = stop.start() if stop else len(text)
+    tail = text[right : right + 900].lstrip("”’」』。！？!?；;，, ")
+    status = followup_status(tail)
+    if (
+        status in {"negated", "hypothesis"}
+        or RETRACTS_PREVIOUS.match(tail)
+        or re.search(r"(?:是假的|纯属虚构|并不属实)$", text[end:right])
+    ):
+        return "否定或待核反例"
+    left, prefix, quoted = lookup_prefix(text, start)
+    term = text[start:end]
+    # A transition immediately after the name can modify this actor's verb.
+    # Read through it for name recognition only, never for unrelated cues.
+    name_end = right
+    if stop and end == right and stop[0] in {"随后", "又", "也", "却", "接着"}:
+        following = PAUSE.search(text, stop.end())
+        name_end = following.start() if following else len(text)
+    clause = text[left:name_end]
+    frame = prefix + term
+    suffix = text[end:right]
+    if (
+        NEGATIVE.search(frame)
+        or CONDITIONAL.search(frame)
+        or re.match(
+            r"(?:并|又|也|却|其实|仍然?|根本|一直|当时|真的|还|本来|早就|就|从来|竟然|似乎"
+            r"|今天|昨日|昨天|当日|当天|当晚|当夜|在.{1,6}?[前后里边上中下])*+"
+            rf"(?:{NEGATIVE.pattern}|未(?:到|来|去|见|曾))",
+            suffix,
+        )
+    ):
+        return "否定或待核反例"
+    if RECALL.search(frame) or suffix.startswith(("曾经", "当年", "那时")):
+        return "回忆"
+    if MENTIONS.search(frame) or re.match(r"(?:被|曾被).{0,5}(?:提及|提起|提到)", suffix):
+        return "提及"
+    if (
+        quoted
+        or status == "claim"
+        or SPEECH.search(frame)
+        or re.search(r"转述|告诉|说(?!起)", prefix)
+    ):
+        return "说法或转述"
+    if term in names(clause) or (left == start and suffix.startswith(("提到", "提起", "谈起"))):
+        return "出场候选"
+    return "原文命中"
+
+
 def locate(text, pattern, query_grams):
     if hit := pattern.search(text):
         return hit.start(), hit.end(), 100
@@ -195,8 +296,11 @@ def role_hits(lib, person_id, story_order, q):
             e = evidence[1]
         else:
             e = evidence[0]
+            # A pause inside an actor's date does not introduce a new
+            # clause. Check the remainder, then send only the raw witness.
+            _, action = event_at(e["quote"])
             if state not in PERCEIVED or re.search(
-                "其实|实际上|但他不知|却不知|殊不知|背地里|[。？！；，,].+", e["quote"]
+                "其实|实际上|但他不知|却不知|殊不知|背地里|[。？！；，,].+", action
             ):
                 continue
         key = (e["chapter_id"], e["paragraph_id"], e["start"], e["end"])
@@ -372,7 +476,11 @@ async def text_hits(ctx, lib, query, *, question):
             evidence = (
                 anchor(edition, p, left, right) if question else anchor(edition, p, start, end)
             )
-            kind = classify(text[left:right], text[start:end])
+            kind = (
+                classify(text[left:right], text[start:end])
+                if question
+                else lookup_kind(text, start, end)
+            )
             if rank < 100:
                 kind = "相关词候选"
             elif rank == 100:
@@ -434,10 +542,13 @@ def dated_passages(rows, before):
         day = row.get("story_order")
         if day is None or day >= before:
             continue
-        for counter in row.get("counter", []):
-            corrections[counter["chapter_id"], counter["version"], counter["paragraph_id"]].append(
-                counter
-            )
+        # Opposite assertions are both independent passages, not later
+        # restatements inside a correction. Neither may hide the other.
+        if not row.get("disputed"):
+            for counter in row.get("counter", []):
+                corrections[
+                    counter["chapter_id"], counter["version"], counter["paragraph_id"]
+                ].append(counter)
         for witness in row["evidence"]:
             key = witness["chapter_id"], witness["version"], witness["paragraph_id"], day
             paragraphs[key].append((witness, row))
@@ -484,6 +595,8 @@ def dated_hits(lib, query, question, *, gaps=None):
             continue
         uncertain = bool(counters) or any(row.get("state") == "uncertain" for row in rows)
         kind = "后文已更正" if visible else "原文说法待核" if uncertain else "已知故事时点"
+        if any(row.get("disputed") for row in rows):
+            kind = "同一时点说法不一，待核"
         hits.append(
             Hit(
                 kind,
@@ -512,7 +625,10 @@ async def term_library(ctx, view, q):
         # Corrections can target any entity, including a person first named
         # in an observation's participant list. Preserve those dependencies.
         kinds.update({"person", "knowledge", "analysis", "relation", "event", "goal"})
-    condition = Observation.kind.in_(kinds)
+    condition = or_(
+        Observation.kind.in_(kinds),
+        (Observation.kind == "knowledge") & Observation.detail.has_key("event_point"),
+    )
     pairs = await visible_pairs(ctx, view)
     if pairs and "knowledge" not in kinds:
         condition = or_(
@@ -539,20 +655,20 @@ async def reader_library(ctx, view, story_order):
     return await load(ctx, view, before_day=story_order)
 
 
-def question_corrections(lib, results, dated):
+def question_corrections(lib, results, dated, *, question):
     # Include general and contextual passages too. A model can cite any
     # substring of a selected window, not just the word matching the query.
     by_paragraph = defaultdict(list)
     for row in lib.rows:
-        if row.get("counter"):
+        if row.get("counter") and (question or row.get("disputed")):
             for original in row["evidence"]:
                 key = original["chapter_id"], original["paragraph_id"]
-                by_paragraph[key].append((original, row["counter"]))
+                by_paragraph[key].append((original, row["counter"], row.get("disputed")))
     for hit in results:
         passage = hit["evidence"][0]
         links = []
         key = passage["chapter_id"], passage["paragraph_id"]
-        for original, counters in by_paragraph.get(key, ()):
+        for original, counters, disputed in by_paragraph.get(key, ()):
             start = max(original["start"], passage["start"])
             end = min(original["end"], passage["end"])
             if start >= end or original["version"] != passage["version"]:
@@ -562,7 +678,16 @@ def question_corrections(lib, results, dated):
                 # check. Never reintroduce a withheld passage here.
                 if dated and dict(counter, context="") not in hit["counter"]:
                     continue
-                links.append((start, end, counter))
+                if disputed:
+                    hit.update(
+                        kind="同一时点说法不一，待核",
+                        title="同一时点说法不一，待核",
+                        state="uncertain",
+                    )
+                    hit["counter"] = anchors([*hit["counter"], counter])
+                    counter = dict(counter, disputed=disputed)
+                if question:
+                    links.append((start, end, counter))
         if links:
             hit["corrections"] = links
 
@@ -624,8 +749,8 @@ async def lookup(ctx, query, *, question=False):
     if not hits and not ambiguous:
         gaps.append("所选范围未查到词句，仍可能存在其他称呼或表述。")
     results = [h.display(lib) for h in page]
-    if question and not query.person_id:
-        question_corrections(lib, results, query.story_order is not None)
+    if not query.person_id:
+        question_corrections(lib, results, query.story_order is not None, question=question)
     if not question and not query.person_id and query.story_order is None:
         for record in results:
             term = record["summary"]

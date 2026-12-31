@@ -4,6 +4,7 @@ import re
 from itertools import chain, pairwise
 
 from .actors import CONFRONT, NAME, SKIP, plausible_actor
+from .event_time import ACTOR_TIME, STORY_LEAD
 from .local import (
     CONDITION,
     CONJECTURE,
@@ -13,17 +14,12 @@ from .local import (
     REPORT,
     anchor,
     complete_frame,
-    day_number,
+    event_stamp,
     followup_status,
 )
 from .movement import ACCESS
 from .sources import PAIRS
 
-# Keep calendar expressions verbatim. Only an explicit numbered story day orders a search.
-TIME = re.compile(
-    r"(?:(?:[一二三四五六七八九十0-9]+月)?初[一二三四五六七八九十]|第[一二三四五六七八九十百零两0-9]+[日天])"
-    r"(?:一早|清晨|早晨|上午|下午|晚上|深夜|[子丑寅卯辰巳午未申酉戌亥]时)?(?=[，,。])"
-)
 INVALID = re.compile(
     r"^(?:今夜|近日|昨日|前日|翌日|次日|后来|过后|翌晨|清晨|此时|昨夜|明夜|明年|明早|今早|明天|那晚|随后)"
     r"|与|和|及|或者|有人|别人|旁人|据|若|假设|否认|不|未|没|声称|说|传|[他她我你]|或将|想象|声言|假装|佯装|仿佛|错听|似乎"
@@ -35,10 +31,10 @@ SPEAKER = re.compile(
     r'(?P<open>[“「"])(?P<words>[^“”「」‘’『』"\n]{1,200})(?P<close>[”」"])\s*$'
 )
 HEARING = re.compile(
-    rf"(?P<who>{NAME})(?:亲耳)?(?:听得(?:清楚|明白|分明|真切|一清二楚|清清楚楚)|听清了每个字|全都听见了)[。！]"
+    rf"(?P<who>{NAME})(?:{ACTOR_TIME})?+(?:亲耳)?(?:听得(?:清楚|明白|分明|真切|一清二楚|清清楚楚)|听清了每个字|全都听见了)[。！]"
 )
 LETTER = re.compile(
-    rf"(?P<who>{NAME})收到(?:了)?(?:一封)?(?P<origin>(?:模仿|仿照|仿冒|模写){NAME}的?(?:笔迹|字迹)的|伪造的?|假)?信[。！]"
+    rf"(?P<who>{NAME})(?:{ACTOR_TIME})?+收到(?:了)?(?:一封)?(?P<origin>(?:模仿|仿照|仿冒|模写){NAME}的?(?:笔迹|字迹)的|伪造的?|假)?信[。！]"
     r"信[里中](?:只?有[一二三四五六七八九十0-9]+个?字|写着|写道)[：:，,]?"
     r'(?P<open>[“「"]?)(?P<words>[\u3400-\u9fff]{1,8}?(?:藏|就)?在(?P<place>[\u3400-\u9fff]{2,10}))[。！](?P<close>[”」"]?)\s*$'
 )
@@ -81,13 +77,9 @@ def qualified(text):
 
 
 def dated(text):
-    match = TIME.match(text)
-    if not match:
-        return 0, {}
-    stamp = {"story_time": match[0]}
-    if (number := day_number(match[0])) is not None:
-        stamp["story_order"] = number
-    return match.end() + 1, stamp
+    if match := STORY_LEAD.match(text):
+        return match.end(), event_stamp(match)
+    return 0, {}
 
 
 def recognition(text, start):
@@ -234,7 +226,7 @@ def linked_observations(chapter, source):
                 f"{heard['who']}听清了{spoken['who']}的话：“{spoken['words']}”",
                 delivery="heard",
                 reason="有明确听清的原句。只证明听到，不能证明内容属实或听者已相信。",
-                **stamp,
+                **(event_stamp(heard) if heard["when"] else stamp),
             )
 
         if (
@@ -256,7 +248,7 @@ def linked_observations(chapter, source):
                 modality="uncertain",
                 reason=("信件来源有伪造迹象。" if forged else "")
                 + "结合信任表述和随后去向推测，不能据此确认已读、完全相信或内容属实。",
-                **previous_stamp,
+                **(event_stamp(letter) if letter["when"] else previous_stamp),
             )
 
         if (

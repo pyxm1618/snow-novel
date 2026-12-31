@@ -4,7 +4,6 @@ import re
 from functools import lru_cache
 from uuid import UUID
 
-from app.editorial.events import CLOCK_TIME
 from app.editorial.policy import digest
 
 from . import movement, objects
@@ -24,6 +23,7 @@ from .actors import (
     plausible_actor,
     stopped_person,
 )
+from .event_time import DAY, STORY_LEAD, day_number, time_key
 from .nicknames import childhood_alias
 from .sources import CONTENT_LEAD, END_QUOTE, source_index
 from .store import Extraction
@@ -49,16 +49,6 @@ ALIAS = re.compile(
     + rf"({NAME})[，, ]?(?:的)?(本名|原名|真名|化名|又名|别名|绰号|人称|也叫|又称|就是)(?:叫|是|为)?[“「]?({NAME})(?=[”」，、。！？；\s]|$)"
 )
 MENTION = re.compile(rf"(?:提到|谈起|说起|想起|回忆起|听说|提起|记得)({NAME})(?=[，。！？、；]|$)")
-DAY = re.compile(
-    r"第([0-9一二三四五六七八九十百零两]+)(?:天|日)|初[一二三四五六七八九十]|[零一二三四五六七八九十百两0-9]+(?:年|月|天|日|时辰)(?:前|后)?|次日|昨日|当天|当晚|此后|从前"
-)
-# Keep the original offsets. Only subject recognition and claim comparison
-# skip a leading story date, even when the author omitted the pause.
-STORY_LEAD = re.compile(
-    r"^\s*(?P<day>第[0-9一二三四五六七八九十百零两]+[天日])"
-    rf"(?P<clock>一早|{CLOCK_TIME})?"
-    r"[，,\s]*"
-)
 RECALL = re.compile(r"回忆|想起|当初|当年|记得|忆起|那时|曾经|昔日|往日")
 REPORT = re.compile(
     r"谎称|骗称|假称|声称|宣称|自称|撒谎|说谎|谎报|谣传|误传|道听途说|听闻|传闻|谣言|流言|传言|传说|风传|相传|据[说传称闻]|听说|编造|捏造|造谣|诬称|假话|谎话|谎言|杜撰|瞎编|无稽之谈"
@@ -134,7 +124,7 @@ MODAL = re.compile(
 CHANNELS = (
     (
         "missed",
-        r"(?:没有|没|不曾|并未|从未|未曾|未)(?:听清|听见|听到|听|看见|看到|收到|读到|读)|听不见|不知道|不知情|退信|退回",
+        r"(?:没有|没|不曾|并未|从未|未曾|未)(?:听清|听见|听到|听|看见|看到|收到|接到|读到|读)|听不见|不知道|不知情|退信|退回",
     ),
     ("probe", r"试探|套话"),
     ("lie", r"骗称|谎称|撒谎|故意说谎|假称"),
@@ -577,20 +567,33 @@ def complete_frame(row, chapter, indexes):
         attach_retraction(row, chapter, locate, row["position"], end)
 
 
-def day_number(value):
-    match = re.fullmatch(r"第(.+?)[天日]", value)
-    if not match:
-        return None
-    token = match[1].replace("两", "二")
-    if token.isdecimal():
-        return int(token) if len(token) <= 8 else None
-    digits = "零一二三四五六七八九"
-    if not re.fullmatch(r"[一二三四五六七八九]?十?[一二三四五六七八九]?", token):
-        return None
-    if "十" in token:
-        left, right = token.split("十")
-        return digits.index(left or "一") * 10 + digits.index(right or "零")
-    return digits.index(token) if len(token) == 1 else None
+def event_at(text):
+    """Recognize a date before the actor or between this actor and its predicate."""
+    stamp = STORY_LEAD.match(text)
+    if stamp:
+        text = text[stamp.end() :]
+    if (actor := PERSON.match(text)) and actor["when"]:
+        return actor, text[: actor.start("when")] + text[actor.end("when") :]
+    return stamp, text
+
+
+def event_stamp(stamp):
+    if stamp is None:
+        return {}
+    result = {"story_time": stamp["day"] + (stamp["clock"] or "")}
+    if (number := day_number(stamp["day"])) is not None:
+        result["story_order"] = number
+    return result
+
+
+def preceding_time(prefix, leading):
+    """Only standalone date clauses reset the shared time for later actors."""
+    for clause in re.split("[，,]", prefix):
+        if stamp := STORY_LEAD.fullmatch(clause):
+            leading = stamp
+        elif DAY.fullmatch(clause.strip()):
+            leading = None
+    return leading
 
 
 def names(text):
@@ -629,12 +632,10 @@ def reception_clauses(text):
     for boundary in CLAUSE_BREAK.finditer(text):
         # Keep a transition between a named actor and its verb. With a
         # second subject or an earlier action it remains a clause break.
-        if (
-            boundary[0] in {"而", "随后"}
-            and (actor := PERSON.match(text[start:]))
-            and actor.start("modifiers") <= boundary.start() - start < actor.end("modifiers")
-        ):
-            continue
+        if boundary[0] in {"而", "随后", "，", ","} and (actor := PERSON.match(text[start:])):
+            marker = "when" if boundary[0] in "，," else "modifiers"
+            if actor.start(marker) <= boundary.start() - start < actor.end(marker):
+                continue
         if boundary[0] in {"并且", "并", "也", "又", "还", "却"} and not CHANNEL.search(
             text, start, boundary.start()
         ):
@@ -944,12 +945,13 @@ def extract(chapter, *, clipped=False):
         for sentence in SENTENCE.finditer(text):
             part = sentence[0]
             dates = list(DAY.finditer(part))
+            leading = STORY_LEAD.match(part) if dates else None
             stamp = {}
             if len(dates) == 1:
-                date = dates[0]
-                stamp["story_time"] = date[0]
-                if (number := day_number(date[0])) is not None:
-                    stamp["story_order"] = number
+                if leading:
+                    stamp = event_stamp(leading)
+                elif not re.search("[，,]", part):
+                    stamp = event_stamp(event_at(part)[0]) or {"story_time": dates[0][0]}
             for observation in cues(
                 part, object_lead=objects.local_passage(text, sentence.start())
             ):
@@ -964,9 +966,22 @@ def extract(chapter, *, clipped=False):
                         if indexes[1](pos, start, ""):
                             observation["state"] = "candidate"
                     attach_retraction(observation, chapter, indexes[0], pos, sentence.end())
+                timing = stamp
+                if observation["kind"] == "knowledge" and dates:
+                    # A personal date belongs only to this clause. A date in
+                    # the message contents never dates its recipient.
+                    local_time, _ = event_at(part[left:right])
+                    moment = local_time or (
+                        preceding_time(part[:left], leading) if len(dates) > 1 else leading
+                    )
+                    timing = event_stamp(moment)
+                    if moment and moment["clock"]:
+                        day, clock = time_key(moment)
+                        if day is not None:
+                            timing["event_point"] = f"{day}/{clock}"
                 record = dict(
                     **observation,
-                    **stamp,
+                    **timing,
                     position=pos,
                     evidence=[
                         anchor(chapter, para, sentence.start() + left, sentence.start() + right)

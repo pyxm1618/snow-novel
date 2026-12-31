@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 
 const manuscript = "积雪压低了廊檐，门边的铃铛还在响。她抬头看了看，停在门口。";
@@ -8,7 +8,7 @@ const judgments = [
   "积雪让人看见屋檐的重量，停顿又把这份重量转到了人物身上",
 ];
 
-async function openReport(page: Page, count: number) {
+async function openReport(page: Page, count: number, partial = false) {
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await page.goto("/");
@@ -19,6 +19,9 @@ async function openReport(page: Page, count: number) {
   await button("新书").click();
   await page.getByLabel("书名").fill("门前的雪");
   await button("开始写作").click();
+  const firstSave = page.waitForRequest(
+    (r) => r.method() === "PUT" && r.url().includes("/chapters/"),
+  );
   await page.getByRole("textbox", { name: "小说正文" }).click();
   await page.keyboard.insertText(manuscript);
   await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 2");
@@ -26,17 +29,32 @@ async function openReport(page: Page, count: number) {
     timeout: 18000,
   });
 
+  const firstChapter = (await firstSave).url();
+  if (partial) {
+    await button("目录").click();
+    await button("新章").click();
+    await page.getByRole("dialog").getByLabel("章名").fill("铃声");
+    await button("创建").click();
+    await expect(page.getByPlaceholder("写个章名")).toHaveValue("铃声");
+    await page.getByRole("textbox", { name: "小说正文" }).click();
+    await page.keyboard.insertText("她终于跨过了门槛。");
+    await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 2");
+    await expect(page.locator(".indexHint")).toContainText("已整理 2 / 2", {
+      timeout: 18000,
+    });
+  }
+
   // Use an unapproved request as the envelope for a synthetic display fixture.
   await page.route("**/reviews", async (route) => {
     if (route.request().method() !== "POST") return route.continue();
     expect(route.request().postDataJSON().allow_model).toBe(false);
     const report = await (await route.fetch()).json();
     expect(report.status).toBe("blocked");
-    const root = route.request().url().slice(0, -"/reviews".length);
-    const chapter = await (
-      await page.request.get(root + "/chapters/" + report.chapter_id)
-    ).json();
+
+    const chapter = await (await page.request.get(firstChapter)).json();
     expect(chapter.paragraphs[0].text).toBe(manuscript);
+    if (partial) expect(report.chapter_id).not.toBe(chapter.id);
+    else expect(report.chapter_id).toBe(chapter.id);
     const findings = judgments.slice(0, count).map((judgment, i) => ({
       id: "passage-" + i,
       judgment,
@@ -65,6 +83,13 @@ async function openReport(page: Page, count: number) {
       ],
       counter: [],
       reason: "已核对门口的动作。",
+      ...(partial && {
+        judgment: i ? "脚步停在门口。" : "句式简洁。",
+        effect: "短句加快节奏。",
+        condition: "若要呈现紧迫感。",
+        priority_reason: "开篇速度影响阅读。",
+        cost: "扩写会拖慢节奏。",
+      }),
     }));
     await route.fulfill({
       json: {
@@ -75,8 +100,14 @@ async function openReport(page: Page, count: number) {
         report_revision: 1,
         stage: "published",
         error: null,
-        status: count ? "complete" : "partial",
-        gaps: count ? [] : ["缺少经核实的判断"],
+        status: count && !partial ? "complete" : "partial",
+        gaps: partial
+          ? [
+              "连载吸引力 暂无有效评分。评分理由对同一动作的肯否与事实前提相反，请对照引文复核。",
+            ]
+          : count
+            ? []
+            : ["缺少经核实的判断"],
       },
     });
   });
@@ -87,6 +118,43 @@ async function openReport(page: Page, count: number) {
   await expect(panel.locator(".report > .critique")).toHaveCount(count);
   await page.evaluate(() => document.fonts.ready);
   return panel;
+}
+
+async function expectFirstScreen(panel: Locator) {
+  await expect
+    .poll(() =>
+      panel.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        const fields = [
+          ...el.querySelectorAll<HTMLElement>(
+            ".report > .critique > :is(h3,h4,p), .critique > .citation, .critique > .citation button, .critique > details > summary",
+          ),
+        ];
+        return {
+          top: el.scrollTop,
+          hidden: fields
+            .filter((f) => {
+              const rect = f.getBoundingClientRect();
+              const hit = document.elementFromPoint(
+                rect.x + rect.width / 2,
+                rect.y + rect.height / 2,
+              );
+              return (
+                rect.bottom > box.bottom ||
+                rect.top < box.top ||
+                rect.left < box.left ||
+                rect.right > box.right ||
+                f.scrollWidth > f.clientWidth + 1 ||
+                f.scrollHeight > f.clientHeight + 1 ||
+                !hit ||
+                !f.contains(hit)
+              );
+            })
+            .map((f) => f.innerText),
+        };
+      }),
+    )
+    .toEqual({ top: 0, hidden: [] });
 }
 
 test("三条完整判断的文字、取舍和操作入口在桌面首屏均可见可点", async ({
@@ -103,40 +171,7 @@ test("三条完整判断的文字、取舍和操作入口在桌面首屏均可�
     [1024, 768],
   ]) {
     await page.setViewportSize({ width, height });
-    await expect
-      .poll(() =>
-        panel.evaluate((el) => {
-          const box = el.getBoundingClientRect();
-          const fields = [
-            ...el.querySelectorAll<HTMLElement>(
-              ".report > .critique > :is(h3,h4,p), .critique > .citation, .critique > .citation button, .critique > details > summary",
-            ),
-          ];
-          return {
-            top: el.scrollTop,
-            hidden: fields
-              .filter((f) => {
-                const rect = f.getBoundingClientRect();
-                const hit = document.elementFromPoint(
-                  rect.x + rect.width / 2,
-                  rect.y + rect.height / 2,
-                );
-                return (
-                  rect.bottom > box.bottom ||
-                  rect.top < box.top ||
-                  rect.left < box.left ||
-                  rect.right > box.right ||
-                  f.scrollWidth > f.clientWidth + 1 ||
-                  f.scrollHeight > f.clientHeight + 1 ||
-                  !hit ||
-                  !f.contains(hit)
-                );
-              })
-              .map((f) => f.innerText),
-          };
-        }),
-      )
-      .toEqual({ top: 0, hidden: [] });
+    await expectFirstScreen(panel);
     await page.screenshot({
       path: info.outputPath(`review-${width}x${height}.png`),
     });
@@ -189,3 +224,45 @@ for (const count of [0, 1, 2]) {
     );
   });
 }
+
+test("缩小桌面窗口后双卡保留未评分说明、完整判断和跨章原文，尊重并排选择", async ({
+  page,
+}, info) => {
+  const panel = await openReport(page, 2, true);
+  const last = panel.locator(".report > .critique").last();
+  await expect(panel).not.toHaveClass(/expandedReport/);
+  await expectFirstScreen(panel);
+  for (const height of [720, 640, 900]) {
+    await page.setViewportSize({ width: height === 900 ? 1440 : 1280, height });
+    await expectFirstScreen(panel);
+    await expect(panel.getByText(/连载吸引力 暂无有效评分/)).toBeInViewport({
+      ratio: 1,
+    });
+    await expect(last.locator(".trade")).toContainText("扩写会拖慢节奏。");
+    await page.screenshot({
+      path: info.outputPath("double-" + height + ".png"),
+    });
+    if (height === 640) {
+      await last.locator(".citation button").click();
+      await expect(page.locator(".source mark")).toHaveText(manuscript);
+      await page.screenshot({ path: info.outputPath("cross-chapter.png") });
+      await page
+        .locator(".source")
+        .getByRole("button", { name: /落笔处/ })
+        .click();
+    }
+  }
+  await panel.getByRole("button", { name: "并排写作" }).click();
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await expect(panel).not.toHaveClass(/expandedReport/);
+  await last.locator(".reasoning summary").click();
+  await last.locator(".discuss summary").click();
+  const message = last.locator("textarea[name=message]");
+  await message.fill("她为什么停下？");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(message).toBeFocused();
+  await expect(message).toHaveValue("她为什么停下？");
+  await expect(last.locator(".reasoning")).toHaveAttribute("open", "");
+  await expect(panel).not.toHaveClass(/expandedReport/);
+});

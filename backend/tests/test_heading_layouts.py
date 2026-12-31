@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", range(2, 13))
+@pytest.mark.parametrize("old_version", range(2, 14))
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -198,11 +198,15 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章、三卷天书\n\n石匣。\n"
     if old_version == 12:
         text += "\n第二章所说的紫砂壶完好无损，纯属捏造。\n雪。\n"
+    if old_version == 13:
+        text += "\n第三章 说的就是你！\n\n岸上。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
     if old_version == 11:
         text += "\n第106章、第二回合\n\n铜镜。"
     if old_version == 12:
         text += "\n第二章提到的木桥早已坍塌，与事实不符。\n雨。"
+    if old_version == 13:
+        text += "\n第106章里的那座桥，早就被洪水冲毁了。\n风。"
     raw = text.encode()
     expected, _ = sections(text, old_version)
     stage_batch = transfer.stage_batch
@@ -222,13 +226,20 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 13
+    assert transfer.PARSER_VERSION == 14
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
         await client.post(upload + "/publish", json={"catalog_version": 0})
     ).json() == resumed.json()
-    if old_version == 12:
+    if old_version == 13:
+        current, _ = sections(text)
+        assert len(expected) == len(current) == 106
+        assert "第三章 说的就是你！" in [p["text"] for p in recorded[1]["paragraphs"]]
+        assert current[2].title == "第三章 说的就是你！"
+        assert expected[-1].title == "第106章里的那座桥，早就被洪水冲毁了。"
+        assert expected[-1].title in [p["text"] for p in current[-1].paragraphs]
+    elif old_version == 12:
         assert len(expected) == 107 and len(sections(text)[0]) == 105
         assert recorded[2]["title"] == "第二章所说的紫砂壶完好无损，纯属捏造。"
         assert expected[-1].title == "第二章提到的木桥早已坍塌，与事实不符。"

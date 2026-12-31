@@ -245,12 +245,15 @@ def qualify_knowledge(row):
     verb = CHANNEL.search(quote, start)
     prefix = before + quote[: verb.start() if verb else start]
     prefix = prefix[row.get("after_quotation", 0) :]
-    if reception and re.search("计划|准备|打算|预定|希望|预计|可能|也许|或许", prefix):
+    intent = quote[start : verb.start()] if verb else ""
+    if re.search("计划|准备|打算|预定|希望|预计|可能|也许|或许|将会", prefix) or re.search(
+        "[想欲要将会](?=[在于第]|$)", intent
+    ):
         return dict(
             row,
             state="uncertain",
             modality="hypothesis",
-            reason="只写到计划或推测，尚不能确认消息已送达。",
+            reason="只写到计划或推测，尚不能确认消息已送达或本人已获知。",
         )
     if verb and verb.lastgroup == "withdrawn":
         return dict(row, state="withdrawn", channel=verb[0], reason="原文写明信念已改变。")

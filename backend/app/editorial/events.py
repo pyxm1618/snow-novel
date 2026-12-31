@@ -56,6 +56,14 @@ DAY_NUMBER = re.compile(r"第([一二三四五六七八九十两\d]{1,12})[日�
 CHECK_LEAD = re.compile(
     r"^(?:原文|引文|正文|核验(?:结果)?|核对(?:后)?)(?:明确)?(?:(?:可见|表明|显示|记载|写明|确认|发现|是)[:,]?|[:,])"
 )
+CORRECTION = re.compile(r"^(?:更正|订正|勘误|前文有误|原记录有误)[:,]")
+RECORDED = re.compile(
+    r"^(?:现场录像|监控(?:录像|视频|画面)?|录像|视频|摄像头)(?:清楚地?|清晰地?|明确)?"
+    r"(?:拍到|拍下|记录下|显示)了?:?"
+)
+SPOKEN = re.compile(
+    r"(?:说(?:道)?|声称|表示|转述|宣称|告诉[^，,：:。！？!?]{1,8})[，,：:]\s*[“「『‘\"]?"
+)
 MODIFIER = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|也|就|便|已|曾|又|仍|才|却)*+"
 DENIAL = r"(?:并|仍|还|一直|始终|从|根本)?(?:没有|没能|未能|没|未曾|未|不曾|从未|并未|不)"
 UNCERTAIN = re.compile(
@@ -114,7 +122,7 @@ def dated_label(when):
     return prefix + "(?:" + "|".join(map(re.escape, labels)) + ")"
 
 
-def action_pattern(fact, *, dated=False):
+def action_pattern(fact, *, dated=False, strict=False):
     subject, verb, obj = (
         re.escape(compact(v)) for v in (fact.subject, fact.predicate, fact.object)
     )
@@ -127,50 +135,15 @@ def action_pattern(fact, *, dated=False):
         # Only normalize time labels. A clock word may also occur in a person's name.
         label = dated_label(when)
         actor = rf"(?:{label},?{subject}|{subject}{label})"
+    else:
+        actor = rf"{subject}(?:(?:在|于)?(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern}))?"
+    if strict or dated:
         # "曾", "又", "还没有" can describe a different occurrence or an earlier state.
         modifier = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|已)*+"
         denial = r"(?:并|根本)?(?:没有|没能|未能|没|未曾|未|不曾)"
-    else:
-        actor = rf"{subject}(?:(?:在|于)?(?P<when>{CLOCK_WORD.pattern}|{MOMENT.pattern}))?"
     return re.compile(
         rf"{actor}{modifier}(?:(?P<negative>{denial}){modifier})?{verb}(?:了|过|着)?{obj}"
     )
-
-
-def different_dated_action(fact, quote, channels):
-    """Is the only cited statement a different, explicitly dated action?
-
-    Require two literal components and a complete replacement for the third.
-    This is missing support, never evidence that the claimed act did not happen.
-    """
-    when = story_time(fact.time)
-    if not DATED.fullmatch(when) or UNCERTAIN.search(quote) or QUALIFIER.search(quote):
-        return False
-    words = [compact(word) for word in (fact.subject, fact.predicate, fact.object)]
-    missing = [i for i, word in enumerate(words) if word not in quote]
-    if len(missing) != 1:
-        return False
-    index = missing[0]
-    parts = list(map(re.escape, words))
-    parts[index] = r"([\u3400-\u9fff]{2,4}?)"
-    subject, verb, obj = parts
-    date = dated_label(when)
-    act = rf"{MODIFIER}(?:{DENIAL}{MODIFIER})?{verb}(?:了|过|着)?{obj}"
-    for actor in (rf"{date},?{subject}", rf"{subject}{date}"):
-        match = re.fullmatch(actor + act, quote.strip("。!;"))
-        if match:
-            replacement = match[1]
-            if index == 1:
-                expected, cited = channels.fullmatch(words[index]), channels.fullmatch(replacement)
-                if expected and cited:
-                    # Receiving, reading and hearing can share a suffix without
-                    # describing the same action. Keep same-channel paraphrases.
-                    return expected.lastgroup != cited.lastgroup
-            # Short aliases, ellipses and paraphrases need semantic review.
-            return not set(replacement).intersection(words[index]) and not re.search(
-                r"他|她|它|这|那|有人|自己|对方|本人", replacement
-            )
-    return False
 
 
 # A comma can separate narrative clauses without closing the scope of a
@@ -213,9 +186,9 @@ def combine_moment(previous, current):
     return current or previous
 
 
-def events(fact, text, *, editorial=False):
+def events(fact, text, *, editorial=False, reading=None, strict=False):
     """Read bound actions at the original offsets, even after a narrative lead-in."""
-    pattern = action_pattern(fact)
+    pattern = reading or action_pattern(fact, strict=strict)
     actor = compact(fact.subject)
     claimed = story_time(fact.time)
     masked = QUOTED.sub(lambda m: "□" * len(m[0]), text)
@@ -223,24 +196,38 @@ def events(fact, text, *, editorial=False):
         if sentence[0].endswith(("?", "？")) or ATTRIBUTION.search(sentence[0]):
             continue
         moment = ""
+        continued = False
         for part in re.finditer(r"[^，,]+", sentence[0]):
             clause = compact(part[0])
             if not clause:
                 continue
             if editorial:
                 clause = CHECK_LEAD.sub("", CONTRAST.sub("", clause))
+            else:
+                # Only a narrator's direct observation can introduce a recording.
+                # Speech, conjecture and negation must keep their governing scope.
+                clause = RECORDED.sub("", CORRECTION.sub("", clause))
             when = story_time(clause)
             if when == claimed or MOMENT.fullmatch(when):
                 moment = combine_moment(moment, when)
                 continue
-            at = clause.find(actor)
-            prefix = story_time(clause[:at]) if at >= 0 else ""
-            match = pattern.fullmatch(clause[at:]) if at >= 0 else None
-            if match and (not prefix or prefix == claimed or MOMENT.fullmatch(prefix)):
-                when = combine_moment(moment, story_time(match["when"] or prefix))
+            # Prefer the intact subject before considering an attached time.
+            # A subject can itself contain a clock word.
+            head = MOMENT.match(clause)
+            body = clause
+            match = pattern.fullmatch(body)
+            if not match and head:
+                moment = combine_moment(moment, story_time(head[0]))
+                body = clause[head.end() :]
+                match = pattern.fullmatch(body)
+            if reading and not match and continued:
+                match = pattern.fullmatch(actor + body)
+            if match:
+                moment = combine_moment(moment, story_time(match["when"] or ""))
                 start = sentence.start() + part.start()
-                yield start, start + len(part[0]), when, not match["negative"]
-                moment = ""
+                if not reading or match["qualified"] or bool(match["negative"]) != fact.positive:
+                    yield start, start + len(part[0]), moment, not match["negative"]
+                continued = body.startswith(actor)
                 continue
             if (
                 UNCERTAIN.search(clause)
@@ -252,8 +239,9 @@ def events(fact, text, *, editorial=False):
                 or SHIFT.match(clause)
             ):
                 break
-            if lead := MOMENT.match(when):
-                moment = lead[0]
+            # Ellipsis is left to the semantic checker only after the
+            # same actor and verb, not after a new actor or a narrative aside.
+            continued = bool(reading and body.startswith(actor + compact(fact.predicate)))
 
 
 def reported_events(fact, prose):
@@ -324,7 +312,28 @@ def reason_issue(opinions, reason, label):
     return None
 
 
-def cited_actions(fact, source, visible):
+def attributed_source(fact, source):
+    """Check who did what within a report, including direct camera observations.
+
+    Check the original wording even if the editor paraphrases its action. A
+    short quotation may omit the speaker, so use only its supplied context.
+    """
+    if RECORDED.match(CORRECTION.sub("", compact(source.quote))):
+        return True
+    context = source.context or source.quote
+    if context.count(source.quote) != 1:
+        context = source.quote
+    left = context.index(source.quote)
+    right = left + len(source.quote)
+    for lead in SPOKEN.finditer(context, 0, right):
+        tail = re.split(r"[。！？!?；;\n”」』’\"]", context[lead.end() :], maxsplit=1)[0]
+        for start, end, _, _ in events(fact, tail):
+            if lead.end() + start < right and left < lead.end() + end:
+                return True
+    return False
+
+
+def cited_actions(fact, source, visible, *, reading=None):
     rows = merge_intervals(
         row
         for row in visible
@@ -338,7 +347,7 @@ def cited_actions(fact, source, visible):
         while first and not rows[first].start and rows[first - 1].index + 1 == rows[first].index:
             first -= 1
         speaker = source_index([{"text": r.text} for r in rows[first : index + 1]], clipped=True)
-        for start, end, time, positive in events(fact, row.text):
+        for start, end, time, positive in events(fact, row.text, reading=reading):
             if row.start + start >= source.end or source.start >= row.start + end:
                 continue
             lead = re.split(r"[。！？!?；;\n]", row.text[:start])[-1]
@@ -364,7 +373,7 @@ def cited_issue(fact, opinion, visible):
         if not same:
             return "引文中同一动作的时点无法与事实前提对应，请核对发生时间。"
         if len(same) > 1:
-            return "引文中同一时点的动作有相反记载，请核实事件和时点。"
+            return "引文中动作的肯否有相反记载，请核实是否为同一事件和时点。"
         if fact.positive not in same:
             if (
                 not any(time_parts(time) == time_parts(claimed) for time, _ in observed)
@@ -394,9 +403,12 @@ def premise_issue(opinion, visible):
 
 
 def shared_event(fact, source):
-    """Compare alternate time labels only at one unqualified textual anchor."""
+    """Only explicit story dates can identify an event across different anchors."""
     if fact.channel != "objective" or not source.chapter_id:
         return None
+    moment = story_time(fact.time)
+    if DATED.fullmatch(moment):
+        return time_parts(moment)
     quote = compact(source.quote).strip("。!;")
     if UNCERTAIN.search(quote) or re.search(r"[。!;\n]", quote):
         return None

@@ -369,6 +369,25 @@ async def freeze(ctx, req: ReviewRequest, feedback: Feedback | None = None):
         visible = set(allowed)
         if any(str(chapter_id) in visible for chapter_id in issues):
             catalog["import_gaps"] = ["当前范围的分章或编号仍有疑点，请核对导入记录"]
+            if req.scope == "chapter" and (req.mode == "reader" or req.context == "prefix"):
+                # Only the endpoint can extend this read into unintended text.
+                # Numbering gaps and older uploads have no uncertain line anchors.
+                anchors = await ctx.db.scalar(
+                    select(Staged.parts["uncertain_headings"]).where(
+                        Staged.owner_id == ctx.owner_id,
+                        Staged.book_id == ctx.book_id,
+                        Staged.chapter_id == req.chapter_id,
+                    )
+                )
+                if anchors and any(
+                    p["id"] in anchors and digest(p["text"].encode()) == anchors[p["id"]]
+                    for p in edition["paragraphs"]
+                ):
+                    raise HTTPException(
+                        422,
+                        "本章可能包含下一章。请选中要读到的文字，点“审选段”，"
+                        "改选“本章”，勾选“只读到当前选段末尾”。",
+                    )
     return {"catalog": catalog, "target": target, "context": allowed}
 
 

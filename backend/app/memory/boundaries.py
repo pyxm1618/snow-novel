@@ -13,6 +13,7 @@ from app.models import Edition, Head
 from app.parser import CHAPTER_ATTRIBUTION, HEADING, NUMERALS, ordinal
 
 from .attribution import assertion_frame, qualify
+from .event_time import time_key
 from .local import (
     BOUNDARY,
     CHANNELS,
@@ -33,7 +34,9 @@ from .local import (
     STORY_LEAD,
     anchor,
     day_number,
+    event_at,
     followup_status,
+    preceding_time,
 )
 from .models import Batch, Observation
 from .sources import MARK, PAIRS, source_index
@@ -118,6 +121,11 @@ def reference(text):
             return None
         if target.rstrip("。！？!?；;"):
             number = (named[2], ordinal(named[1])) if named[1] else None
+            # Compare actor-medial and leading dates alike. The original
+            # coordinates and text stay in the independently bound witness.
+            stamp, action = event_at(target)
+            if stamp:
+                target = stamp["day"] + (stamp["clock"] or "") + action
             return number, target
     return None
 
@@ -495,7 +503,7 @@ def receipt_terms(row, sentence):
     # A local quote is one reception. A short model quote can omit the actor.
     quote = SPACE.sub("", row["evidence"][0]["quote"])
     if actor in quote:
-        sentence = STORY_LEAD.sub("", quote)
+        _, sentence = event_at(quote)
     elif sentence.count(actor) != 1:
         return
     for clause in re.split("[，,。！？；;]", sentence):
@@ -528,7 +536,7 @@ def claim_terms(row):
     frame = assertion_frame(dict(row, source="local"))
     if not frame:
         return
-    sentence = STORY_LEAD.sub("", SPACE.sub("", frame)).rstrip("。！？；;!?")
+    _, sentence = event_at(SPACE.sub("", frame).rstrip("。！？；;!?"))
     if row["kind"] == "object" or re.search("[，,]", sentence):
         yield "", "sentence", sentence
     if row["kind"] == "choice":
@@ -634,18 +642,24 @@ def matched_claim(row, ending, target):
         extent = evidence["end"] + len(row.get("sentence_suffix") or "")
         return "statement" if evidence["paragraph_id"] == pid and extent >= end else None
     sentence = SPACE.sub("", frame).rstrip("。！？；;!?")
+    time, sentence = event_at(sentence)
     if stamp := STORY_LEAD.match(target):
-        day = day_number(stamp["day"])
-        if day is None or day != row.get("story_order"):
+        if row["kind"] == "knowledge":
+            own, _ = event_at(SPACE.sub("", row["evidence"][0]["quote"]))
+            time = own or time
+            if row["source"] == "local" and not own:
+                time = preceding_time(row.get("sentence_prefix") or "", time)
+        day, clock = time_key(stamp)
+        if not time or day is None:
             return None
-        if stamp["clock"]:
-            time = STORY_LEAD.match(sentence)
-            if not time or time["clock"] != stamp["clock"]:
-                return None
+        actual_day, actual_clock = time_key(time)
+        if actual_day != day or (clock and actual_clock != clock):
+            return None
+        if isinstance(day, int) and day != row.get("story_order"):
+            return None
         target = target[stamp.end() :]
     elif DAY.match(target):
         return None
-    sentence = STORY_LEAD.sub("", sentence)
     # A denial of the entire sentence challenges every supported part at
     # that location. A denial naming only one participant takes the narrow path.
     if denied(target, sentence):

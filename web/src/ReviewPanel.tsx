@@ -159,23 +159,35 @@ export function ReviewPanel({
   const wide = showPrimary && (fullWidth ?? (long || needsRoom));
   useLayoutEffect(() => {
     const aside = panel.current;
-    if (
-      !aside ||
-      !showPrimary ||
-      checking ||
-      fullWidth !== undefined ||
-      window.innerWidth < 986
-    )
+    if (!aside || !showPrimary || checking || fullWidth !== undefined || wide)
       return;
-    const cards = aside.querySelectorAll<HTMLElement>(".report > .critique");
-    const last = cards[cards.length - 1];
-    if (
-      last &&
-      last.getBoundingClientRect().bottom >
-        aside.getBoundingClientRect().bottom - 12
-    )
-      setNeedsRoom(true);
+    const report = aside.querySelector(".report");
+    if (!report) return;
+    const measure = () => {
+      // Keep the author's place while reading details or composing feedback.
+      if (
+        window.innerWidth < 986 ||
+        aside.scrollTop ||
+        report.querySelector("details[open]")
+      )
+        return;
+      const cards = report.querySelectorAll(":scope > .critique");
+      const last = cards[cards.length - 1];
+      if (
+        last &&
+        last.getBoundingClientRect().bottom >
+          aside.getBoundingClientRect().bottom - 12
+      )
+        setNeedsRoom(true);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(aside);
+    observer.observe(report);
+    return () => observer.disconnect();
   }, [
+    wide,
+    readError,
     review?.report_revision,
     review?.run_id,
     checking,

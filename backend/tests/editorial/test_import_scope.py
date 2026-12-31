@@ -5,7 +5,7 @@ from uuid import UUID
 import pytest
 from test_worker import command, run_queue
 
-from tests.editorial.conftest import finish_fixture_jobs
+from tests.editorial.conftest import finish_fixture_jobs, operation
 from tests.test_transfer import assert_exports, publish_text
 
 
@@ -105,6 +105,9 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
 @pytest.mark.parametrize(
     "opening, first_text, break_before, heading, revelation",
     [
+        ("第一章 暮霞", "雨停了。", "\n", "第二章 说的就是你！", "她慢慢抬头。"),
+        ("第一章 暮霞", "雨停了。", "\n", "第二章 说的都是真话", "她慢慢抬头。"),
+        ("第一章 秋江", "潮水又涨了。", "", "第２章　讲过的原来是他？", "江心浮出一片白帆。"),
         ("第一章、古寺", "寒山脚下。", "\n", "第二章、三卷天书", "石匣中有一面铜镜。"),
         ("第一章、古寺", "寒山脚下。", "\n", "第二章、三回合定胜负", "石匣中有一面铜镜。"),
         ("第一章、古寺", "寒山脚下。", "\n", "第二章、第二回合", "石匣中有一面铜镜。"),
@@ -256,3 +259,65 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
                 "谜底揭晓",
             )
         )
+
+
+async def test_only_an_unresolved_heading_at_the_read_endpoint_requires_an_explicit_cut(
+    manuscript, provider
+):
+    client, path, _ = manuscript
+    candidate = "第二章 讲的全是旧事"
+    visible = "山路上只有一行脚印。"
+    later = "云深处藏着山门。"
+    text = f"第一章：回家\n{visible}\n{candidate}\n{later}\n第二章：次日\n夜雨。"
+    _, view = await publish_text(client, path, text)
+    first, second = (await assert_exports(client, path, text))["chapters"]
+    assert len(view["imports"][0]["warnings"]) == 1
+    assert first["paragraphs"][1]["text"] == candidate
+
+    async def request(chapter, mode="reader", context="prefix", **values):
+        return await client.post(
+            path + "/reviews",
+            json=command(
+                mode=mode,
+                scope="chapter",
+                context=context,
+                chapter_id=chapter["id"],
+                version=chapter["version"],
+                **values,
+            ),
+        )
+
+    jobs = (await client.get(path + "/jobs")).json()
+    for mode, context in [("reader", "prefix"), ("reader", "target"), ("full", "prefix")]:
+        denied = await request(first, mode=mode, context=context)
+        assert denied.status_code == 422 and "只读到当前选段末尾" in denied.json()["detail"]
+    assert not provider.calls and (await client.get(path + "/jobs")).json() == jobs
+    end = {"paragraph_id": first["paragraphs"][0]["id"], "offset": len(visible)}
+    allowed = await request(first, end=end)
+    review = await run_queue(client, path, allowed.raise_for_status().json())
+    assert review["status"] == "complete" and not review["gaps"]
+    assert [p["text"] for p in provider.calls[0][1]["core"]] == [visible]
+    assert all(s not in str(provider.calls) for s in (candidate, later, "夜雨"))
+    provider.calls.clear()
+    other = await request(second, context="target")
+    assert (await run_queue(client, path, other.raise_for_status().json()))["status"] == "complete"
+    assert visible not in str(provider.calls)
+
+    async def save(chapter, lines):
+        response = await client.put(
+            path + "/chapters/" + chapter["id"],
+            json=operation(
+                base_version=chapter["version"], title=chapter["title"], paragraphs=lines
+            ),
+        )
+        return response.raise_for_status().json()
+
+    moved = await save(first, list(reversed(first["paragraphs"])))
+    assert (await request(moved)).status_code == 422
+    replaced = await save(
+        moved,
+        [{**p, "text": "云散。"} if p["text"] == candidate else p for p in moved["paragraphs"]],
+    )
+    cleared = await request(replaced)
+    assert cleared.status_code == 200
+    assert (await run_queue(client, path, cleared.json()))["status"] == "partial"

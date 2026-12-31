@@ -1,7 +1,8 @@
 """Flag direct counterexamples to an objective premise for human review."""
 
 import re
-from itertools import groupby
+from itertools import groupby, pairwise
+from typing import NamedTuple
 
 from app.memory import local
 from app.memory.boundaries import denied, direct_denial, named_references, reference
@@ -11,19 +12,24 @@ from app.memory.sources import introduction, source_index
 
 from .anchors import merge_intervals
 from .events import (
+    CORRECTION,
     CURRENT,
     DATED,
+    MODIFIER,
+    MOMENT,
     UNCERTAIN,
-    action_pattern,
-    different_dated_action,
+    attributed_source,
+    cited_actions,
     events,
     finding_statements,
     reported_events,
     story_time,
+    time_parts,
     time_supports,
 )
+from .events import DENIAL as ACTION_DENIAL
 from .intent import QUOTED, compact
-from .reading import Locator, citation
+from .reading import Locator, Span, citation
 
 # These are vetoes, not inferences about a character or the story. A new time,
 # perspective or hypothetical must not become a competing observation.
@@ -41,7 +47,6 @@ NEGATION = re.compile(r"不|没|未|无|别|莫|否认|从未")
 DENIAL = re.compile(r"^(?:并|仍|还|一直|始终|从)?(?:没有|没|未曾|未|不曾)")
 ACTION = re.compile(r"^(?:轻轻|重重|悄悄|当场|亲自|直接|已经|又|便|就|也|正|已)*")
 NUMBER = r"[一二三四五六七八九十两几\d]+"
-CORRECTION = re.compile(r"^(?:更正|订正|勘误|前文有误|原记录有误)[:,]")
 RETRACT = re.compile(r"^(?:上句|上一句|上文|上一条|上一段|这句|这条记录)(?:有误|不实|作废|记错了)$")
 
 
@@ -67,10 +72,10 @@ def visible_statements(visible):
 
 
 def adjacent(old, span, row, part):
-    if old.chapter_id != row.chapter_id:
+    if old.chapter_id != row.chapter_id or old.version != row.version:
         return False
     if old.ref == row.ref:
-        return span.end() == part.start()
+        return old.start == row.start and span.end() == part.start()
     return (
         old.index + 1 == row.index
         and span.end() == len(old.text)
@@ -79,11 +84,22 @@ def adjacent(old, span, row, part):
     )
 
 
-def dated_evidence(fact, visible):
-    """Return a direct counterexample or support from the actual check, in manuscript order."""
-    pattern = action_pattern(fact, dated=True)
-    if not pattern or fact.subject in INDEFINITE_ACTORS:
-        return None, None
+class ActionRecord(NamedTuple):
+    polarities: set[bool]
+    row: Span
+    part: re.Match
+    correction: bool
+
+    def evidence(self, visible):
+        quote = self.row.text[self.part.start() : self.part.end()]
+        if len(quote) > 1200:
+            return None
+        start = self.row.start + self.part.start()
+        return citation(Locator(ref=self.row.ref, start=start, quote=quote), visible)
+
+
+def action_records(fact, visible, claimed, *, relative):
+    """Read dated statements once, retaining explicit correction and retraction scope."""
     # A plan, letter or attributed claim can begin in the preceding paragraph.
     # Use only an adjacent visible introduction and release it after the first sentence.
     introduced = {
@@ -96,45 +112,174 @@ def dated_evidence(fact, visible):
         if not part.start() and (row.chapter_id, row.version, row.index) in introduced:
             continue
         if records and RETRACT.fullmatch(sentence):
-            _, old, span = records[-1]
-            if adjacent(old, span, row, part):
+            previous = records[-1]
+            if adjacent(previous.row, previous.part, row, part):
                 records.pop()
             continue
         if QUALIFIED.search(sentence) or UNCERTAIN.search(sentence):
             continue
         action = CORRECTION.sub("", sentence)
-        match = pattern.fullmatch(action)
-        if not match:
+        # Keep the full statement as the witness, but require all parts of
+        # the event to bind in a single clause under the same explicit date.
+        polarities = set()
+        for start, end, when, positive in events(fact, action, strict=True):
+            if time_parts(when) != time_parts(claimed):
+                continue
+            if relative:
+                # A new narrative frame or an additional action can reset
+                # the reference of yesterday even in a single paragraph.
+                prefix = action[:start].rstrip(",")
+                if end != len(action) or (prefix and story_time(prefix) != when):
+                    continue
+            polarities.add(positive)
+        if not polarities:
             continue
-        if action != sentence:
+        if action != sentence and not relative:
             # Only an explicit correction of this exact dated event can supersede it.
             records.clear()
-        records.append((not match["negative"], row, part))
+        records.append(ActionRecord(polarities, row, part, action != sentence))
+    return records
+
+
+def adjacent_counter(fact, source, records, visible):
+    """A relative date can raise a local doubt, never supply remote support."""
+    for earlier, later in pairwise(records):
+        if not adjacent(earlier.row, earlier.part, later.row, later.part):
+            continue
+        if earlier.polarities == later.polarities:
+            continue
+        # A later direct correction can displace the earlier account. The
+        # mere fact that one side describes a recording grants it no priority.
+        cited, opposite = (
+            (earlier, later) if fact.positive in earlier.polarities else (later, earlier)
+        )
+        if cited is later and later.correction:
+            continue
+        _, row, span, _ = cited
+        if (
+            row.paragraph_id != source.paragraph_id
+            or row.start + span.start() >= source.end
+            or row.start + span.end() <= source.start
+        ):
+            continue
+        if counter := opposite.evidence(visible):
+            return counter
+    return None
+
+
+def dated_evidence(fact, source, visible):
+    """Return only evidence from the actual check in manuscript order."""
+    claimed = story_time(fact.time)
+    relative = bool(re.match(r"[今昨明前后][日天早晚夜]", claimed) and MOMENT.fullmatch(claimed))
+    if not (relative or DATED.fullmatch(claimed)) or fact.subject in INDEFINITE_ACTORS:
+        return None, None
+    if relative:
+        visible = [
+            row
+            for row in visible
+            if row.chapter_id == str(source.chapter_id) and row.version == source.version
+        ]
+    records = action_records(fact, visible, claimed, relative=relative)
+    if relative:
+        return adjacent_counter(fact, source, records, visible), None
     support = None
-    for positive, row, part in records:
-        quote = row.text[part.start() : part.end()]
-        if len(quote) <= 1200:
-            locator = Locator(ref=row.ref, start=row.start + part.start(), quote=quote)
-            if positive != fact.positive:
-                return citation(locator, visible), None
+    for record in records:
+        if evidence := record.evidence(visible):
+            if record.polarities != {fact.positive}:
+                return evidence, None
             if not support:
-                support = citation(locator, visible)
+                support = evidence
     return None, support
 
 
-def unsupported_assertion(finding, fact):
-    """A literal assertion needs an anchor for this action, not just a related word."""
-    if len(finding.evidence) != 1:
-        return False
-    quote = compact(finding.evidence[0].quote)
-    related = any(compact(word) in quote for word in (fact.subject, fact.predicate, fact.object))
-    paraphrase = set(fact.predicate).intersection(quote) and set(fact.object).intersection(quote)
-    if (related or paraphrase) and not different_dated_action(fact, quote, local.CHANNEL):
-        return False
+def reading_aliases(actor, source, visible):
+    """Permit a familiar address or a direct, unambiguous in-scope declaration.
+
+    Only a complete statement before this action may introduce a new name.
+    A second use outside that declaration and the citation could belong to
+    another person. Leave the binding unresolved rather than pool identities.
+    """
+    if not actor:
+        return []
+    rows = merge_intervals(row for row in visible if row.chapter_id)
+    chapter = [
+        row
+        for row in rows
+        if row.chapter_id == str(source.chapter_id) and row.version == source.version
+    ]
+    bound = next(
+        (i for i, row in enumerate(chapter) if row.paragraph_id == source.paragraph_id), None
+    )
+    if bound is None or any(namesake_denial(row.text, actor) for row in rows):
+        return []
+    candidates = {prefix + actor[-1]: None for prefix in "阿小老"}
+    if bound and complete_prefix(chapter):
+        previous = chapter[bound - 1]
+        text = compact(previous.text)
+        speaker = source_index(chapter_passages(chapter), clipped=True)
+        if text.endswith("。") and not speaker(bound - 1, 0, ""):
+            declaration = local.ALIAS.fullmatch(text[:-1])
+            if declaration and declaration[1] == actor and declaration[2] != "就是":
+                candidates[declaration[3]] = previous
+    aliases = []
+    for name, declaration in candidates.items():
+        if name not in source.quote or chapter[bound].text.count(name) != 1:
+            continue
+        if any(
+            name in row.text and row is not declaration and row is not chapter[bound]
+            for row in rows
+        ):
+            continue
+        aliases.append(name)
+    return aliases
+
+
+def semantic_action(fact, aliases):
+    """Recognise a possible paraphrase, never a literal witness or a counterexample.
+
+    Keep the slots in one clause. Allow familiar forms of address, pronouns,
+    aspect and result complements, classifiers and the 把 construction. Only
+    substitute communication verbs within the same semantic channel.
+    """
+    actor, verb, obj = map(compact, (fact.subject, fact.predicate, fact.object))
+    if not actor or not verb or not obj:
+        return None
+    names = "|".join(map(re.escape, [actor, *aliases]))
+    name = rf"(?:{names}|[他她它]们?|本人|自己)"
+    if channel := local.CHANNEL.fullmatch(verb):
+        predicate = dict(local.CHANNELS)[channel.lastgroup]
+    else:
+        predicate = rf"{re.escape(verb)}|{re.escape(verb[0])}(?:好|完|起来)"
+    determiner = r"[这那一][一二两]?[个只本张件封份枚条盏卷]"
+    noun = rf"(?:(?:{determiner})?{re.escape(obj)}|{determiner}{re.escape(obj[-1])}子?)"
+    # Preserve colloquial container names in a fronted result construction.
+    if obj.endswith(("箱", "盒", "匣")):
+        noun = rf"(?:{noun}|[箱盒匣]子)"
+    fronted = rf"[把将]{noun}(?:{predicate})了?"
+    return re.compile(
+        rf"{name}(?:(?:在|于)?(?P<when>{MOMENT.pattern}))?{MODIFIER}"
+        rf"(?P<qualified>并非|可能|不一定能?)?(?:(?P<negative>{ACTION_DENIAL}){MODIFIER})?"
+        rf"(?:(?:{predicate})(?:了|过|着)?{noun}|{fronted})"
+    )
+
+
+def needs_witness(finding, fact):
+    """Only bind an explicit assertion of this premise, not an interpretation."""
     return any(
         positive == fact.positive and (not when or time_supports(story_time(fact.time), when))
         for _, prose in finding_statements(finding)
         for _, _, when, positive in reported_events(fact, prose)
+    )
+
+
+def has_reading(fact, source, visible):
+    if any(cited_actions(fact, source, visible)):
+        # The literal action has already passed cited_issue's time and polarity checks.
+        return True
+    reading = semantic_action(fact, reading_aliases(compact(fact.subject), source, visible))
+    return reading is not None and any(
+        not when or time_supports(when, story_time(fact.time))
+        for when, _ in cited_actions(fact, source, visible, reading=reading)
     )
 
 
@@ -207,18 +352,21 @@ def named_denial(fact, source, visible):
         for start, end, when, positive in matches:
             if positive != fact.positive:
                 continue
-            # In a compound sentence, another matching clause can disprove
-            # uniqueness even if it cannot independently support this citation.
+            # A dated clause can identify its own occurrence inside a
+            # compound sentence. A bare "now" still needs the whole statement.
+            whole = end == len(raw) - 1 and (
+                not start or story_time(raw[:start]).rstrip(",") == when
+            )
             cited = (
-                len(matches) == 1
-                and end == len(raw) - 1
-                and (not start or story_time(raw[:start]).rstrip(",") == when)
+                (whole or DATED.fullmatch(when))
                 and row.paragraph_id == source.paragraph_id
                 and part.start() + start < source.end
                 and source.start < part.start() + end
                 and time_supports(when, story_time(fact.time))
             )
-            statements.append((raw, raw[start:end], when, cited))
+            # An index match for a different action in this sentence must
+            # never count as a denial of the cited clause.
+            statements.append((raw if whole else "", raw[start:end], when, cited))
     if not any(cited for _, _, _, cited in statements):
         return None
     for rows in chapters.values():
@@ -262,17 +410,25 @@ def evidence_issue(opinion, visible):
     for fact in opinion.facts:
         if fact.channel != "objective" or finding.evidence[fact.source].chapter_id is None:
             continue
-        counter, support = dated_evidence(fact, visible)
+        source = finding.evidence[fact.source]
+        counter, support = dated_evidence(fact, source, visible)
         if counter:
             if counter not in finding.counter:
                 finding.counter.append(counter)
+            if not DATED.fullmatch(story_time(fact.time)):
+                return "相邻原句的动作记载相反，请核实相对时间是否指向同一事件。"
             return "本次核对的原文在同一时点记载了相反的动作，请对照引文和反例复核。"
-        if len(opinion.facts) == 1 and unsupported_assertion(finding, fact):
-            if not support:
+        if (needs_witness(finding, fact) or attributed_source(fact, source)) and not has_reading(
+            fact, source, visible
+        ):
+            # Only a single premise can use the report's singular supplement.
+            # A second premise must have its own correctly bound citation.
+            if not support or len(opinion.facts) != 1:
                 return "所引原句未交代这一动作的主体、行为或对象，缺少可核实的依据。"
-            finding.checked_support = support
-            finding.reason = "原引文未写明这一动作，核验时另有同一时点的原文支持。"
-        source = finding.checked_support or finding.evidence[fact.source]
+            source = support
+            if support not in finding.evidence:
+                finding.checked_support = support
+                finding.reason = "原引文未写明这一动作，核验时另有同一时点的原文支持。"
         if correction := named_denial(fact, source, visible):
             if correction not in finding.counter:
                 finding.counter.append(correction)

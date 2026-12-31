@@ -15,6 +15,7 @@ from app.platform import ExternalUncertain, Job, Stale, chapter, enqueue
 from app.schemas import Title
 
 from .contracts import Search
+from .local import CHANNEL
 from .projection import anchors
 from .search import lookup
 from .store import add_entry, entry, identity, versions
@@ -48,27 +49,46 @@ def frozen_passages(results, order):
     paired = [coordinates(c) for r in results for _, _, c in r.get("corrections", [])]
     selections = []
     links = []
+    dispute_priority = {}
+    selected = set()
     for idx, row in enumerate(results):
         original = row["evidence"][0]
         corrections = row.get("corrections", [])
         if not corrections and coordinates(original) in paired:
             continue
+        priority = idx
         passages = [original]
         for start, end, correction in corrections:
             claim = dict(coordinates(original), start=start, end=end)
-            links.append((claim, coordinates(correction)))
+            change = coordinates(correction)
+            if group := correction.get("disputed"):
+                # Repeated witnesses and their opposite share a budget.
+                # Keep each position once, even when either side ranks first.
+                identity, negative = group
+                priority = dispute_priority.setdefault(identity, priority)
+                pair = (change, claim) if negative else (claim, change)
+                link = (*pair, "disputed")
+                if link not in links:
+                    links.append(link)
+            else:
+                links.append((claim, change))
             if not contains(original, correction):
                 passages.append(correction)
         for evidence in anchors(passages):
+            key = (priority, *coordinates(evidence).values())
+            if key in selected:
+                continue
+            selected.add(key)
             selections.append(
                 {
                     **coordinates(evidence),
-                    "priority": idx,
+                    "priority": priority,
                     "state": row.get("state"),
                     "channel": row.get("channel"),
                     "chapter_order": order[evidence["chapter_id"]],
                 }
             )
+    selections.sort(key=lambda s: s["priority"])
     return selections, links
 
 
@@ -209,17 +229,21 @@ def excerpt(bounds, visible):
     raise ModelFailure("无法在本次可见材料中同时定位原文和更正。")
 
 
-def missing_corrections(links, positive, counter):
-    for claim, correction in links:
-        if any(contains(e, correction) for e in counter):
+def missing_corrections(links, positive, counter, answer, visible):
+    for claim, correction, *kind in links:
+        if kind == ["disputed"]:
+            if any(overlaps(e, claim) or overlaps(e, correction) for e in positive):
+                yield claim, correction
             continue
-        # A quotation from inside the correction can itself repeat the
-        # disputed claim while omitting the verdict.
-        if any(
-            overlaps(e, claim) or (overlaps(e, correction) and not contains(e, correction))
-            for e in positive
-        ):
-            yield claim, correction
+        if not any(overlaps(e, claim) or overlaps(e, correction) for e in positive):
+            continue
+        # Listing a correction in a separate field does not validate an
+        # answer that repeats the disputed action as a fact.
+        if any(contains(e, correction) for e in counter):
+            original = excerpt(claim, visible)["quote"]
+            if not any(verb[0] in answer for verb in CHANNEL.finditer(original)):
+                continue
+        yield claim, correction
 
 
 def bind(job, response, visible, gaps, links):
@@ -231,11 +255,11 @@ def bind(job, response, visible, gaps, links):
         raise ModelFailure("模型所引原句与可见范围不符") from None
     if any(item in positive for item in counter):
         raise ModelFailure("正反两方引文指向同一位置，需重核")
-    if missing := list(missing_corrections(links, positive, counter)):
+    if missing := list(missing_corrections(links, positive, counter, reply.answer, visible)):
         positive = anchors(excerpt(claim, visible) for claim, _ in missing)
         counter = anchors(excerpt(change, visible) for _, change in missing)
         answer = "原文中有更正或反证，不能单凭所引说法确认这件事。请对照下方引文。"
-        gaps = [*gaps, "模型答复未完整列出关联反证，仅展示可核对的原文和更正。"]
+        gaps = [*gaps, "关联反证尚待核实，仅展示可核对的原文。"]
     else:
         answer = reply.answer
         gaps = list(dict.fromkeys(gaps + reply.gaps))

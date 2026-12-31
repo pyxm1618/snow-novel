@@ -55,11 +55,20 @@ INSERTION = re.compile(
     r"改用|直接用|换[为成作]|改写|重写|直接写|替换|[加放补插接][入在到上进]|"
     r"(?:这样|如下)(?:处理|落笔|收尾)"
 )
+# 写作 can name the craft itself. Require a directive or a manuscript target
+# immediately before the verb. A fragment needs a specific manuscript target.
+PROSE_TARGET = re.compile(r"句|段|[末首一这]行|开头|开篇|结尾|收尾|正文|台词|对白|原文")
+WORDING = re.compile(
+    r"(?:建议|可以|不妨|可|请|应当?|最好|直接|试着|此处|这里|把它|将它|“”|"
+    rf"{PROSE_TARGET.pattern})写作{INTRO}$"
+)
+DRAFT_LABEL = re.compile(
+    r"(?:新稿|改稿|改写稿|重写稿|(?:示范|试写)一[句段]|示范(?:稿|版本?|写法|段落)?|示例(?:稿|版本|段落))"
+    r"(?:如下|是|为)?$"
+)
 # A quotation consumes its own punctuation. A colon outside it can instead
 # introduce a complete unquoted sentence.
-PASSAGE = re.compile(
-    QUOTED.pattern + r'|[:：][\r\n]*(?P<bare>[^:：。!?！？“‘「『"\r\n]+[。!?！？])'
-)
+PASSAGE = re.compile(QUOTED.pattern + r'|[:：]\s*+(?P<bare>[^:：。!?！？“‘「『"\r\n]+[。!?！？])')
 METRIC = re.compile(
     r"稿费|稿酬|收入|收益|[日月年]入|推荐量|订阅量?|留存率|流失率|追读率?|阅读转化率"
 )
@@ -74,7 +83,7 @@ UNCERTAIN = re.compile(
 )
 
 
-def insertion_requested(lead, *, swap=False):
+def insertion_requested(lead, *, swap=False, fragment=False):
     """Find the governing instruction, keeping a reported or hypothetical use separate."""
     sentence = BOUNDARY.split(QUOTED.sub("“”", lead).rstrip(":。\r\n"))[-1]
     clause = sentence.rsplit(",", 1)[-1]
@@ -83,6 +92,17 @@ def insertion_requested(lead, *, swap=False):
     if swap:
         verb = OFFER.search(clause)
         return bool(verb and action_prefix(clause[: verb.start()])[1])
+    verb = DRAFT_LABEL.search(clause)
+    if not verb and (not fragment or PROSE_TARGET.search(clause)):
+        verb = WORDING.search(clause)
+    if (
+        verb
+        and not re.search(r"是否|能否|(?:不|无法|不能)确定", clause[: verb.start()])
+        and action_prefix(clause[: verb.start()])[1]
+    ):
+        return True
+    if fragment:
+        return False
     verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
     if not verb and clause.endswith("写"):
         # The object is the whole following sentence. The editor may qualify
@@ -105,12 +125,19 @@ def unsafe_statement(text, sources):
     pieces = []
     start = 0
     for passage in PASSAGE.finditer(text):
-        words = passage["bare"] or passage[0][1:-1]
-        tail = text[passage.end() :].lstrip(" ")
+        words = (passage["bare"] or passage[0][1:-1]).strip()
+        tail = text[passage.end() :].lstrip(" \t　")
         swap = not passage["bare"] and SWAP.match(compact(tail))
         if not words.endswith(SENTENCE_END) and not (
             swap and TEXT_TARGET.match(swap.string[swap.end() :])
         ):
+            if (
+                words
+                and (not tail or tail.startswith(SENTENCE_END))
+                and not any(words in source for source in sources)
+                and insertion_requested(compact(text[: passage.start()]), fragment=True)
+            ):
+                return True
             continue
         if any(words in source for source in sources):
             # Keep the object of a replacement visible to the grammar. Its

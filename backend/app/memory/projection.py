@@ -489,6 +489,7 @@ def phases(relations):
 def projection(view, rows, changes, *, pairs, partial=False):
     from .changes import replay
     from .diagnostics import compare
+    from .disputes import reconcile_disputes
 
     lib = Library(
         view,
@@ -507,6 +508,7 @@ def projection(view, rows, changes, *, pairs, partial=False):
         else:
             lib.retire(change)
     owners = fold_people(lib)
+    reconcile_disputes(lib, owners)
     automatic(lib, owners)
     replay(lib, owners, alerts=False)
     phases(lib.bucket("relation").values())

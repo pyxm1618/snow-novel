@@ -280,7 +280,7 @@ def warm_chapter(ctx, local):
 
 
 async def cold_chapter(ctx, full, local):
-    from sqlalchemy import and_, func, or_
+    from sqlalchemy import and_, func, or_, tuple_
 
     from .models import Observation
     from .projection import participants, projection
@@ -332,6 +332,15 @@ async def cold_chapter(ctx, full, local):
             and_(
                 Observation.kind == "relation",
                 or_(Observation.subject.in_(actors), Observation.target.in_(actors)),
+            )
+        )
+    moments = {(r["subject"], r["event_point"]) for r in own if r.get("event_point")}
+    if moments:
+        # Extend the existing related-row fetch, not the chapter or manuscript scan.
+        related.append(
+            and_(
+                Observation.kind == "knowledge",
+                tuple_(Observation.subject, Observation.detail["event_point"].astext).in_(moments),
             )
         )
     if bound_names:

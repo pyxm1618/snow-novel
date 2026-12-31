@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 13
+PARSER_VERSION = 14
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -238,7 +238,7 @@ def numbered_continuation(tail, kind, layout):
     return "后续编号可能是章节列举，无法确认题名"
 
 
-def attributed_prose(tail, style):
+def v13_attributed_prose(tail, style):
     """A chapter can be the source of a claim, including a quoted or disputed one."""
     if style == "explicit":
         return False
@@ -259,6 +259,65 @@ def attributed_prose(tail, style):
     return bool(re.search(r".(?:是|并非|纯属|实属|与事实|与真相|有误|不实|失实)", claim))
 
 
+# A possessive particle or locative links the following subject to the chapter.
+# Do not mistake the initial character of a word such as 中原 for a locative.
+CHAPTER_SUBJECT = re.compile(r"(?:[里中](?:的|关于|有关|所述|(?=[这那]))|的(?=[这那]))(?=.)")
+CHAPTER_EVALUATION = re.compile(
+    r"(?:写|讲|描写|描述|叙述|安排)得(?:很|太|真|非常|十分|不|有些|比较|相当).+"
+)
+# An adverb can intervene between the nominalised verb and its copula. This
+# is different from a verdict about a *separate* attributed proposition.
+DIRECT_PREDICATE = re.compile(
+    r"(?:原来|竟然|其实|根本|偏偏|完全|到底|究竟|一直|始终|[就正才都全尽皆均俱却只竟也还并不真可又更偏]){0,5}"
+    r"(?:是|非|乃|系|为).+"
+)
+VERDICT = re.compile(
+    r"(?:(?:是|非|属|为|系)(?:一[派场句种则])?(?:真[的话相]?|假[的话]?|事实|谎[言话]|虚构|捏造|杜撰|错误?的?)"
+    r"|(?:与|跟|同|和)(?:事实|实际|实情|真相|现实).+|(?:不|未)属实|有误|不实|失实|不成立"
+    r"|(?:纯属|实属).+|被(?:推翻|否认|更正|证实|撤回))"
+    r"(?:了|吗|呢|吧)?$"
+)
+
+
+def attribution_boundary(tail, style, series, isolated):
+    """Distinguish a chapter-dependent claim from a self-contained title."""
+    if style == "explicit":
+        return None
+    phrase = re.sub(r"[\s\u200b\u200c\u200d\u2060\ufeff]", "", tail).rstrip(STOPS)
+    if CHAPTER_SUBJECT.match(phrase) or (
+        style == "compact"
+        and (re.match(r"的(?!确).", phrase) or CHAPTER_EVALUATION.fullmatch(phrase))
+    ):
+        return False
+    link = CHAPTER_ATTRIBUTION.match(phrase)
+    if not link:
+        return None
+    claim = phrase[link.end() :]
+    if not any(c.isalnum() for c in claim):
+        return "归属句不完整，无法确认题名"
+    linked = phrase.startswith(("中", "里", "末", "所"))
+    compound = re.search(r"[，,；;。！？!?].+", claim)
+    if linked and (style == "compact" or compound):
+        return False
+    verdict = VERDICT.search(claim)
+    if DIRECT_PREDICATE.match(claim):
+        if not linked and (series or (isolated and style == "spaced")):
+            return None
+        if linked or (style == "compact" and verdict):
+            return False
+        return "可能在评论该章节，缺少连续同格式章号或独立题名版式"
+    if verdict or (style == "compact" and compound):
+        return False
+    # A demonstrative can begin a whole noun phrase in a title. Look for a
+    # following assertion before treating it as a comment on the named chapter.
+    if (linked or style == "compact") and re.match(
+        r"(?:[这那其]|[^的]+的).+?(?:早已|早就|已经|根本|仍然|从未|并不|并未|已被|[却又才都]被).+",
+        claim,
+    ):
+        return False
+    return None
+
+
 def title_boundary(
     suffix, kind, index, previous_title, preceding_line, section_start, before_blank, version
 ):
@@ -268,7 +327,7 @@ def title_boundary(
     tail = suffix.lstrip()
     if not tail:
         return True
-    if version >= 13 and kind in "章回" and attributed_prose(tail, style):
+    if version == 13 and kind in "章回" and v13_attributed_prose(tail, style):
         return False
     if version == 11 and ENUMERATION.match(tail):
         # Preserve the prefix-only decision for interrupted v11 uploads.
@@ -276,6 +335,15 @@ def title_boundary(
     prior = HEADING.match(previous_title)
     consecutive = prior is not None and ordinal(prior[1]) + 1 == index
     parallel = consecutive and title_style(prior[3], marks) == style
+    if version >= 14 and kind in "章回":
+        decision = attribution_boundary(
+            tail,
+            style,
+            parallel and prior[2] == kind,
+            section_start and (before_blank or (not prior and index == 1)),
+        )
+        if decision is not None:
+            return decision
     if version >= 12:
         matching = parallel and prior[2] == kind and prior[3].lstrip().startswith("、")
         decision = numbered_continuation(tail, kind, section_start or before_blank or matching)
@@ -480,6 +548,7 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
     body_start = prefix
     after_break = True
     boundary_issue = False
+    uncertain_headings = {}
 
     def section(end: int):
         if end - start > MAX_SECTION:
@@ -488,6 +557,8 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
         parts = {"body_start": body_start, "endings": endings, "kind": kind}
         if upload.parser_version >= 4 and boundary_issue:
             parts["boundary_issue"] = True
+        if uncertain_headings:
+            parts["uncertain_headings"] = uncertain_headings
         return Staged(
             owner_id=upload.owner_id,
             book_id=upload.book_id,
@@ -551,6 +622,7 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
                 start = byte
             paragraphs, endings = [], []
             kind, number, title, mixed = found
+            uncertain_headings = {}
             boundary_issue = mixed
             if mixed:
                 warnings.append(f"字节 {byte} 处编号混用数字，按第 {number} {kind} 识别，请核对")
@@ -581,6 +653,10 @@ def parse(raw: bytes, upload: Upload, warnings: list[str]) -> Iterator[Staged]:
             warnings.append(f"字节 {byte} 处疑似章标题，{found}，保留为正文，请核对")
             boundary_issue = True
         paragraphs.append(paragraph(upload, byte, text))
+        if upload.parser_version >= 14 and isinstance(found, str):
+            # Identify the uncertain line independently of byte or paragraph
+            # position. An edit can move it, remove it or replace its text.
+            uncertain_headings[paragraphs[-1]["id"]] = hashlib.sha256(text.encode()).hexdigest()
         endings.append(line[len(content) :].decode("ascii"))
         if len(paragraphs) > 100_000 or end - start > MAX_SECTION:
             raise InvalidText(f"字节 {start} 起的单节过长，请补充分章后重试")

@@ -3,7 +3,18 @@
 import pytest
 from test_adjudication import route_for
 from test_revisions import edit, trigger
-from test_worker import begin
+from test_worker import begin, command, run_queue
+
+from tests.memory import conftest as memory
+
+book = memory.book
+offline = memory.offline
+CASES = ["matched", "shared", "new", "mixed", "author", "retrieved", "unbound", "counter"]
+
+
+@pytest.fixture
+async def manuscript(book):
+    return book.client, book.path, await book.append("站台。")
 
 
 def premise(subject, predicate, obj, source, positive=True):
@@ -18,12 +29,7 @@ def premise(subject, predicate, obj, source, positive=True):
     }
 
 
-@pytest.mark.parametrize(
-    "source", ["matched", "shared", "new", "mixed", "author", "retrieved", "unbound", "counter"]
-)
-async def test_only_the_matching_premise_can_supply_a_correction_citation(
-    manuscript, provider, source
-):
+def station_lines(source):
     lines = [
         "检票员说，昨夜旅客没登上列车。",
         "录像拍到旅客昨夜登上了列车。",
@@ -31,10 +37,13 @@ async def test_only_the_matching_premise_can_supply_a_correction_citation(
         "站台逐渐空了。",
         "夜巡员说，站长昨夜锁了门。",
     ]
-    valid = source in {"matched", "shared"}
     if source == "shared":
         lines[1] += lines[2]
-    m = await edit(manuscript, *lines)
+    return lines
+
+
+def station_review(provider, lines, source, *, selected):
+    valid = source in {"matched", "shared"}
     denial, recording, sign, _, door = [
         {"ref": f"p{n}", "quote": line} for n, line in enumerate(lines, 1)
     ]
@@ -49,6 +58,8 @@ async def test_only_the_matching_premise_can_supply_a_correction_citation(
             reply["queries"] = (
                 [{"terms": ["站牌"], "question": "查找站台的记录"}] if source == "retrieved" else []
             )
+            if selected and "objection" not in payload:
+                reply["queries"] = [{"terms": ["锁了门"], "question": "谁锁的门？"}]
         if name == "Draft":
             reply["candidates"][0].update(
                 evidence=[denial, door],
@@ -72,6 +83,10 @@ async def test_only_the_matching_premise_can_supply_a_correction_citation(
                 reply["replacement"].update(
                     evidence=[recording], premises=[{**corrected, "source": 0}], counter=[sign]
                 )
+            if selected:
+                # The original selection is required for scope, never a source
+                # of the replacement's positive boarding premise.
+                reply["replacement"]["evidence"].append(denial)
         if name == "Checks":
             for check, candidate in zip(reply["checks"], payload["candidates"], strict=True):
                 check["premises"] = [True] * len(candidate["premises"])
@@ -82,7 +97,83 @@ async def test_only_the_matching_premise_can_supply_a_correction_citation(
         return reply
 
     provider.answer = answer
+
+
+@pytest.mark.parametrize("source", CASES)
+async def test_old_reports_are_not_objective_witnesses(manuscript, provider, source):
+    lines = station_lines(source)
+    m = await edit(manuscript, *lines)
+    station_review(provider, lines, source, selected=False)
     first = await begin(m, mode="focused", criteria=["叙述距离"])
+    (check,) = [p for name, p, _ in provider.calls if name == "Checks"]
+    assert [s["text"] for s in check["core"]] == lines
+    (finding,) = first["findings"]
+    assert first["status"] == "partial" and finding["status"] == "pending"
+    assert not first["first_screen"] and first["assessments"][0]["score"] is None
+    assert [s["quote"] for s in finding["evidence"]] == [lines[0], lines[4]]
+    assert "缺少" in finding["reason"]
+    assert "checked_support" not in finding
+    assert not any(name == "Grading" for name, _, _ in provider.calls)
+
+
+@pytest.fixture
+async def indexed_station(manuscript, book, offline, source):
+    # A book-context selection needs complete coverage to exercise a scored
+    # appeal. Prepare that coverage independently of the editorial HTTP trace.
+    lines = station_lines(source)
+    lines[0] = "昨夜旅客没登上列车。"
+    lines[1] = "更正：" + lines[1]
+    lines[4] = "站长昨夜锁了门。"
+    m = await edit(manuscript, *lines)
+    await book.work()
+    assert (await book.post("consent", enabled=True)).status_code == 200
+    offline.response.update(
+        summary="站长锁了门。",
+        observations=[
+            {
+                "kind": "person",
+                "name": "站长",
+                "state": "appearance",
+                "summary": "负责锁门",
+                "evidence": [{"ref": "p5", "quote": lines[4]}],
+            }
+        ],
+    )
+    await book.work("memory.extract")
+    assert (await book.get("/memory"))["progress"]["model_done"] == 1
+    return m, lines
+
+
+@pytest.mark.parametrize("source", CASES)
+async def test_only_the_matching_premise_can_supply_a_correction_citation(
+    indexed_station, provider, source
+):
+    m, lines = indexed_station
+    valid = source in {"matched", "shared"}
+    station_review(provider, lines, source, selected=True)
+    client, path, chapter = m
+    start = {"paragraph_id": chapter["paragraphs"][0]["id"], "offset": 0}
+    submitted = await client.post(
+        path + "/reviews",
+        json=command(
+            scope="selection",
+            mode="focused",
+            context="book",
+            criteria=["叙述距离"],
+            chapter_id=chapter["id"],
+            version=chapter["version"],
+            start=start,
+            end={**start, "offset": len(lines[0])},
+        ),
+    )
+    state = submitted.raise_for_status().json()
+    assert state["status"] == "queued"
+    first = await run_queue(client, path, state)
+    assert all("录像拍到" not in str(payload) for _, payload, _ in provider.calls)
+    (check,) = [p for name, p, _ in provider.calls if name == "Checks"]
+    assert [s["text"] for s in check["core"]] == [lines[0]]
+    assert any(s["text"] == lines[4] for s in check["sources"])
+    recording = {"ref": "p2", "quote": lines[1]}
     assert first["status"] == "complete" and first["assessments"][0]["score"] == 7
     provider.calls.clear()
     provider.ruling = "modify"
@@ -106,6 +197,9 @@ async def test_only_the_matching_premise_can_supply_a_correction_citation(
     )
     parent = (await m[0].get(route_for(m, first))).json()
     assert any(name == "Checks" for name, _, _ in provider.calls), child["error"]
+    (correction,) = [p for name, p, _ in provider.calls if name == "Checks"]
+    assert lines[1].startswith("更正：录像拍到旅客昨夜登上了列车。")
+    assert any(s["ref"] == "p2" and s["text"] == lines[1] for s in correction["sources"])
     if source == "retrieved":
         ruling = next(p for name, p, _ in provider.calls if name == "Ruling")
         assert any(s["ref"] == "p3" for s in ruling["core"] + ruling["sources"])
