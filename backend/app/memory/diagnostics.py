@@ -170,6 +170,11 @@ def object_claims(chain, original):
 
 def object_history(lib, chain, rules, original):
     """Use only exact story days to establish order. Keep narrative anchors intact."""
+    # A quotation of an earlier state is not a second event or a repair.
+    # The matching verdict, when visible, qualifies the original witness.
+    chain = [item for item in chain if not original[item["id"]].get("chapter_reference")]
+    if not chain:
+        return
     title = chain[0]["title"]
     relevant = [
         rule

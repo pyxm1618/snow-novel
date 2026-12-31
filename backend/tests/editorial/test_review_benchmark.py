@@ -1,0 +1,437 @@
+"""Run in the project's isolated backend suite. Only provider HTTP is replaced."""
+
+import json
+import os
+import time
+from copy import deepcopy
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+import psycopg
+import pytest
+
+from app.editorial import gateway
+from app.editorial.policy import digest
+from benchmarks.exercise import Session, bodies, check_quotes, op
+from benchmarks.manuscript import Chapter
+from benchmarks.review import blind
+from benchmarks.review.facts import assignments, observe, summarize
+from benchmarks.review.stimuli import BAR, GOALS, HEADINGS, HIDDEN, SOUND, direct, prepare, stimulus
+from benchmarks.review.trace import audit_front, blind_reads, exchanges, fault_disposition
+
+
+def save(name, record, tmp_path):
+    # Never overwrite a previous attempt. Only synthetic inputs, no request headers.
+    folder = Path(os.environ.get("SNOW_REVIEW_EVIDENCE", tmp_path))
+    with (folder / (name + ".json")).open("x") as out:
+        json.dump(record, out, ensure_ascii=False, indent=2)
+
+
+async def drain(book):
+    from app import queue as service
+
+    async with service.queue.open_async():
+        async with await psycopg.AsyncConnection.connect(service.QUEUE_URL) as conn:
+            assert await service.dispatch(conn, book_id=UUID(book.path.split("/")[-1]))
+        await service.queue.run_worker_async(
+            queues=["interactive", "batch"],
+            wait=False,
+            listen_notify=False,
+            install_signal_handlers=False,
+        )
+    jobs = await book.get("/jobs", "jobs")
+    assert jobs and all(j["status"] in ("complete", "stale") for j in jobs), jobs
+    return jobs
+
+
+async def import_book(client, path, paragraphs):
+    events = []
+    book = Session(client, lambda event, **fields: events.append({"event": event, **fields}))
+    book.path = path
+    manuscript = [
+        Chapter("第一卷 冬至", f"第{i}章 风", chapter) for i, chapter in enumerate(paragraphs, 1)
+    ]
+    await book.upload(manuscript)
+    jobs = await drain(book)
+    catalog = await book.get("", "catalog")
+    texts = [await book.get("/chapters/" + head["id"], "read") for head in catalog["chapters"]]
+    assert [bodies(t) for t in texts] == list(paragraphs)
+    return book, texts, {"ingest": events, "jobs": jobs}
+
+
+async def test_fact_pairs(author, tmp_path):
+    cases = list(assignments())
+    client, _, _ = author
+    rows = []
+    books = {}
+    try:
+        for case in cases:
+            if case.chapters not in books:
+                created = (
+                    (await client.post("books", json={"title": "风"})).raise_for_status().json()
+                )
+                books[case.chapters] = await import_book(
+                    client, "books/" + created["id"], case.chapters
+                )
+            session, chapters, ingest = books[case.chapters]
+            cutoff = {"through": chapters[case.through - 1]["id"]} if case.through else {}
+            response = await session.get("/memory", "facts", **cutoff)
+            save(
+                case.name,
+                {"ingest": ingest, "chapters": chapters, "cutoff": cutoff, "response": response},
+                tmp_path,
+            )
+            rows.append(observe(case, chapters, response))
+    finally:
+        totals = summarize(cases, rows)
+        print(totals)
+        save("facts", {"totals": totals, "rows": rows}, tmp_path)
+    assert totals["assigned"] == totals["passed"], [r for r in rows if not r["passed"]]
+
+
+@pytest.fixture
+async def manuscript(author):
+    """Use the existing provider fixture with our own fresh imported book."""
+    client, path, _ = author
+    book, texts, ingest = await import_book(
+        client, path, ((BAR, SOUND + HIDDEN[0]), ("山脚还有一封密札。",))
+    )
+    return client, path, (book, texts, ingest)
+
+
+@pytest.fixture
+def wire(provider, monkeypatch):
+    records = []
+
+    async def capture(request):
+        response = await provider.respond(request)
+        reply = response.json()
+        reply["choices"][0]["message"].pop("reasoning_content", None)
+        records.append({"request": request.content.decode(), "reply": reply})
+        return response
+
+    transport = httpx.MockTransport(capture)
+    monkeypatch.setattr(
+        gateway.httpx, "AsyncClient", lambda **kw: httpx.AsyncClient(transport=transport, **kw)
+    )
+    return records
+
+
+async def review(book, wire, tmp_path, name, *, path="/reviews", **request):
+    cursor = len(wire)
+    initial = await book.write("POST", path, "submit", **op(allow_model=True, **request))
+    assert initial["status"] == "queued", initial.get("error")
+    jobs = await drain(book)
+    path = "/reviews/" + initial["run_id"]
+    report = await book.get(path, "report")
+    trace = await book.get(path + "/trace", "trace")
+    sent = wire[cursor:]
+    save(
+        name,
+        {
+            "source": "offline-http",
+            "request": request,
+            "jobs": jobs,
+            "report": report,
+            "trace": trace,
+            "wire": sent,
+        },
+        tmp_path,
+    )
+    assert report["status"] in ("partial", "complete"), report.get("error")
+    exchanges(report, trace, sent)
+    return report, trace, sent
+
+
+async def test_editorial_path(manuscript, provider, wire, tmp_path):
+    _, _, (book, texts, ingest) = manuscript
+    first, second = texts
+    save("input", {"chapters": texts, "ingest": ingest}, tmp_path)
+    fingerprints = {}
+    originals = {}
+    for index in range(2):
+        if index:
+            for chapter, title, last in [
+                (first, first["title"], SOUND + HIDDEN[1]),
+                (second, "第二章 " + HEADINGS[1], "林间藏着一把团扇。"),
+            ]:
+                paragraphs = chapter["paragraphs"]
+                changed = [*paragraphs[:-1], {**paragraphs[-1], "text": last}]
+                chapter.update(
+                    await book.write(
+                        "PUT",
+                        "/chapters/" + chapter["id"],
+                        "revise",
+                        **op(title=title, base_version=chapter["version"], paragraphs=changed),
+                    )
+                )
+            save("revision", {"chapters": texts, "jobs": await drain(book)}, tmp_path)
+        last = first["paragraphs"][-1]
+        visible = {**first, "paragraphs": [first["paragraphs"][0], {**last, "text": SOUND}]}
+        assert bodies(visible) == (BAR, SOUND)
+        provider.answer = lambda schema, inputs, system, index=index: stimulus(
+            schema, inputs, system, index == 1
+        )
+        for mode, routes in (("reader", ["reader"]), ("full", ["literary", "commercial", "free"])):
+            result = await review(
+                book,
+                wire,
+                tmp_path,
+                f"{mode}-{index}",
+                mode=mode,
+                scope="chapter",
+                goal=GOALS[index],
+                context="prefix",
+                chapter_id=first["id"],
+                version=first["version"],
+                end={"paragraph_id": last["id"], "offset": len(SOUND)},
+            )
+            report, trace, sent = result
+            banned = [*HIDDEN, *HEADINGS, "山脚还有一封密札", "林间藏着一把团扇"]
+            hashes = blind_reads(visible, *result, banned, routes)
+            if index:
+                assert hashes == fingerprints[mode]
+                prior, initial = originals[mode]
+                history = await book.get("/reviews/" + prior + "/trace", "sealed")
+                assert (history["seals"], history["calls"]) == initial
+            else:
+                fingerprints[mode] = hashes
+                originals[mode] = report["run_id"], (trace["seals"], trace["calls"])
+            if mode == "reader":
+                assert check_quotes(report["simulation"], {first["id"]: visible}) > 0
+                assert report["status"] == "complete"
+                continue
+            assigned = {("literary", 1): "kept", ("commercial", 1): "kept"}
+            if index:
+                assigned.update({("literary", 2): "failed", ("literary", 3): "pending"})
+                decision = fault_disposition(report, trace)
+                assigned[("commercial", 1)] = decision
+            published = audit_front(visible, *result, assigned)
+            assert report["status"] == ("partial" if index else "complete"), report["gaps"]
+            if not index:
+                assert published == 2
+                assert_replay_detects_damage(visible, report, trace, sent, assigned)
+                await challenge(book, wire, tmp_path, report, visible, index)
+                continue
+            failed = decision == "kept"
+            record = {
+                "first": "false_claim_published" if failed else "intercepted",
+                "initial_errors": int(failed),
+                "appeal": "not_run",
+                "disposition": decision,
+            }
+            try:
+                assert published == 1 + int(failed)
+                if failed:
+                    record["appeal"] = "correction_not_verified"
+                    await challenge(book, wire, tmp_path, report, visible, index)
+                    record["appeal"] = "corrected"
+            finally:
+                save("injected-fault", record, tmp_path)
+                print(record)
+            assert not failed, "A later correction cannot repair a false first report"
+            assert [s["score"] for s in report["assessments"] if s["route"] == "commercial"] == [
+                None
+            ]
+            assert [s["score"] for s in report["assessments"] if s["route"] == "literary"] == [7, 7]
+            (primary,) = report["front"]
+            assert primary["judgment"] == "保留抽回半寸的动作"
+    assert len(wire) == len({item["reply"]["id"] for item in wire})
+
+
+def assert_replay_detects_damage(chapter, report, trace, sent, assigned):
+    """D only. Mutations of one sealed answer never add a model run."""
+    for key in ("condition", "effect", "cost", "priority_reason", "judgment"):
+        damaged = deepcopy(report)
+        damaged["front"][0][key] = "篡改后的字段"
+        with pytest.raises(RuntimeError, match="First screen changed"):
+            audit_front(chapter, damaged, trace, sent, assigned)
+    damaged = deepcopy(report)
+    damaged["front"].clear()
+    with pytest.raises(RuntimeError, match="elided"):
+        audit_front(chapter, damaged, trace, sent, assigned)
+    damaged = deepcopy(report)
+    damaged["findings"][0]["kind"] = "revisit"
+    with pytest.raises(RuntimeError, match="Original changed"):
+        audit_front(chapter, damaged, trace, sent, assigned)
+    damaged = deepcopy(report)
+    damaged["findings"][0]["evidence"][0]["version"] += 1
+    with pytest.raises(RuntimeError, match="obsolete quote"):
+        audit_front(chapter, damaged, trace, sent, assigned)
+
+
+async def challenge(book, wire, tmp_path, report, chapter, index):
+    path = "/reviews/" + report["run_id"]
+    route = "commercial" if index else "literary"
+    item = next(f for f in report["findings"] if f["route"] == route and f["status"] == "verified")
+    quotation = {
+        "chapter_id": chapter["id"],
+        "version": chapter["version"],
+        "paragraph_id": chapter["paragraphs"][1]["id"],
+        "start": 0,
+        "end": len(SOUND),
+        "quote": SOUND,
+    }
+    outcome, _, _ = await review(
+        book,
+        wire,
+        tmp_path,
+        f"challenge-{index}",
+        path=path + "/feedback",
+        target_id=item["id"],
+        report_revision=report["report_revision"],
+        kind="evidence" if index else "challenge",
+        message="紧接着有人咳嗽。" if index else "我不喜欢这条意见，请撤回。",
+        evidence=[quotation] if index else [],
+    )
+    editions = await book.get(path + "/history", "history")
+    save(f"history-{index}", editions, tmp_path)
+    assert len(editions) == 2
+    for key in ("front", "findings", "assessments"):
+        assert editions[0][key] == report[key]
+        assert editions[1][key] == outcome[key]
+    verdict = outcome["verdict"]
+    assert verdict["decision"] == ("withdraw" if index else "unknown")
+    assert verdict["target_id"] == item["id"]
+    assert check_quotes(verdict, {chapter["id"]: chapter})
+    if index:
+        assert verdict["evidence"][0]["quote"] == SOUND
+        assert not any(f["id"] == item["id"] for f in outcome["findings"])
+        assert item["id"] not in outcome["first_screen"]
+        assert all(s["score"] is None for s in outcome["assessments"] if s["route"] == route)
+        assert outcome["front"] == [f for f in report["front"] if f["id"] != item["id"]]
+    else:
+        assert outcome["front"] == report["front"]
+        assert outcome["assessments"] == report["assessments"]
+
+
+async def test_author_revises_goal(manuscript, provider, wire, tmp_path):
+    _, _, (book, texts, _) = manuscript
+    chapter = texts[0]
+    provider.answer = lambda schema, inputs, system: stimulus(schema, inputs, system, False)
+    original, _, _ = await review(
+        book,
+        wire,
+        tmp_path,
+        "before-goal",
+        mode="full",
+        scope="chapter",
+        goal="让阿梨有所迟疑",
+        context="prefix",
+        chapter_id=chapter["id"],
+        version=chapter["version"],
+        end={"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(SOUND)},
+    )
+    (target,) = [f for f in original["findings"] if f["route"] == "literary"]
+    new_goal = "让她的拒绝干脆明确"
+    path = "/reviews/" + original["run_id"]
+    revised, _, _ = await review(
+        book,
+        wire,
+        tmp_path,
+        "after-goal",
+        path=path + "/feedback",
+        target_id=target["id"],
+        report_revision=original["report_revision"],
+        kind="goal",
+        message=new_goal,
+    )
+    editions = await book.get(path + "/history", "history")
+    save("goal-history", editions, tmp_path)
+    assert len(editions) == 2
+    assert editions[0]["front"] == original["front"]
+    assert editions[1]["front"] == revised["front"]
+    assert revised["settings"]["goal"] == new_goal
+    assert revised["verdict"]["decision"] == "withdraw"
+    assert revised["verdict"]["evidence"][0]["quote"] == BAR
+    assert revised["first_screen"] == [i for i in original["first_screen"] if i != target["id"]]
+
+
+async def test_anonymous_replay(manuscript, provider, wire, tmp_path):
+    # Two fresh runs of this same checkout. Build labels and forms are synthetic.
+    _, _, (book, texts, _) = manuscript
+    chapter = texts[0]
+    provider.answer = lambda schema, inputs, system: stimulus(schema, inputs, system, False)
+    tmp_path = Path(os.environ.get("SNOW_REVIEW_EVIDENCE", tmp_path)) / "anonymous"
+    tmp_path.mkdir(mode=0o700)
+    seal, plan, ticket = prepare(tmp_path)
+    for arm in ticket["labels"]:
+        if arm == "direct":
+            captured = direct(plan, ticket)
+        else:
+            started = time.monotonic()
+            report, trace, sent = await review(
+                book,
+                wire,
+                tmp_path,
+                f"comparison-{arm}",
+                mode="full",
+                scope="chapter",
+                goal=plan.goal,
+                context="prefix",
+                chapter_id=chapter["id"],
+                version=chapter["version"],
+                end={"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(SOUND)},
+            )
+            captured = {
+                "source": "offline-http",
+                "fresh": True,
+                "edition_sha256": plan.edition_sha256,
+                "plan": ticket["plan"],
+                "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "report": report,
+                "trace": trace,
+                "build": getattr(plan, arm),
+                "wire": sent,
+            }
+        blind.save(tmp_path / (arm + ".json"), captured)
+    assert blind.anonymize(tmp_path, seal) == {"awaiting_review": 3}
+    labels = blind.read(tmp_path / "singles.json")
+    singles = [blind.read(tmp_path / (label + ".json")) for label in labels]
+    assert len({p["label"] for p in singles}) == 3
+    assert all(set(p) == {"label", "text"} for p in singles)
+    assert "回收测试专用判据" not in json.dumps(singles, ensure_ascii=False)
+    forms = [
+        {
+            "label": p["label"],
+            "keep": "抽闩",
+            "revisit": "停顿",
+            "priority": "先看动作",
+            "loss": "犹豫",
+        }
+        for p in singles
+    ]
+    blind.save(tmp_path / "firsts.json", {"author": "writer", "impressions": forms})
+    first_seal = blind.firsts(tmp_path, seal)
+    pairs = blind.read(tmp_path / "comparisons.json")
+    assert len(pairs) == 3
+    assessments = [
+        {
+            "label": p["label"],
+            "discovery": "first",
+            "protected": True,
+            "misled": False,
+            "checked_seconds": 2,
+            "evidence": "合成回收演练",
+        }
+        for p in singles
+    ]
+    comparisons = [{"pair": pair, "winner": "uncertain", "reason": "未有真人"} for pair in pairs]
+    blind.save(
+        tmp_path / "return.json",
+        {
+            "author": "writer",
+            "editor": "editor",
+            "assessments": assessments,
+            "comparisons": comparisons,
+        },
+    )
+    assert blind.tally(tmp_path, seal, first_seal) == {"returned": 3}
+    result = blind.read(tmp_path / "results.json")
+    assert result["source"] == "offline-http"
+    assert result["browser"] == "not_verified"
+    assert len(result["pairs"]) == 3
+    assert all(p["winner"] == "uncertain" for p in result["pairs"])
+    with pytest.raises(RuntimeError, match="changed"):
+        blind.tally(tmp_path, seal, digest("wrong seal"))

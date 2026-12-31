@@ -29,6 +29,7 @@ async def manuscript(author):
         ("第二章：薄雾。", "为空"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 我看了两遍\n天晴。", "疑似章标题"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 读了三遍才懂\n天晴。", "疑似章标题"),
+        ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章、三卷经书\n天晴。", "疑似章标题"),
         ("第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看完密信，拔剑！\n雾散。", "疑似章标题"),
         (
             "第二章：薄雾。\n雨还在下。钟楼没有响。\n第五章 她看了三遍，发现了逃犯\n雾散。",
@@ -104,6 +105,11 @@ async def test_only_authorized_chapters_affect_the_boundary_warning(manuscript, 
 @pytest.mark.parametrize(
     "opening, first_text, break_before, heading, revelation",
     [
+        ("第一章、古寺", "寒山脚下。", "\n", "第二章、三卷天书", "石匣中有一面铜镜。"),
+        ("第一章、古寺", "寒山脚下。", "\n", "第二章、三回合定胜负", "石匣中有一面铜镜。"),
+        ("第一章、古寺", "寒山脚下。", "\n", "第二章、第二回合", "石匣中有一面铜镜。"),
+        ("第一章、古寺", "寒山脚下。", "\n", "第二章、七卷残经", "石匣中有一面铜镜。"),
+        ("第一章、古寺", "寒山脚下。", "\n", "第二章、三卷经文藏在佛像内", "石匣中有一面铜镜。"),
         (
             "第一章：旧账",
             "她找到一本收支簿。",
@@ -195,7 +201,7 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
         return result
 
     provider.answer = quote_visible_text
-    for cut in [None, 5]:
+    for cut in [None, min(5, len(first_text) - 1)]:
         provider.calls.clear()
         options = {"end": {"paragraph_id": visible["id"], "offset": cut}} if cut else {}
         result = await client.post(
@@ -231,6 +237,8 @@ async def test_matched_heading_series_freezes_only_the_visible_chapter_and_cut(
                 last["id"],
                 heading,
                 revelation,
+                "石匣",
+                "铜镜",
                 "读了三遍才懂",
                 "才明白",
                 "最后一页",

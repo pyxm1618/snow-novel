@@ -11,7 +11,7 @@ NUMERALS = "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆�
 HEADING = re.compile(rf"^第\s*([0-9０-９{NUMERALS}]+)\s*([章回卷])([^\r\n]*)$")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 MAX_SECTION = 4 * 1024 * 1024
-PARSER_VERSION = 11
+PARSER_VERSION = 12
 TITLE_MARKS = ":：﹕·—–-－【（(．."
 STOPS = "。．｡.？！?!"
 CLAUSES = "，,；;、"
@@ -25,7 +25,19 @@ REFERENCE = re.compile(
 )
 MENTION = re.compile(rf"第\s*([0-9０-９{NUMERALS}]{{1,32}})\s*[章回卷]")
 ENUMERATION = re.compile(
-    rf"(?:[、,，和与及或至到]|以及)\s*(?:第\s*)?[0-9０-９{NUMERALS}]+\s*[章回卷]"
+    rf"(?P<link>[、,，和与及或至到]|以及)\s*(?P<ordinal>第\s*)?"
+    rf"[0-9０-９{NUMERALS}]+\s*(?P<unit>[章回卷])"
+)
+# A collective adverb can follow a final unnumbered object or a reader.
+COLLECTIVE = re.compile(
+    r"(?:(?:和|与|及|以及)[^，,。！？]+?)?"
+    r"(?:我|你|他|她|作者|读者|编辑|大家)?(?:都|均|皆|各自|分别|一并|一起|全都|同时)"
+    r"(?P<predicate>.+)"
+)
+LIST_PREDICATE = re.compile(
+    r"(?:我|你|他|她|作者|读者|编辑|大家)?"
+    r"(?:[被是已要有没很太未]|需要|可以|尚未|还没|还是|不再|[里中]的?"
+    r"|[读看翻写改删][过了完得到]|[讲说写]的是|重[读写印])"
 )
 READ_TIMES = rf"好?[几0-9０-９{NUMERALS}]+[遍次回]"
 READ_COUNT = re.compile(rf"^(?:了|过)?{READ_TIMES}")
@@ -186,8 +198,45 @@ def comments_on_chapter(stem: str, style: str, punctuated: bool) -> bool:
     )
 
 
+def numbered_continuation(tail, kind, layout):
+    """Resolve a possible list before treating 、 as a title separator."""
+    item = ENUMERATION.match(tail)
+    if not item:
+        return None
+    rest = tail[item.end() :].strip()
+    multiple = False
+    while following := ENUMERATION.match(rest):
+        multiple = True
+        rest = rest[following.end() :].strip()
+    phrase = rest.rstrip(CLOSERS + STOPS).strip()
+    listed = multiple or bool(item["ordinal"]) or item["unit"] == kind
+    if not phrase and listed:
+        return False
+    comment = phrase.lstrip(CLAUSES).strip()
+    if comments_on_chapter(comment, "compact", rest != phrase):
+        return False
+    collective = COLLECTIVE.fullmatch(comment)
+    if collective and (
+        listed or LIST_PREDICATE.match(collective["predicate"]) or comment.endswith(("了", "吗"))
+    ):
+        return False
+    # Predicate markers following a bare measure can also introduce a noun
+    # modifier ("被遗忘的…"). Do not mistake that for a comment on a list.
+    if (
+        listed
+        and LIST_PREDICATE.match(comment)
+        and (multiple or item["ordinal"] or not re.search("的.+", comment))
+    ):
+        return False
+    # A single unit with an attached continuation may be a measure or the
+    # first character of a compound. Check the whole title as usual.
+    if not multiple and item["link"] == "、" and layout and phrase and phrase[0] not in CLAUSES:
+        return None
+    return "后续编号可能是章节列举，无法确认题名"
+
+
 def title_boundary(
-    suffix, index, previous_title, preceding_line, section_start, before_blank, version
+    suffix, kind, index, previous_title, preceding_line, section_start, before_blank, version
 ):
     """Treat a reading verb with its own object like any other title."""
     marks = TITLE_MARKS + "、" if version >= 10 else TITLE_MARKS
@@ -195,9 +244,17 @@ def title_boundary(
     tail = suffix.lstrip()
     if not tail:
         return True
-    if version >= 11 and ENUMERATION.match(tail):
-        # A second ordinal makes the list separator part of a reference.
+    if version == 11 and ENUMERATION.match(tail):
+        # Preserve the prefix-only decision for interrupted v11 uploads.
         return False
+    prior = HEADING.match(previous_title)
+    consecutive = prior is not None and ordinal(prior[1]) + 1 == index
+    parallel = consecutive and title_style(prior[3], marks) == style
+    if version >= 12:
+        matching = parallel and prior[2] == kind and prior[3].lstrip().startswith("、")
+        decision = numbered_continuation(tail, kind, section_start or before_blank or matching)
+        if decision is not None:
+            return decision
     if style != "explicit" and tail[0] in CLAUSES + "。｡？！?!":
         if version >= 10 and not tail.rstrip(CLOSERS).endswith(tuple(STOPS)):
             return "章号后直接接分句标点，无法确认题名"
@@ -205,9 +262,6 @@ def title_boundary(
     text = tail.lstrip(marks).strip().rstrip(CLOSERS)
     stem = text.rstrip(STOPS)
     punctuated = text != stem
-    prior = HEADING.match(previous_title)
-    consecutive = prior is not None and ordinal(prior[1]) + 1 == index
-    parallel = consecutive and title_style(prior[3], marks) == style
     if version >= 8:
         first, *rest = re.split(f"[{CLAUSES}]", stem, maxsplit=1)
         first = first.strip()
@@ -317,6 +371,7 @@ def heading(
         index = ordinal(number)
         boundary = title_boundary(
             suffix,
+            kind,
             index,
             previous_title,
             preceding_line,

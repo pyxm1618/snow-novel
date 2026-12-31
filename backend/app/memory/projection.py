@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .attribution import qualify
+from .boundaries import reconcile
 from .local import IMPLICIT_RECOVERY, PERSON, RECOVERY, names
 from .store import Window, identity
 
@@ -486,12 +486,18 @@ def phases(relations):
         previous[key] = edge
 
 
-def projection(view, rows, changes, *, partial=False):
+def projection(view, rows, changes, *, pairs, partial=False):
     from .changes import replay
     from .diagnostics import compare
 
     lib = Library(
-        view, [qualify(row) for row in rows], [], {name: {} for name in BUCKET.values()}, [], [], []
+        view,
+        reconcile(rows, pairs),
+        [],
+        {name: {} for name in BUCKET.values()},
+        [view.reference_gap] if view.reference_gap else [],
+        [],
+        [],
     )
     current = view.versions
     for change in changes:

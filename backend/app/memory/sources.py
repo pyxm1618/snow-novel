@@ -17,10 +17,11 @@ DIRECT = re.compile(
 )
 
 
-def source_index(paragraphs):
+def source_index(paragraphs, *, clipped=False):
     """Index outer quotation boundaries once, including nested or multiline dialogue."""
     stack = []
-    boundaries = []
+    spans = {}
+    uncertain_from = None
     continued = {}
     pending = None
     for index, para in enumerate(paragraphs):
@@ -32,18 +33,48 @@ def source_index(paragraphs):
         pending = introduction(text.rstrip()[:-1]) if text.rstrip().endswith(("：", ":")) else None
         for mark in MARK.finditer(text):
             token = mark[0]
-            if stack and token == stack[-1]:
-                stack.pop()
-                if not stack:
-                    boundaries.append((index, mark.end()))
+            if stack and token == stack[-1][0]:
+                _, start = stack.pop()
+                spans[start] = (index, mark.end())
             elif token in PAIRS:
-                if not stack:
-                    boundaries.append((index, mark.start()))
-                stack.append(PAIRS[token])
+                start = index, mark.start()
+                stack.append((PAIRS[token], start))
+                # An orphaned opener still qualifies its own paragraph.
+                spans[start] = (index + 1, 0)
+
+    for _, (index, offset) in stack:
+        # A clipped chapter may simply not have reached the closing mark.
+        # A letter or other explicit introduction also needs independent
+        # verification, unless the next paragraph repeats the opening mark.
+        text = paragraphs[index]["text"]
+        lead = text[:offset].rstrip()
+        if index + 1 < len(paragraphs) and paragraphs[index + 1]["text"].lstrip().startswith(
+            text[offset]
+        ):
+            continue
+        if (
+            clipped
+            or lead.endswith(("：", ":"))
+            or INTRODUCED.search(lead)
+            or (not lead and index in continued)
+        ):
+            uncertain_from = index + 1
+            break
+
+    # In opening order, merge overlapping ranges. A balanced inner quote
+    # still has its own extent if its outer opening mark was a typo.
+    boundaries = []
+    for start, end in spans.items():
+        if boundaries and start <= boundaries[-1]:
+            boundaries[-1] = max(boundaries[-1], end)
+        else:
+            boundaries.extend((start, end))
 
     def source(position, offset, lead):
         if bisect_right(boundaries, (position, offset)) % 2:
             return "claim"
+        if uncertain_from is not None and position >= uncertain_from:
+            return "uncertain"
         if position in continued and lead is not None and offset == len(lead):
             return continued[position]
         if not lead:

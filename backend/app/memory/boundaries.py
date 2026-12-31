@@ -1,0 +1,429 @@
+"""Reconcile explicit, in-scope denials with a uniquely identifiable earlier assertion."""
+
+import re
+from collections import defaultdict
+from itertools import pairwise
+from uuid import UUID
+
+from sqlalchemy import any_, bindparam, func, select
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+
+from app.models import Edition, Head
+from app.parser import HEADING, NUMERALS, ordinal
+
+from .attribution import assertion_frame, qualify
+from .local import (
+    BOUNDARY,
+    CONTENT,
+    DAY,
+    DECIDE,
+    ENDING,
+    EXECUTE,
+    INTACT,
+    INTRO,
+    LAYOUT,
+    SENTENCE,
+    anchor,
+    day_number,
+    followup_status,
+)
+from .models import Batch, Observation
+from .sources import MARK, PAIRS, source_index
+from .store import indexed_scope, scoped
+
+PREVIOUS = re.compile(
+    r"(?:我|作者)?(?:撤回|收回|更正|纠正)?(?:前|上)(?:面)?(?:的)?(?:那|这)?一?句(?:话)?"
+)
+CHAPTER = rf"(?:(?:前|上)一?|第([0-9０-９{NUMERALS}]{{1,32}}))([章回])"
+NAMED = re.compile(CHAPTER + r"(?:中|里|末尾?)?(?:所)?(?:说|写|讲|提|记载|描述|描写)(?:过|到)?的")
+SPACE = re.compile(rf"[{LAYOUT}]")
+KINDS = {"object", "knowledge", "choice"}
+
+
+def reference(text):
+    """Return the explicit chapter number (if any) and the assertion being challenged."""
+    phrase = SPACE.sub("", text)
+    if re.search("[？?]", phrase):
+        return None
+    while lead := INTRO.match(phrase):
+        phrase = phrase[lead.end() :]
+    if (
+        (previous := PREVIOUS.match(phrase))
+        and not MARK.search(phrase)
+        and followup_status(phrase) == "negated"
+        and not re.search("[，,]", phrase[previous.end() :].lstrip("，,"))
+    ):
+        return None, ""
+    if named := NAMED.match(phrase):
+        target = phrase[named.end() :]
+        if target and target[0] in PAIRS:
+            # Quoting the earlier assertion is distinct from quoting a
+            # character's verdict. Require the denial outside the marks.
+            original, close, verdict = target[1:].partition(PAIRS[target[0]])
+            if not original or not close or followup_status("上一句" + verdict) != "negated":
+                return None
+            target = original + verdict
+        if MARK.search(target):
+            return None
+        if target.rstrip("。！？!?；;"):
+            number = (named[2], ordinal(named[1])) if named[1] else None
+            return number, target
+    return None
+
+
+def opening(chapter, *, clipped=False):
+    for para in chapter["paragraphs"]:
+        text = para["text"]
+        if not (first := CONTENT.search(text)):
+            continue
+        start = first.start()
+        stop = ENDING.search(text, start, start + 240)
+        if stop is None and (
+            len(text) - start > 240 or (clipped and para is chapter["paragraphs"][-1])
+        ):
+            return None
+        end = stop.end() if stop else len(text)
+        statement = text[start:end]
+        if reference(statement) != (None, ""):
+            return None
+        return anchor(chapter, para, 0 if end <= 900 else start, end, context=False)
+    return None
+
+
+def named_references(chapter, clipped):
+    """Index only chapter references in direct narration, never speech or a plan."""
+    paragraphs = chapter["paragraphs"]
+    source = None
+    for position, para in enumerate(paragraphs):
+        text = para["text"]
+        if "章" not in text and "回" not in text:
+            continue
+        for sentence in SENTENCE.finditer(text):
+            if sentence.start() and not BOUNDARY.search(text[sentence.start() - 1]):
+                continue
+            if not (ref := reference(sentence[0])) or not ref[1]:
+                continue
+            if (
+                (clipped and para is paragraphs[-1]) or sentence.end() != len(text)
+            ) and not BOUNDARY.search(sentence[0]):
+                continue
+            if source is None:
+                source = source_index(paragraphs, clipped=clipped)
+            if not source(position, sentence.start(), ""):
+                yield anchor(chapter, para, sentence.start(), sentence.end(), context=False)
+
+
+def chapter_boundary(chapter, *, clipped=False):
+    """Record offsets, not a claim about an adjacent (possibly unpublished) edition."""
+    last = None
+    for para in reversed(chapter["paragraphs"]):
+        if end := CONTENT.search(para["text"][::-1]):
+            last = [para["id"], len(para["text"]) - end.start()]
+            break
+    return {
+        "last": last,
+        "opening": opening(chapter, clipped=clipped),
+        "named": list(named_references(chapter, clipped)),
+    }
+
+
+def in_chapters(column, ids):
+    return column == any_(bindparam(None, [UUID(cid) for cid in ids], type_=ARRAY(PG_UUID)))
+
+
+async def legacy_candidates(ctx, view, legacy):
+    """Check stored scene previews and observation witnesses, not full manuscript text."""
+    quote = Observation.detail["evidence"][0]["quote"].astext
+    compact = func.translate(quote, " \r\n\t　\u00a0\u200b\u200c\u200d\u2060\ufeff", "")
+    cropped = (Observation.kind == "scene") & (
+        Observation.detail["end"].as_integer() > func.length(quote)
+    )
+    query = (
+        select(
+            Observation.chapter_id,
+            func.bool_or(compact.regexp_match(PREVIOUS.pattern) | (compact == "")),
+            func.bool_or(compact.regexp_match(NAMED.pattern)),
+            func.bool_or(cropped),
+        )
+        .where(
+            scoped(ctx, Observation),
+            indexed_scope(ctx, Observation, view),
+            in_chapters(Observation.chapter_id, legacy),
+            Observation.source == "local",
+        )
+        .group_by(Observation.chapter_id)
+    )
+    return {
+        str(cid): (direct, named, partial)
+        for cid, direct, named, partial in await ctx.db.execute(query)
+    }
+
+
+async def missing_boundaries(ctx, view, bounds):
+    ids = list(view.versions)
+    legacy = {cid for cid, value in bounds.items() if value is None}
+    clues = await legacy_candidates(ctx, view, legacy) if legacy else {}
+    required = set()
+    pending = []
+    for left, right in pairwise(ids):
+        direct, named, partial = clues.get(right, (False, False, False))
+        if partial:
+            pending.append(right)
+        # Pending edits have no receipt yet. Read only a successor of an
+        # indexed edition, never the entire pending tail of a new import.
+        edited = right not in bounds and left in bounds
+        if direct or named or edited:
+            required.add(right)
+        if left in legacy and (direct or edited or (bounds.get(right) or {}).get("opening")):
+            required.add(left)
+    if required:
+        query = select(Edition.chapter_id, Edition.version, Edition.paragraphs).where(
+            scoped(ctx, Edition),
+            indexed_scope(ctx, Edition, view),
+            in_chapters(Edition.chapter_id, required),
+        )
+        async for cid, version, paragraphs in await ctx.db.stream(
+            query.execution_options(yield_per=8)
+        ):
+            bounds[str(cid)] = chapter_boundary(
+                {"id": str(cid), "version": version, "paragraphs": paragraphs}
+            )
+    unknown = {cid for cid in pending if bounds.get(cid) is None}
+    if unknown:
+        locations = [str(i) for i, cid in enumerate(ids, 1) if cid in unknown]
+        sample = "、".join(locations[:8]) + ("等" if len(locations) > 8 else "")
+        view.reference_gap = (
+            f"可见范围内第 {sample} 章共 {len(locations)} 章沿用旧索引。"
+            "已检查段首和原有引文，其余正文中的跨章更正仍待核实。"
+        )
+
+
+async def chapter_numbers(ctx, view):
+    """Resolve actual chapter labels. Catalog slots, hidden titles and duplicate numbers cannot stand in."""
+    titles = select(Head.id, Head.title).where(
+        scoped(ctx, Head),
+        Head.position.between(view.chapters[0]["position"], view.chapters[-1]["position"]),
+    )
+    numbers = {}
+    for cid, title in await ctx.db.execute(titles):
+        if heading := HEADING.match(title.strip()):
+            key = heading[2], ordinal(heading[1])
+            numbers[key] = None if key in numbers else str(cid)
+    return numbers
+
+
+async def visible_pairs(ctx, view):
+    if len(view.chapters) < 2:
+        return {}
+    query = select(Batch.chapter_id, Batch.coverage["boundary"]).where(
+        scoped(ctx, Batch), indexed_scope(ctx, Batch, view), Batch.source == "local"
+    )
+    bounds = {str(cid): value for cid, value in await ctx.db.execute(query)}
+    if view.cut:
+        bounds[view.cut["id"]] = chapter_boundary(view.cut, clipped=True)
+    if len(bounds) < len(view.chapters) or None in bounds.values():
+        await missing_boundaries(ctx, view, bounds)
+    pairs = defaultdict(list)
+    earlier = set()
+    numbered = None
+    for left, right in pairwise(view.chapters):
+        earlier.add(left["id"])
+        end = (bounds.get(left["id"]) or {}).get("last")
+        index = bounds.get(right["id"]) or {}
+        for correction in (index.get("opening"), *index.get("named", [])):
+            if not correction or not (ref := reference(correction["quote"])):
+                continue
+            number, target = ref
+            if not target:
+                if end:
+                    pairs[left["id"]].append((end, "", correction))
+                continue
+            origin = left["id"]
+            if number:
+                if numbered is None:
+                    numbered = await chapter_numbers(ctx, view)
+                origin = numbered.get(number)
+            if origin in earlier:
+                pairs[origin].append((None, target, correction))
+    return pairs
+
+
+def denied(text, subject):
+    """A verdict must apply to the entire named event, not to another noun."""
+    if not subject or not text.startswith(subject):
+        return False
+    tail = text[len(subject) :].lstrip("，,")
+    return not re.search("[，,]", tail) and followup_status("上一句" + tail) == "negated"
+
+
+def named_choice(row, sentence, target):
+    for role, verb in (("decider", DECIDE), ("executor", EXECUTE)):
+        actor = row.get(role)
+        if not actor or not target.startswith(actor):
+            continue
+        action = verb.match(target, len(actor))
+        if not action:
+            continue
+        for clause in re.split("[，,。！？；;]", sentence):
+            if not clause.startswith(actor) or not (old := verb.match(clause, len(actor))):
+                continue
+            task = clause[old.end() :].removeprefix("了").removesuffix("了")
+            if task and denied(target, target[: action.end()] + task):
+                return role
+    return None
+
+
+PERCEPTION = {
+    "heard": re.compile(r"(?:亲耳)?(?:听见|听到|听清)了?"),
+    "witnessed": re.compile(r"(?:亲眼)?(?:看见|看到|目睹|见到)了?"),
+    "read": re.compile(r"(?:读到|读了|读完)了?"),
+}
+
+
+def named_reception(row, sentence, target):
+    actor = row["subject"]
+    channel = PERCEPTION.get(row["state"])
+    if (
+        not channel
+        or not target.startswith(actor)
+        or not (verb := channel.match(target, len(actor)))
+    ):
+        return False
+    # A local quote is one reception. A short model quote can omit the actor.
+    quote = SPACE.sub("", row["evidence"][0]["quote"])
+    if actor in quote:
+        sentence = quote
+    elif sentence.count(actor) != 1:
+        return False
+    for clause in re.split("[，,。！？；;]", sentence):
+        if not clause.startswith(actor) or not (old := channel.match(clause, len(actor))):
+            continue
+        content = clause[old.end() :].removesuffix("了")
+        if content and denied(target, target[: verb.end()] + content):
+            return True
+        # "听见铜钟响了" and "听到钟声" can refer to the same sound.
+        if row["state"] == "heard" and (
+            sound := re.fullmatch(r"([\u3400-\u9fff]{1,6})响起?", content)
+        ):
+            noun = sound[1]
+            if not re.search("未|没|不|和|与|及", noun) and any(
+                denied(target, target[: verb.end()] + root + "声") for root in {noun, noun[-1]}
+            ):
+                return True
+    return False
+
+
+def named_object(row, sentence, target):
+    noun = row["name"]
+    if not noun or sentence.count(noun) != 1:
+        return False
+    determiner = re.match(r"(?:唯一的?)?(?:[那这](?:只|个|盏|张|件|块|枚|把|面|柄|座)?)?", target)
+    subject = target[determiner.end() :]
+    if subject.startswith(noun):
+        end = determiner.end() + len(noun)
+    elif (
+        re.search("这|那", determiner[0])
+        and re.search(r"唯一的?(?:[那这]?[只个盏张件块枚把面柄座])?$", sentence.partition(noun)[0])
+        and (generic := re.match(re.escape(noun[-1]) + "子?", subject))
+        and sentence.count(noun[-1]) == 1
+    ):
+        end = determiner.end() + generic.end()
+    else:
+        return False
+    if row.get("state") == "intact":
+        state = re.match(
+            rf"(?:仍然|依然|仍)?(?:{INTACT.pattern}|安然无恙|毫发无损|毫发未损)", target[end:]
+        )
+        return bool(state and denied(target, target[:end] + state[0]))
+    state = re.split("[，,。！？；;]", sentence.partition(noun)[2], maxsplit=1)[0]
+    return bool(state and denied(target, target[:end] + state))
+
+
+def matched_claim(row, ending, target):
+    """Return the affected part only when both source and requested action match."""
+    if row.get("source_modality") or row.get("modality", "fact") != "fact":
+        return None
+    if row.get("state") in {"uncertain", "mention", "recall"}:
+        return None
+    if row["kind"] == "knowledge" and row.get("state") not in {*PERCEPTION, "received", "knows"}:
+        return None
+    frame = assertion_frame(row)
+    if not frame or BOUNDARY.search(SPACE.sub("", frame).rstrip("。！？；;!?")):
+        return None
+    if ending:
+        pid, end = ending
+        evidence = row["evidence"][0]
+        extent = evidence["end"] + len(row.get("sentence_suffix") or "")
+        return "statement" if evidence["paragraph_id"] == pid and extent >= end else None
+    if stamp := DAY.match(target):
+        day = day_number(stamp[0])
+        if day is None or day != row.get("story_order"):
+            return None
+        target = target[stamp.end() :].lstrip("，,")
+    sentence = SPACE.sub("", frame)
+    if row["kind"] == "choice":
+        return named_choice(row, sentence, target)
+    matches = named_object if row["kind"] == "object" else named_reception
+    return "statement" if matches(row, sentence, target) else None
+
+
+def occurrence(row):
+    # A short model witness and the enclosing local assertion describe
+    # one occurrence. Two receipts in one sentence can have the same actor.
+    e = row["evidence"][0]
+    offset = e["start"] - len(row.get("sentence_prefix") or "")
+    if row["kind"] == "knowledge" and row["subject"] in e["quote"]:
+        offset = e["start"] + e["quote"].index(row["subject"])
+    return e["paragraph_id"], offset, row["kind"], row.get("story_order")
+
+
+def withdraw(row, part, correction):
+    result = dict(
+        row,
+        state="待核" if row["kind"] == "object" else "uncertain",
+        modality="negated",
+        reason="后文明确否定了这条说法，原判断待核。",
+        summary=row["evidence"][0]["quote"],
+        counter=[*row.get("counter", []), correction],
+    )
+    if row["kind"] == "choice":
+        for field in ("decider", "executor"):
+            if part in ("statement", field):
+                result[field] = ""
+    return result
+
+
+def qualified(row):
+    # A sentence referring back to a receipt is not another receipt.
+    # In particular, a comma after the story date can look like a fresh clause.
+    if row["kind"] in KINDS:
+        frame = assertion_frame(row)
+        if frame and ("章" in frame or "回" in frame) and (ref := reference(frame)) and ref[1]:
+            row = dict(row, source_modality="claim", chapter_reference=True)
+    return qualify(row)
+
+
+def reconcile(observations, pairs):
+    """Only examine the cited chapter. A non-unique named match cannot erase either event."""
+    rows = [qualified(row) for row in observations]
+    if not pairs:
+        return rows
+    candidates = defaultdict(list)
+    for index, row in enumerate(rows):
+        if row["chapter_id"] in pairs and row["kind"] in KINDS:
+            candidates[row["chapter_id"]].append((index, row))
+    for cid, corrections in pairs.items():
+        for ending, target, correction in corrections:
+            matches = []
+            positions = set()
+            for index, row in candidates[cid]:
+                if part := matched_claim(row, ending, target):
+                    positions.add(occurrence(row))
+                    if not ending and len(positions) > 1:
+                        break
+                    matches.append((index, part))
+            else:
+                for index, part in matches:
+                    rows[index] = withdraw(rows[index], part, correction)
+    return rows

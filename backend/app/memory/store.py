@@ -299,6 +299,7 @@ class Window:
     restricted: bool
     cut: dict | None = None
     current_volume: int | None = None
+    reference_gap: str = ""
 
     @property
     def versions(self):
@@ -442,7 +443,7 @@ async def observations(ctx, view, *, include_scenes=True, condition=None, before
     if view.cut:
         # Even a model note anchored before the cutoff may have read the rest of the sentence.
         # Discard all such derivatives and reconstruct only from the physically clipped body.
-        for i, row in enumerate(extract(view.cut)):
+        for i, row in enumerate(extract(view.cut, clipped=True)):
             if not include_scenes and row["kind"] == "scene":
                 continue
             if before_day is not None and row.get("story_order", before_day) >= before_day:

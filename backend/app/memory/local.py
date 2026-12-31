@@ -50,12 +50,14 @@ REPORT = re.compile(
 )
 LAYOUT = r"\s\u200b\u200c\u200d\u2060\ufeff"
 CONTENT = re.compile(rf"[^{LAYOUT}]")
-RETRACTION_VERSION = 8
+RETRACTION_VERSION = 9
+RECENT = r"(?:刚才|方才|刚刚)"
 # Match the referent and its own predicate, not a falsehood attributed to
 # some other noun later in the sentence.
 REFERENCE = re.compile(
-    r"(?:前|上)一?句话?|(?:以上|上述|前述|刚才|前面|上面)的?内容"
-    r"|(?:这|那|此|以上|上述|前述|刚才|先前|前面|方才|上面|上)"
+    rf"(?:我{RECENT}|{RECENT}我?)(?:说|写|讲)的"
+    rf"|(?:前|上)一?句话?|(?:以上|上述|前述|{RECENT}|前面|上面)的?内容"
+    rf"|(?:这|那|此|以上|上述|前述|{RECENT}|先前|前面|上面|上)"
     r"(?:的)?(?:这|那)?(?:一切|些话|一?番话|一?段话|一?句话?|话|言|件事|个说法|种说法|一说法|种传闻|个消息|则消息|说法|所言|故事|消息)?"
 )
 WITHDRAWAL = re.compile(
@@ -63,8 +65,8 @@ WITHDRAWAL = re.compile(
     r"的?(?:这|那)?(?:一?句(?:话)?|话|说法|一?番话|一?段话|所言)"
 )
 SELF_CORRECTION = re.compile(
-    r"(?:我(?:刚才|方才|刚刚)|(?:刚才|方才|刚刚)我)(?:故意|不小心)?"
-    r"(?P<denial>没有|没|并未|不曾)?(?:撒了?谎|说了?谎|(?:写|说|记|抄)错了?)"
+    rf"(?:我{RECENT}|{RECENT}我)(?:故意|不小心)?"
+    r"(?P<denial>没有|没|并未|不曾)?(?:(?:正在|在)?(?:撒|说)了?谎|(?:写|说|记|抄)错了?)"
 )
 INTRO = re.compile(
     r"(?:其实|事实上|实际上|说实话|说到底|原来|然而|可是|不过|但(?:是)?|只可惜|更正一下|后来才知道)[，,：:]*"
@@ -72,7 +74,7 @@ INTRO = re.compile(
 OPERATOR = re.compile(
     r"(?P<uncertain>可能|或许|也许|恐怕|大概|未必|不一定|难道|莫非|究竟|到底|是否|是不是|会不会|会|如果|假如)"
     r"|(?P<negative>并非|不是|不曾|没有|算不上|并未|未|非|不(?!过))"
-    r"|(?:当然|其实|原来|显然|完全|截然|恰好|根本|确实|果然|的确|当真|从来|绝对|只不过|不过|已经|已被证实|"
+    r"|(?:一点儿?[也都](?=不|没|未|非)|当然|其实|原来|显然|完全|截然|恰好|根本|确实|果然|的确|当真|从来|绝对|只不过|不过|已经|已被证实|"
     r"只是|仅仅|仅|纯属|实属|全|都|均|只|却|并|绝|决|已|也|还|仍|是|乃|系|实为|为|属(?!实))"
 )
 # A classifier can appear with or without an explicit numeral, on either
@@ -429,7 +431,7 @@ def needs_frame(row):
     )
 
 
-def followup_locator(chapter):
+def followup_locator(chapter, *, clipped=False):
     """Share layout scans for observations ending at the same point of this visible edition."""
     paragraphs = chapter["paragraphs"]
 
@@ -442,7 +444,7 @@ def followup_locator(chapter):
             start = 0
         return None
 
-    return locate, source_index(paragraphs)
+    return locate, source_index(paragraphs, clipped=clipped)
 
 
 def attach_retraction(row, chapter, locate, position, start):
@@ -507,6 +509,9 @@ def complete_frame(row, chapter, indexes):
     prefix = row["sentence_prefix"]
     if prefix is not None:
         prefix += quote[:focus]
+    # The visible edition supersedes source guesses on older saved rows.
+    row.pop("source_modality", None)
+    row.pop("after_quotation", None)
     if kind := source(row["position"], e["start"] + focus, prefix):
         row["source_modality"] = kind
     elif prefix and not (CONDITION.search(prefix) or CONJECTURE.search(prefix)):
@@ -800,8 +805,8 @@ def cues(text):
         }
 
 
-def extract(chapter):
-    indexes = followup_locator(chapter)
+def extract(chapter, *, clipped=False):
+    indexes = followup_locator(chapter, clipped=clipped)
     for pos, para in enumerate(chapter["paragraphs"]):
         text = para["text"]
         if not text.strip():
@@ -842,6 +847,8 @@ def extract(chapter):
 
 
 def local_batch(chapter, run_id: UUID):
+    from .boundaries import chapter_boundary
+
     records = list(extract(chapter))
     paras = chapter["paragraphs"]
     return Extraction(
@@ -855,5 +862,6 @@ def local_batch(chapter, run_id: UUID):
             "codepoints": sum(len(p["text"]) for p in paras),
             "scenes": sum(r["kind"] == "scene" for r in records),
             "source_hash": digest([[p["id"], p["text"]] for p in paras]),
+            "boundary": chapter_boundary(chapter),
         },
     )

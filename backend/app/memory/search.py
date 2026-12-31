@@ -8,10 +8,11 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 
 from .attribution import PERCEIVED
+from .boundaries import in_chapters, visible_pairs
 from .library import load, progress
 from .local import MENTION, MODAL, RECALL, RULE, SPEECH, anchor, names
 from .models import Observation
-from .projection import projection
+from .projection import anchors, projection
 from .store import corrections, indexed_scope, manuscript, observations, scoped, window
 
 PAGE_SIZE = 80
@@ -30,6 +31,7 @@ class Hit:
     group: tuple
     state: str = ""
     channel: str = ""
+    counter: tuple = ()
 
     def display(self, lib):
         e = self.evidence
@@ -41,7 +43,7 @@ class Hit:
             "title": self.kind,
             "summary": e["quote"],
             "evidence": [e],
-            "counter": [],
+            "counter": list(self.counter),
             "chapter_id": e["chapter_id"],
             "state": self.state,
             "channel": self.channel,
@@ -245,6 +247,17 @@ async def text_hits(ctx, lib, query, *, question):
     hits = []
     general = []
     candidates = []
+    corrections = defaultdict(list)
+    for row in lib.rows:
+        if row.get("modality") != "negated":
+            continue
+        witness = row["evidence"][0]
+        for counter in row.get("counter", []):
+            if witness["chapter_id"] != counter["chapter_id"]:
+                corrections[witness["chapter_id"], witness["paragraph_id"]].append(
+                    (witness, counter)
+                )
+    selected = defaultdict(list)
     seen = 0
     async for edition in manuscript(ctx, lib.view):
         cid = edition["id"]
@@ -260,6 +273,19 @@ async def text_hits(ctx, lib, query, *, question):
                 if direct
                 else locate(text, pattern, query_grams)
             )
+            # A direct correction often omits the search term. Give an
+            # author question both passages even after the general budget fills.
+            if question and (linked := selected.get((cid, p["id"]))):
+                for counter in anchors(linked):
+                    hits.append(
+                        Hit(
+                            "后文更正", counter, 500, (i, j, counter["start"]), (volume, "后文更正")
+                        )
+                    )
+                if match is None or any(
+                    c["start"] <= match[0] and match[1] <= c["end"] for c in linked
+                ):
+                    continue
             if match is None:
                 if question and (
                     cue := ALTERNATIVE.search(text)
@@ -309,7 +335,26 @@ async def text_hits(ctx, lib, query, *, question):
                 elif OBSERVED.search(evidence["quote"]):
                     kind = "接收线索待核"
                     rank += 120
-            hits.append(Hit(kind, evidence, rank + int(cid in indexed), (i, j), (volume, kind)))
+            counters = anchors(
+                counter
+                for witness, counter in corrections.get((cid, p["id"]), ())
+                if start < witness["end"] and end > witness["start"]
+            )
+            if counters:
+                kind = "后文已更正"
+                rank += 300
+                for counter in counters:
+                    selected[counter["chapter_id"], counter["paragraph_id"]].append(counter)
+            hits.append(
+                Hit(
+                    kind,
+                    evidence,
+                    rank + int(cid in indexed),
+                    (i, j),
+                    (volume, kind),
+                    counter=tuple(counters),
+                )
+            )
     if question and len(hits) > PAGE_SIZE:
         hits = representative_passages(lib, hits)
     if question and candidates:
@@ -362,6 +407,12 @@ async def term_library(ctx, view, q):
         # in an observation's participant list. Preserve those dependencies.
         kinds.update({"person", "knowledge", "analysis", "relation", "event", "goal"})
     condition = Observation.kind.in_(kinds)
+    pairs = await visible_pairs(ctx, view)
+    if pairs and "knowledge" not in kinds:
+        condition = or_(
+            condition,
+            (Observation.kind == "knowledge") & in_chapters(Observation.chapter_id, pairs),
+        )
     parts = {q[i:j] for i in range(len(q)) for j in range(i + 1, len(q) + 1) if j - i < len(q)}
     if parts:
         condition = or_(
@@ -371,7 +422,7 @@ async def term_library(ctx, view, q):
             Observation.target.in_(parts),
         )
     rows = [r async for r in observations(ctx, view, include_scenes=False, condition=condition)]
-    return projection(view, rows, changes)
+    return projection(view, rows, changes, pairs=pairs)
 
 
 async def reader_library(ctx, view, story_order):
@@ -446,12 +497,15 @@ async def lookup(ctx, query, *, question=False):
                 if any(term in e["quote"] for e in item["evidence"])
             ]
             if related:
-                record["counter"] = [
-                    e
-                    for item in related
-                    for e in item["evidence"] + item.get("counter", [])
-                    if e != record["evidence"][0]
-                ]
+                record["counter"] = anchors(
+                    record["counter"]
+                    + [
+                        e
+                        for item in related
+                        for e in item["evidence"] + item.get("counter", [])
+                        if e != record["evidence"][0]
+                    ]
+                )
     return {
         **({"order": {c["id"]: i for i, c in enumerate(view.chapters)}} if question else {}),
         "results": results,

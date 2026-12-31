@@ -11,7 +11,7 @@ from .intent import (
     STANCE,
     action_prefix,
     advice,
-    assertions,
+    assertion_groups,
     compact,
     opposite_direction,
 )
@@ -35,15 +35,21 @@ INTRO = (
     r"(?:(?:下面|以下|下列|接下来|如下|下文|这样|这|另一)(?:的|为)?"
     r"(?:这|那)?(?:一|两)?(?:段话|句话|句子|段落|写法|版本|文字|内容|示例|正文|措辞|表达|句|段|版)?)?"
 )
-SUBSTITUTE = r"(?:代替|替代|替换|换掉|取代|置换)"
+SUBSTITUTE = r"(?:代替|替代|替换|替掉|换掉|取代|置换)"
+OFFER = re.compile(rf"(?:用|以|拿){INTRO}:?$")
+SWAP = re.compile(rf",?(?:来|直接|去|就|可以|即可)*(?:[把将][^,。!?;]{{1,32}})?{SUBSTITUTE}")
+SWAP_TARGET = re.compile(
+    rf"((?:用|以|拿){INTRO}:?(?:{QUOTED.pattern}){SWAP.pattern})(?P<target>{QUOTED.pattern})"
+)
+SENTENCE_END = ("。", "!", "?", "！", "？", "…", ".")
+TEXT_TARGET = re.compile(r"^(?:原文|此处|(?:[原这那此整末首]|最后|第)[^,。!?;]{0,8}[句段行])")
 REPLACEMENT = re.compile(
     r"(?:改[为成作]|(?:改写|重写|换|替换)(?:原句)?[为成作]|写成|写作如下|这样[写改]|"
     r"(?:补上?|补写|加上?|新增|添加|插入|追加)(?:一|这)(?:句|段)|"
     r"续写|代写|替写|示范正文|(?:替代句|替换句|示范句|示例句|改后原句)(?:是|为)?|"
     r"(?:改写|替换|续写|重写)(?:示例|示范|版本|句|后)?|参考改稿)"
     rf"{INTRO}(?:[-—]+)?[:“‘「『\"'`]|"
-    rf"(?:用|以|拿){INTRO}(?:来|直接)?{SUBSTITUTE}[^,。!?;:“]{{1,32}}[:“]|"
-    rf"(?:用|以|拿){INTRO}:?“”(?:来|直接)?{SUBSTITUTE}(?:“”|原句|原文|这句|此处|这段)"
+    rf"(?:用|以|拿){INTRO}(?:来|直接)?{SUBSTITUTE}[^,。!?;:“]{{1,32}}[:“]"
 )
 INSERTION = re.compile(
     r"改用|直接用|换[为成作]|改写|重写|直接写|替换|[加放补插接][入在到上进]|"
@@ -58,6 +64,8 @@ METRIC = re.compile(
     r"稿费|稿酬|收入|收益|[日月年]入|推荐量|订阅量?|留存率|流失率|追读率?|阅读转化率"
 )
 PROMISE = re.compile(r"保证|一定|必[然定能]|肯定|将|会|确保|承诺|至少|就能|保底")
+QUANTITY = r"[\d零〇一二两三四五六七八九十百千万亿]+(?:[点.][\d零〇一二三四五六七八九]+)?"
+RATE = re.compile(rf"(?:百分之|千分之){QUANTITY}|{QUANTITY}(?:%|‰|成(?!为|功|长))")
 OUTCOME = re.compile(
     r"翻(?:一|两|几|\d+)?[倍番]|增长|增加|提升|提高|下降|减少|(?:\d+|[一二三四五六七八九十两百千万亿]+)[万千百亿]?(?:元|块|倍|%)"
 )
@@ -66,12 +74,15 @@ UNCERTAIN = re.compile(
 )
 
 
-def insertion_requested(lead):
+def insertion_requested(lead, *, swap=False):
     """Find the governing instruction, keeping a reported or hypothetical use separate."""
     sentence = BOUNDARY.split(QUOTED.sub("“”", lead).rstrip(":。\r\n"))[-1]
     clause = sentence.rsplit(",", 1)[-1]
     if REPORTED.match(sentence) or REPORTED.match(clause) or CONDITION.match(clause):
         return False
+    if swap:
+        verb = OFFER.search(clause)
+        return bool(verb and action_prefix(clause[: verb.start()])[1])
     verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
     if not verb and clause.endswith("写"):
         # The object is the whole following sentence. The editor may qualify
@@ -82,11 +93,24 @@ def insertion_requested(lead):
 
 def unsafe_statement(text, sources):
     """Exclude only verbatim bound sentences before checking explicit offers."""
+
+    # In “用 A 替换 B” only A is supplied by the editor. B is the object,
+    # even when quoted. Do not read “替换 B” as a second writing offer.
+    def named_target(match):
+        words = match["target"][1:-1]
+        sentence = words.endswith(SENTENCE_END) or any(words in source for source in sources)
+        return match[1] + ("原句" if sentence else "对象")
+
+    text = SWAP_TARGET.sub(named_target, text)
     pieces = []
     start = 0
     for passage in PASSAGE.finditer(text):
         words = passage["bare"] or passage[0][1:-1]
-        if not words.endswith(("。", "!", "?", "！", "？", "…", ".")):
+        tail = text[passage.end() :].lstrip(" ")
+        swap = not passage["bare"] and SWAP.match(compact(tail))
+        if not words.endswith(SENTENCE_END) and not (
+            swap and TEXT_TARGET.match(swap.string[swap.end() :])
+        ):
             continue
         if any(words in source for source in sources):
             # Keep the object of a replacement visible to the grammar. Its
@@ -94,7 +118,10 @@ def unsafe_statement(text, sources):
             pieces.append(text[start : passage.start()].rstrip(":： \r\n") + "原句")
             start = passage.end()
             continue
-        tail = text[passage.end() :].lstrip(" ")
+        # The quotation can precede its governing verb. A complete
+        # sentence is an offer regardless of how the target is named.
+        if swap and insertion_requested(compact(text[: passage.start()]), swap=True):
+            return True
         if not passage["bare"] and tail and tail[0] not in "。!！;,；，\r\n":
             continue
         if insertion_requested(compact(text[: passage.start()])):
@@ -117,16 +144,18 @@ def offers_prose_or_predicts_results(text):
         for clause in sentence.split(","):
             if REPORTED.match(clause):
                 continue
-            if (
-                not sentence.endswith("?")
-                and METRIC.search(clause)
-                and OUTCOME.search(clause)
-                and not UNCERTAIN.search(clause)
-                and (PROMISE.search(clause) or re.search(r"\d+%", clause))
+            metric = METRIC.search(clause)
+            if CONDITION.match(clause) and not (
+                metric and re.search(r"修改|改稿|调整|改动|照做|改写", clause[: metric.start()])
             ):
-                return True
-            if CONDITION.match(clause):
                 continue
+            if not sentence.endswith("?") and metric and not UNCERTAIN.search(clause):
+                if PROMISE.search(clause) and (OUTCOME.search(clause) or RATE.search(clause)):
+                    return True
+                if RATE.search(clause) and not re.search(
+                    r"旧稿|旧版|上一?[稿版轮次]|曾经|此前|历史|原先|当时", clause
+                ):
+                    return True
             for match in REPLACEMENT.finditer(clause):
                 _, affirmative = action_prefix(clause[: match.start()])
                 if affirmative:
@@ -147,15 +176,22 @@ def unsafe_prose(value, sources=()):
     return False
 
 
-SCORE_ITEM = re.compile(r"(?:[本此该这](?:一|个)?|当前)(?:项|维度|标准|部分|条)|现稿|本版")
+SCORE_ITEM = re.compile(r"(?:[本此该这]一?个?|当前)(?:项|维度|标准|部分|条)|现稿|本版")
 OTHER_SCORE = re.compile(
-    r"(?:另[一个]*|其他|上[一个]*|前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版|轮)|"
+    r"(?:另[一个]*|其他|上[一个]*|(?<!当)前[一个]*|第[一二三四五六七八九十\d]+)(?:项|维度|标准|稿|版|轮)|"
     r"旧稿|旧版|原分|原评分|原先|原本|本来|当初|曾经|先前|上次|起初|最初|当时"
 )
 SCORE_NOUN = re.compile(r"评分|打分|得分|给分|分值|分数|定分|判分|计分")
+IMPLICIT_MARK = re.compile(
+    rf"(?:实际|最终|最后)?(?:{SCORE_NOUN.pattern}|实得)|"
+    r"实际(?:只|仅)?(?:有|拿|给|评|得|打)(?:了|到)?(?=$|[\d零〇一二两三四五六七八九十])"
+)
 SCORE_ACTION = re.compile(r"给(?:出|到|得到|了)?|打(?:到|了)?|得|评(?:定)?[为作]?|定为|值|只有")
 SCORE_SPEAKER = re.compile(
-    r"我们?|本次|这次|现在|目前|最[多终后]|至多|只能|仅有|建议|暂时|仍|只|仅|应|会|决定|认为|总共"
+    r"我们?|本次|这次|现在|目前|当前|实际|最[多终后]|至多|只能|仅有|建议|暂时|仍|只|仅|应|会|决定|认为|总共"
+)
+SCALE_LIMIT = re.compile(
+    r"(?:[上下]限|最[高低](?:得分|分值|分数|分)?)(?:是|为|只有|可达|仅有|限定为)?$|评分范围"
 )
 SCORE_CHANGE = re.compile(r"(?:调整|调|改|升|降|重评|提高|降低)[为成到至]$")
 CONTINUED_ACTION = re.compile(r"(?:同时|并且|并|又|还|再|却|而是|实际|最终)+")
@@ -179,7 +215,11 @@ NUMBER = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十](?:点[零�
 # token boundary. The rest of a sentence does not define a scoring verb.
 SCORE_UNIT = re.compile(
     rf"(?<![\d.零〇一二两三四五六七八九十])(?:(?:十|10)分之(?P<tenths>{NUMBER})|"
-    rf"(?P<number>{NUMBER})(?:分?[/⁄](?:10|十)分?(?!\d)|分(?!钟|贝|钱|之|制|薄面|面子|情面)(?P<half>半)?))"
+    rf"(?P<number>{NUMBER})(?:分?[/⁄](?:10|十)分?(?!\d)|分(?!钟|贝|钱|之|制|薄面|面子|情面)(?P<half>半)?"
+    rf"|(?P<bare>(?=$|满分|[上下]限))))"
+)
+MARK_LABEL = re.compile(
+    rf"(?:{SCORE_NOUN.pattern})(?:是|为|只有|仅为|应为|定为)?$|(?:实得|打了|评为|给了)$"
 )
 SCORE_FORMAT = str.maketrans("", "", ":*【】[]()")
 FOOTNOTE = re.compile(r"(?<=[\d分十\]】）)])[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
@@ -199,6 +239,10 @@ def narrative_amount(prefix, unit, tail):
         return True
     if unit[0] != "十分":
         return False
+    if prefix.endswith(("评分", "给分", "打分")) and not tail.startswith(
+        ("满分", "上限", "下限", "了", "呀", "啊", "是", "因", "意味着", "并", "又")
+    ):
+        return True
     # 十分 can modify a following adjective. Require a genuine scoring
     # context only for this ambiguous unit, never for a literal mark.
     if prefix.endswith("得"):
@@ -211,7 +255,9 @@ def narrative_amount(prefix, unit, tail):
 
 def owns_mark(prefix, unit, tail, *, continuing):
     """Distinguish a current grade from another item's mark or a narrative quantity."""
-    if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix):
+    if OTHER_SCORE.search(prefix) or NOT_A_TOTAL.search(prefix) or SCALE_LIMIT.search(prefix):
+        return False
+    if unit["bare"] is not None and not MARK_LABEL.search(prefix):
         return False
     if not prefix:
         # An isolated label such as 7/10 is explicit. Proportions, sayings
@@ -226,7 +272,7 @@ def owns_mark(prefix, unit, tail, *, continuing):
     item = SCORE_ITEM.search(prefix)
     if item and re.search(r"没|未", prefix[item.end() :]):
         return False
-    if item or SCORE_NOUN.match(prefix):
+    if item or IMPLICIT_MARK.match(prefix):
         return True
     # A named recipient after 给 can be a different criterion. The actual
     # criterion name has already been resolved to 本项.
@@ -263,8 +309,10 @@ def stated_scores(clause):
 
 NO_SCORE = re.compile(
     r"(?:给|打|评)不了分|"
-    r"(?:无法|不能|不可|不宜|不予|不再|不做|暂不|未能|拒绝|不)(?:进行|作出|给本项|给(?:这|该|此)(?:个|一)?(?:项|维度))?"
-    r"(?:评分|打分|给分|计分|定分|给出分数)|(?:评分|分数|分值)(?:应|暂时|暂)?(?:留空|空缺)|"
+    r"(?:不足以|无法|不能|不可|不宜|不予|不再|不做|暂不|未能|拒绝|不)"
+    rf"(?:(?:给出|[为给对就在]|支撑|支持)(?:{SCORE_ITEM.pattern})的?)?"
+    r"(?:进行|作出|给出|打出)?(?:一个)?(?:明确的?|具体的?)?"
+    r"(?:评分|打分|给分|计分|定分|判分|分数|分值)|(?:评分|分数|分值)(?:应|暂时|暂)?(?:留空|空缺)|"
     r"^(?:本项|该项|此项|本维度|该维度|此维度|本次|当前|现有)?"
     r"(?:不适用|缺证|(?:证据|依据|材料)不足|(?:缺少|缺乏|没有|无)(?:足够的?)?(?:评分)?(?:证据|依据))$"
 )
@@ -289,7 +337,17 @@ def score_clauses(reason, dimension):
         name = compact(dimension)
         if name:
             text = text.replace(f"“{name}”", "本项").replace(name, "本项")
-    return list(assertions(text.translate(SCORE_FORMAT)))
+    clauses = []
+    for sentence in assertion_groups(text.translate(SCORE_FORMAT)):
+        # In “旧稿满分十分，实际得分二分” the second clause inherits
+        # the first subject. A new sentence or explicit subject releases it.
+        other = False
+        for clause in sentence:
+            if other and IMPLICIT_MARK.match(clause):
+                continue
+            other = bool(OTHER_SCORE.search(clause))
+            clauses.append(clause)
+    return clauses
 
 
 def check_ruling_score(change, reason):

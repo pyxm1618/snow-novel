@@ -176,7 +176,7 @@ async def test_adjacent_period_titles_have_distinct_versions_and_lossless_export
     assert (await client.get(upload + "/original")).content == text.encode()
 
 
-@pytest.mark.parametrize("old_version", [2, 3, 4, 5, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("old_version", range(2, 12))
 async def test_legacy_partial_upload_keeps_its_original_boundaries(
     author, monkeypatch, old_version
 ):
@@ -194,7 +194,11 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
         text += "\n第三章：她看了三遍，终于认出了逃犯\n\n捕快。\n"
     if old_version == 10:
         text += "\n第三章：读了三遍才懂\n\n最后一页。\n"
+    if old_version == 11:
+        text += "\n第三章、三卷天书\n\n石匣。\n"
     text += "".join(f"第{i}章 回忆\n雨。\n" for i in range(3, 106))
+    if old_version == 11:
+        text += "\n第106章、第二回合\n\n铜镜。"
     raw = text.encode()
     expected, _ = sections(text, old_version)
     stage_batch = transfer.stage_batch
@@ -214,7 +218,7 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
             await client.post(upload + "/publish", json={"catalog_version": 0})
         ).status_code == 503
     assert len(recorded) == 100 and all(r["parser_version"] == old_version for r in recorded)
-    assert transfer.PARSER_VERSION == 11
+    assert transfer.PARSER_VERSION == 12
     resumed = await client.post(upload + "/publish", json={"catalog_version": 0})
     assert resumed.status_code == 200 and resumed.json()["parser_version"] == old_version
     assert (
@@ -237,6 +241,10 @@ async def test_legacy_partial_upload_keeps_its_original_boundaries(
     if old_version == 10:
         assert "第三章：读了三遍才懂" in [p["text"] for p in expected[1].paragraphs]
         assert len(sections(text)[0]) == len(expected) + 1
+    if old_version == 11:
+        assert "第三章、三卷天书" in [p["text"] for p in recorded[1]["paragraphs"]]
+        assert "第106章、第二回合" in [p["text"] for p in expected[-1].paragraphs]
+        assert len(sections(text)[0]) == len(expected) + 2
     snapshot = await assert_exports(client, book, text)
     assert [c["title"] for c in snapshot["chapters"]] == [r.title for r in expected]
     assert (await client.get(upload + "/original")).content == raw
@@ -562,3 +570,101 @@ def test_unmatched_result_phrase_has_a_located_gap():
     assert len(rows) == 1 and rows[0].parts["boundary_issue"]
     assert line in [p["text"] for p in rows[0].paragraphs]
     assert len(warnings) == 1 and f"字节 {len(prefix.encode())} 处" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "第二章、三卷天书",
+        "第二章、三回合定胜负",
+        "第二章、第二回合",
+        "第二章、七卷残经",
+        "第二章、第三次交锋",
+        "第二章、三日之约",
+        "第二章、三卷经文藏在佛像内",
+    ],
+)
+def test_measures_in_a_title_do_not_extend_the_first_chapter(title):
+    prefix = "第一章、古寺\n\n寒山脚下。\n\n"
+    rows, warnings = sections(prefix + title + "\n\n石匣中有一面铜镜。")
+    assert not warnings and [row.title for row in rows] == ["第一章、古寺", title]
+    assert rows[0].end_byte == rows[1].start_byte == len(prefix.encode())
+    assert [p["text"] for p in rows[0].paragraphs] == ["", "寒山脚下。", ""]
+    assert rows[1].paragraphs[-1]["text"] == "石匣中有一面铜镜。"
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("第一回、听雨", "第２回、第二回合！"),
+        ("第一章、听雨", "第二章、３章约法"),
+        ("第一章、听雨", "第二章、 第 三 回首望故乡"),
+        ("第一章、听雨", "第二章、三卷天书，四方来客。"),
+        ("第一章、听雨", "第二章、两回生死。"),
+        ("第一章、听雨", "第二章、三卷经书"),
+        ("第一章、听雨", "第二章、三卷被遗忘的史书"),
+        ("第一章、听雨", "第二章、三卷都市传说"),
+        ("第一章、听雨", "第二章、三卷都市传说。"),
+        ("第一章、听雨", "第二章、四卷里藏着一把刀"),
+    ],
+)
+def test_numbered_phrases_respect_parallel_titles_without_blank_lines(first, second):
+    rows, warnings = sections(f"{first}\n雨声。\n{second}\n雪落。")
+    assert not warnings and [row.title for row in rows] == [first, second]
+    assert rows[0].paragraphs[-1]["text"] == "雨声。"
+    assert rows[1].paragraphs[0]["text"] == "雪落。"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "第二章、三卷都已售罄。",
+        "第二章、第三章都被我删了。",
+        "第二章、第三回、第四卷",
+        "第二章、第３章",
+        "第二章、三章、四章。",
+        "第二章，第三章均有错字。",
+        "第二章及第三卷已读完。",
+        "第二章、第三章我读过三遍。",
+        "第二章、第三章，作者都改过。",
+        "第二章、第三章讲的是往事。",
+        "第二章、第三章写得不错",
+        "第二章、第三章里写到了山口。",
+        "第二章、第三章可以合并。",
+        "第二章、第三章他没读。",
+        "第二章、第三章有问题。",
+    ],
+)
+def test_complete_lists_and_shared_predicates_stay_in_the_first_chapter(line):
+    text = f"第一章、古寺\n\n寒山脚下。\n\n{line}\n\n她看完了批注。"
+    rows, warnings = sections(text)
+    assert len(rows) == 1 and not warnings
+    assert line in [p["text"] for p in rows[0].paragraphs]
+
+
+def test_volume_title_and_list_have_distinct_boundaries():
+    text = (
+        "第一卷、三卷手稿\n第一回、造访\n雪停了。\n\n第二卷、第三卷均需修改。\n\n"
+        "第二卷、三卷经书\n第一回、重逢\n天明。"
+    )
+    rows, warnings = sections(text)
+    assert not warnings
+    assert [r.title for r in rows] == [
+        "第一卷、三卷手稿",
+        "第一回、造访",
+        "第二卷、三卷经书",
+        "第一回、重逢",
+    ]
+    assert rows[0].volume_id == rows[1].volume_id != rows[2].volume_id == rows[3].volume_id
+    assert "第二卷、第三卷均需修改。" in [p["text"] for p in rows[1].paragraphs]
+
+
+@pytest.mark.parametrize(
+    "line", ["第五章、三卷经书", "第二章及第三回合", "第二章、第三章、第四章风波"]
+)
+def test_unclear_numbered_phrases_leave_a_located_coverage_gap(line):
+    prefix = "第一章 旧信\r\n夜深。\r\n"
+    rows, warnings = sections(prefix + line + "\r\n雨声。", encoding="gb18030")
+    assert len(rows) == 1 and rows[0].parts["boundary_issue"]
+    assert line in [p["text"] for p in rows[0].paragraphs]
+    assert len(warnings) == 1 and f"字节 {len(prefix.encode('gb18030'))} 处" in warnings[0]

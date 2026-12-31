@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from app.platform import Job
 
+from .boundaries import visible_pairs
 from .models import Entry
 from .projection import projection
 from .store import consent, corrections, coverage, entry, observations, scoped, versions
@@ -26,7 +27,7 @@ async def load(ctx, view, *, before_day=None):
             )
         )
         rows = [r for r in rows if r["kind"] != "goal" or r["id"] not in dismissed]
-    return projection(view, rows, changes)
+    return projection(view, rows, changes, pairs=await visible_pairs(ctx, view))
 
 
 async def progress(ctx, lib):

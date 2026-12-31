@@ -81,7 +81,7 @@ def statements(masked):
             yield sentence
 
 
-def assertions(text, literals=None, *, recommendations=False):
+def assertion_groups(text, literals=None, *, recommendations=False):
     """Preserve the scope of a speaker or condition across colons and commas."""
     # Mask punctuation and verbs inside literal quotations while keeping
     # distinct quoted objects distinguishable for 'retain A but remove B'.
@@ -108,6 +108,7 @@ def assertions(text, literals=None, *, recommendations=False):
                 continue
             sentence = parts[1]
         clauses = re.split(r"[,、:]", sentence)
+        group = []
         for index, clause in enumerate(clauses):
             if (
                 recommendations
@@ -122,7 +123,13 @@ def assertions(text, literals=None, *, recommendations=False):
                 and not ALTERNATE.match(clause)
                 and not REPORTED.match(clause)
             ):
-                yield clause
+                group.append(clause)
+        yield group
+
+
+def assertions(text, literals=None, *, recommendations=False):
+    for group in assertion_groups(text, literals, recommendations=recommendations):
+        yield from group
 
 
 def operators(prefix):

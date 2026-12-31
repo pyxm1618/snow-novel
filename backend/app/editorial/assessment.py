@@ -26,6 +26,7 @@ from .discovery import (
 )
 from .first_read import ROLES, Probe, ReadPass, Short
 from .policy import ModelFailure, digest, packed
+from .premises import local_counterexample
 from .proofs import check_prefix, check_whole, cut_inputs
 from .reading import Locator, Scope, ScopeError, citation
 from .rubric import Inspection, dimensions, retain_inspections, rubric, verify_criteria
@@ -394,6 +395,9 @@ def retain_checked(lane, opinion, check, background, observations, visible, focu
     if opinion.finding.status == "verified":
         verify_criteria(opinion, check, background, focused)
         verify_boundaries(opinion, check, observations.get("boundaries", []), visible)
+    if opinion.finding.status == "verified" and local_counterexample(opinion, visible):
+        opinion.finding.status = "pending"
+        opinion.finding.reason = "所引原句未能说明关键事实，邻近原文有相反记载，请复核。"
     lane.opinions.append(opinion)
 
 

@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from app.editorial.policy import digest, packed
 
+from .boundaries import KINDS, in_chapters, visible_pairs
 from .library import load, overview
 from .projection import BUCKET, Library, anchors
 from .store import confirm_current, versions, window
@@ -137,7 +138,7 @@ def cached(key):
     return None
 
 
-def remember(key, pages, projection):
+def remember(key, pages, projection, reference_gap):
     # A page contains only the witnesses on that page and two representatives.
     # Keep the complete comparisons and incoming edges under the same version key.
     endpoints = {r[k] for r in projection["relations"] for k in ("source", "target")}
@@ -145,6 +146,7 @@ def remember(key, pages, projection):
         {
             "alerts": projection["alerts"],
             "goals": projection["goals"],
+            "reference_gap": reference_gap,
             "relations": projection["relations"],
             "endpoints": [
                 dict(p, analysis=[], evidence=[])
@@ -182,7 +184,10 @@ def fragments(item, location):
             pieces.setdefault(location[item[field]], {**base, **{k: [] for k in keys}})
     if not pieces:
         pieces[0] = {**base, **{k: [] for k in keys}}
-    if len(pieces) > 1 and item.get("kind") in {"personality", "conflict", "doubt", "plan"}:
+    if len(pieces) > 1 and (
+        item.get("kind") in {"personality", "conflict", "doubt", "plan"}
+        or (item.get("modality") == "negated" and item.get("counter"))
+    ):
         for fragment in pieces.values():
             for name in ("evidence", "counter"):
                 if quotes := item.get(name):
@@ -235,7 +240,7 @@ async def panel(ctx, section, page, size):
         result = await overview(ctx, await load(ctx, view))
         pages = partition(result, view.chapters, size)
         await confirm_current(ctx, expected)
-        deck = remember(key, pages, result)
+        deck = remember(key, pages, result, view.reference_gap)
     else:
         await confirm_current(ctx, expected)
     if page > len(deck.pages):
@@ -264,11 +269,12 @@ def warm_chapter(ctx, local):
             return None
         links = json.loads(zlib.decompress(deck.links))
         endpoints = links.pop("endpoints")
+        gap = links.pop("reference_gap")
         page.update(links)
         items = {k: {item["id"]: item for item in page[k]} for k in BUCKET.values()}
         for p in endpoints:
             items["people"].setdefault(p["id"], p)
-        return Library(local, [], [], items, [], [], [])
+        return Library(local, [], [], items, [gap] if gap else [], [], [])
     return None
 
 
@@ -280,7 +286,16 @@ async def cold_chapter(ctx, full, local):
     from .store import corrections, observations
 
     cid = local.chapters[0]["id"]
+    pairs = await visible_pairs(ctx, full)
     own = [r async for r in observations(ctx, local, include_scenes=False)]
+    origins = [
+        previous
+        for previous, refs in pairs.items()
+        if any(e["chapter_id"] == cid for _, _, e in refs)
+    ]
+    if origins:
+        condition = and_(in_chapters(Observation.chapter_id, origins), Observation.kind.in_(KINDS))
+        own.extend([r async for r in observations(ctx, full, condition=condition)])
     changes = await corrections(ctx, full)
     actors = {name for r in own for name in participants(r)}
     bound_names = set()
@@ -326,6 +341,12 @@ async def cold_chapter(ctx, full, local):
         related.append(
             and_(Observation.kind.in_(["object", "thread", "hook"]), Observation.name.in_(names))
         )
+    if pairs and "object" in kinds:
+        # A generic noun can match another object in the cited chapter.
+        # The selective view must see the same competing candidates as the full view.
+        related.append(
+            and_(Observation.kind == "object", in_chapters(Observation.chapter_id, pairs))
+        )
     if kinds & {"object", "rule"}:
         related.append(Observation.kind == "rule")
     if "rule" in kinds:
@@ -355,7 +376,7 @@ async def cold_chapter(ctx, full, local):
             r["id"],
         ),
     )
-    return projection(full, ordered, changes, partial=True)
+    return projection(full, ordered, changes, pairs=pairs, partial=True)
 
 
 async def chapter_panel(ctx, chapter_id):

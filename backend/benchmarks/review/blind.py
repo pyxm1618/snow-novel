@@ -1,0 +1,525 @@
+"""Offline intake for a pre-registered, single-chapter A / current B / candidate B comparison."""
+
+import argparse
+import json
+import secrets
+from collections import Counter
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from app.editorial.gateway import strict_object
+from app.editorial.policy import digest
+from benchmarks.exercise import check_quotes, require
+from benchmarks.review.trace import blind_reads, check_original, exchanges
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Hash = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
+Build = Annotated[str, Field(pattern="^[a-f0-9]{40}$")]
+Count = Annotated[int, Field(gt=0)]
+ARMS = ("direct", "current", "candidate")
+
+
+class Form(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+
+class Plan(Form):
+    source: Literal["offline-http", "endpoint"]
+    edition_sha256: Hash
+    chapter_version: Count
+    visible: list[str] = Field(min_length=1)
+    goal: Text
+    current: Build
+    candidate: Build
+    model: Text
+    model_revision: Text | None
+    thinking: bool
+    max_tokens: Count
+    max_micro_cny: Count
+    input_cny_per_million: Text
+    output_cny_per_million: Text
+    max_chars: Count
+    max_wait_ms: Count
+    viewport: Text
+    improvement_rule: Text
+
+
+class Rubric(Form):
+    editor: Text
+    effect: Text
+    protect: Text
+    counter: Text
+    alternative: Text
+
+
+def read(path):
+    with path.open(encoding="utf-8") as source:
+        return json.load(source, object_pairs_hook=strict_object)
+
+
+def save(path, value):
+    with path.open("x", encoding="utf-8") as out:
+        json.dump(value, out, indent=2, ensure_ascii=False)
+
+
+def freeze(folder):
+    plan = Plan.model_validate(read(folder / "plan.json"))
+    rubric = Rubric.model_validate(read(folder / "rubric.json"))
+    require(
+        (plan.source == "offline-http" or plan.model_revision)
+        and plan.current != plan.candidate
+        and any(t.strip() for t in plan.visible),
+        "Need two builds and a visible manuscript",
+    )
+    for price in (plan.input_cny_per_million, plan.output_cny_per_million):
+        require(Decimal(price).is_finite() and Decimal(price) > 0, "Missing unit price")
+    order = list(ARMS)
+    secrets.SystemRandom().shuffle(order)
+    ticket = {
+        "assigned_at": datetime.now(UTC).isoformat(),
+        "plan": digest(plan.model_dump()),
+        "rubric": digest(rubric.model_dump()),
+        "labels": {k: secrets.token_hex(12) for k in order},
+    }
+    save(folder / "private.json", ticket)
+    save(
+        folder / "assignment.json",
+        {
+            "order": order,
+            "plan": plan.model_dump(),
+            "plan_sha256": ticket["plan"],
+            "direct_messages": direct_messages(plan),
+        },
+    )
+    return digest(ticket)
+
+
+def direct_messages(plan):
+    return [
+        {
+            "role": "system",
+            "content": "请独立审读正文，指出最值得保留或重看的写法，说明理由和调整代价。请勿代写。",
+        },
+        {
+            "role": "user",
+            "content": "作者目标：" + plan.goal + "\n正文：\n" + "\n".join(plan.visible),
+        },
+    ]
+
+
+def load_assignment(folder, seal):
+    ticket = read(folder / "private.json")
+    plan = Plan.model_validate(read(folder / "plan.json"))
+    rubric = Rubric.model_validate(read(folder / "rubric.json"))
+    require(
+        digest(ticket) == seal
+        and ticket["plan"] == digest(plan.model_dump())
+        and ticket["rubric"] == digest(rubric.model_dump()),
+        "Assignment changed after freeze",
+    )
+    return plan, ticket, rubric.editor
+
+
+def product_text(plan, capture):
+    report, trace = capture["report"], capture["trace"]
+    req = report["request"]
+    require(
+        report["kind"] == "review"
+        and report["mode"] == "full"
+        and report["status"] == "complete"
+        and report["report_revision"] == 1
+        and req["scope"] == "chapter"
+        and req["context"] in {"prefix", "target"}
+        and req["version"] == plan.chapter_version
+        and req["goal"] == plan.goal
+        and req["max_tokens"] == plan.max_tokens
+        and not req["criteria"]
+        and not req["subject"]
+        and not req["chapter_type"]
+        and not req.get("standard_options")
+        and len(trace["reports"]) == 1
+        and trace["reports"][0]["source_run_id"] == report["run_id"]
+        and all(trace["reports"][0][k] == report[k] for k in ("front", "first_screen", "findings")),
+        "Not an independent first report for the assigned task",
+    )
+    chapter = {
+        "id": req["chapter_id"],
+        "version": req["version"],
+        "paragraphs": [
+            {"id": t["paragraph_id"], "text": v}
+            for t, v in zip(trace["target"], plan.visible, strict=True)
+        ],
+    }
+    blind_reads(chapter, report, trace, capture["wire"], [], ["literary", "commercial", "free"])
+    drafts = {}
+    for call, inputs, answer in exchanges(report, trace, capture["wire"]):
+        if task := inputs.get("task"):
+            require(
+                task["intention"] == plan.goal
+                and not any(
+                    task.get(k)
+                    for k in (
+                        "genre",
+                        "platform",
+                        "audience",
+                        "author_character_notes",
+                        "plan_only",
+                        "book_criteria",
+                        "author_requests_to_verify",
+                    )
+                ),
+                "Additional private context",
+            )
+        if call["stage"] == "draft":
+            for n, item in enumerate(answer["candidates"], 1):
+                drafts[f"{call['route']}.{call['id']}.{n}"] = item
+    require(check_quotes(report["findings"], {chapter["id"]: chapter}) > 0, "No anchored findings")
+    findings = {f["id"]: f for f in report["findings"]}
+    require([i["id"] for i in report["front"]] == report["first_screen"], "Elided front")
+    lines = []
+    keys = ("judgment", "effect", "condition", "priority_reason", "cost")
+    for row in report["front"]:
+        source = findings[row["id"]]
+        check_original(source, drafts[row["id"]])
+        require(
+            source["status"] == "verified"
+            and row["quote"] == source["evidence"][0]["quote"]
+            and all(row[k] == source[k] for k in keys),
+            "Unverified or changed front",
+        )
+        lines.append("\n".join(row[k] for k in (*keys, "quote")))
+    require(lines, "Empty report")
+    return "\n\n".join(lines)
+
+
+def independent(plan, capture, arm, ticket, used):
+    require(
+        capture["source"] == plan.source
+        and capture["edition_sha256"] == plan.edition_sha256
+        and capture["plan"] == ticket["plan"],
+        "Changed task or provenance",
+    )
+    if arm != "direct":
+        require(capture["build"] == getattr(plan, arm), "Wrong product revision")
+    require(capture["fresh"] is True, "Replayed answer")
+    start = datetime.fromisoformat(ticket["assigned_at"])
+    now = datetime.now(UTC)
+    elapsed = capture["elapsed_ms"]
+    require(type(elapsed) is int and 0 < elapsed <= plan.max_wait_ms, "Missing timing or timeout")
+    total = 0
+    cost = Decimal(0)
+    wire = capture["wire"]
+    if arm == "direct":
+        require(len(wire) == 1, "Open reading needs one independent response")
+        (call,) = capture["calls"]
+        calls = [call]
+        request = json.loads(wire[0]["request"], object_pairs_hook=strict_object)
+        require(
+            request["messages"] == direct_messages(plan), "Direct input differs from assignment"
+        )
+        text = wire[0]["reply"]["choices"][0]["message"]["content"]
+    else:
+        text = product_text(plan, capture)
+        calls = capture["trace"]["calls"]
+        run_id = capture["report"]["run_id"]
+        require(isinstance(run_id, str) and run_id.strip() and run_id not in used, "Reused run")
+        used.add(run_id)
+    require(
+        isinstance(text, str) and text.strip() and len(text) <= plan.max_chars,
+        "Outside reading budget",
+    )
+    for item, call in zip(wire, calls, strict=True):
+        req = json.loads(item["request"], object_pairs_hook=strict_object)
+        reply = item["reply"]
+        (choice,) = reply["choices"]
+        usage = reply["usage"]
+        require(
+            call["status"] == "received"
+            and call["provider_id"] == reply["id"]
+            and call["model"] == req["model"] == reply["model"] == plan.model
+            and call["model_revision"] == reply.get("model_version") == plan.model_revision
+            and choice["finish_reason"] == "stop"
+            and choice["message"]["role"] == "assistant"
+            and call["input_hash"] == digest(item["request"].encode())
+            and call["answer_hash"] == digest(choice["message"]["content"])
+            and call["input_tokens"] == usage["prompt_tokens"]
+            and call["output_tokens"] == usage["completion_tokens"]
+            and start
+            <= datetime.fromisoformat(call["started_at"])
+            <= datetime.fromisoformat(call["finished_at"])
+            <= now,
+            "Missing, stale or inconsistent receipt",
+        )
+        for key in ("id", "provider_id"):
+            token = call[key]
+            require(
+                isinstance(token, str) and token.strip() and token not in used, "Reused receipt"
+            )
+            used.add(token)
+        require(
+            set(req)
+            <= {
+                "model",
+                "messages",
+                "stream",
+                "response_format",
+                "max_tokens",
+                "thinking",
+                "temperature",
+                "reasoning_effort",
+            }
+            and req.get("stream", False) is False
+            and len(req["messages"]) == 2
+            and [m["role"] for m in req["messages"]] == ["system", "user"]
+            and all(set(m) == {"role", "content"} for m in req["messages"])
+            and (
+                req.get("thinking") == {"type": "enabled"}
+                and req.get("reasoning_effort") == "high"
+                and "temperature" not in req
+                if plan.thinking
+                else req.get("thinking") == {"type": "disabled"} and req.get("temperature") == 0
+            ),
+            "Different sampling or session settings",
+        )
+        counts = [usage[k] for k in ("prompt_tokens", "completion_tokens")]
+        require(
+            all(type(v) is int and v > 0 for v in counts) and sum(counts) == usage["total_tokens"],
+            "Invalid token usage",
+        )
+        total += sum(counts)
+        amount = (
+            counts[0] * Decimal(plan.input_cny_per_million)
+            + counts[1] * Decimal(plan.output_cny_per_million)
+        ) / 1_000_000
+        require(amount == Decimal(call["cost_upper_cny"]), "Different price or missing cost")
+        cost += amount
+    require(total <= plan.max_tokens and cost * 1_000_000 <= plan.max_micro_cny, "Over budget")
+    return text, {
+        "tokens": total,
+        "cny_upper": str(cost),
+        "elapsed_ms": elapsed,
+        "calls": len(wire),
+    }
+
+
+def anonymize(folder, seal):
+    plan, ticket, _ = load_assignment(folder, seal)
+    used = set()
+    ledger = {}
+    packets = []
+    for arm in ARMS:
+        file = folder / (arm + ".json")
+        if not file.exists():
+            ledger[arm] = {"status": "untested"}
+            continue
+        try:
+            capture = read(file)
+            require(isinstance(capture, dict), "Invalid recording")
+            if capture.get("status") in {"failed", "blocked"}:
+                require(
+                    set(capture) == {"status", "reason"}
+                    and isinstance(capture.get("reason"), str)
+                    and capture["reason"].strip(),
+                    "Failure requires evidence",
+                )
+                ledger[arm] = {**capture, "capture": digest(capture)}
+                continue
+            if arm != "direct" and capture["report"]["status"] != "complete":
+                ledger[arm] = {
+                    "status": "failed",
+                    "reason": "Incomplete report",
+                    "capture": digest(capture),
+                }
+                continue
+            text, usage = independent(plan, capture, arm, ticket, used)
+        except RuntimeError as exc:
+            ledger[arm] = {"status": "excluded", "reason": str(exc)}
+            continue
+        except (ValueError, TypeError, IndexError, KeyError, ArithmeticError) as exc:
+            ledger[arm] = {
+                "status": "excluded",
+                "reason": f"Malformed recording ({type(exc).__name__})",
+            }
+            continue
+        label = ticket["labels"][arm]
+        packets.append({"label": label, "text": text})
+        ledger[arm] = {
+            "status": "awaiting_review",
+            "label": label,
+            "usage": usage,
+            "packet": digest(packets[-1]),
+            "capture": digest(capture),
+        }
+    secrets.SystemRandom().shuffle(packets)
+    require(set(ledger) == set(ARMS), "Unreconciled assignments")
+    save(folder / "ledger.json", ledger)
+    save(folder / "singles.json", [p["label"] for p in packets])
+    for packet in packets:
+        save(folder / (packet["label"] + ".json"), packet)
+    return Counter(v["status"] for v in ledger.values())
+
+
+class Impression(Form):
+    label: Text
+    keep: Text
+    revisit: Text
+    priority: Text
+    loss: Text
+
+
+class Firsts(Form):
+    author: Text
+    impressions: list[Impression]
+
+
+class Assessment(Form):
+    label: Text
+    discovery: Literal["first", "question", "supplement", "missed", "uncertain"]
+    protected: bool
+    misled: bool
+    checked_seconds: Count
+    evidence: Text
+
+
+class Preference(Form):
+    pair: list[Text] = Field(min_length=2, max_length=2)
+    winner: Text
+    reason: Text
+
+
+class Return(Form):
+    author: Text
+    editor: Text
+    assessments: list[Assessment]
+    comparisons: list[Preference]
+
+
+def verify_packets(folder, ticket):
+    ledger = read(folder / "ledger.json")
+    singles = read(folder / "singles.json")
+    require(set(ledger) == set(ARMS) and len(set(singles)) == len(singles), "Corrupt ledger")
+    expected = set()
+    for arm, row in ledger.items():
+        if row["status"] == "awaiting_review":
+            label = ticket["labels"][arm]
+            expected.add(label)
+            require(
+                row["label"] == label
+                and digest(read(folder / (label + ".json"))) == row["packet"]
+                and digest(read(folder / (arm + ".json"))) == row["capture"],
+                "Report, capture or label changed",
+            )
+    require(set(singles) == expected, "Unexpected packet")
+    return ledger, expected
+
+
+def firsts(folder, seal):
+    _, ticket, editor = load_assignment(folder, seal)
+    _, packets = verify_packets(folder, ticket)
+    form = Firsts.model_validate(read(folder / "firsts.json"))
+    labels = [row.label for row in form.impressions]
+    require(
+        form.author != editor and set(labels) <= packets and len(set(labels)) == len(labels),
+        "Missing independence or duplicate/foreign label",
+    )
+    pairs = []
+    for i, left in enumerate(labels):
+        for right in labels[i + 1 :]:
+            pair = [left, right]
+            secrets.SystemRandom().shuffle(pair)
+            pairs.append(pair)
+    secrets.SystemRandom().shuffle(pairs)
+    # Only after recording unaided impressions may the coordinator open evidence and comparisons.
+    save(folder / "comparisons.json", pairs)
+    return digest([seal, form.model_dump(), pairs, read(folder / "ledger.json")])
+
+
+def tally(folder, seal, first_seal):
+    plan, ticket, editor = load_assignment(folder, seal)
+    ledger, _ = verify_packets(folder, ticket)
+    impressions = Firsts.model_validate(read(folder / "firsts.json"))
+    pairs = read(folder / "comparisons.json")
+    require(
+        digest([seal, impressions.model_dump(), pairs, ledger]) == first_seal,
+        "Singles changed after comparison",
+    )
+    results = Return.model_validate(read(folder / "return.json"))
+    require(
+        results.author == impressions.author and results.editor == editor,
+        "Missing independent sign-off",
+    )
+    submitted = {r.label for r in impressions.impressions}
+    by_label = {r.label: r for r in results.assessments}
+    require(
+        len(by_label) == len(results.assessments) and by_label.keys() <= submitted,
+        "Duplicate or unassigned assessment",
+    )
+    mapping = {v: k for k, v in ticket["labels"].items()}
+    for label, assessment in by_label.items():
+        row = ledger[mapping[label]]
+        row["assessment"] = assessment.model_dump()
+        row["status"] = "returned"
+    outcomes = []
+    for pair in pairs:
+        votes = [v for v in results.comparisons if v.pair == pair]
+        if not votes:
+            outcomes.append({"pair": [mapping[k] for k in pair], "winner": "unrated"})
+            continue
+        (vote,) = votes
+        require(
+            set(pair) <= by_label.keys() and vote.winner in [*pair, "tie", "uncertain"],
+            "Unassigned vote or missing assessment",
+        )
+        outcomes.append(
+            {
+                "pair": [mapping[k] for k in pair],
+                "winner": mapping.get(vote.winner, vote.winner),
+                "reason": vote.reason,
+            }
+        )
+    require(sum("reason" in o for o in outcomes) == len(results.comparisons), "Foreign pair")
+    save(
+        folder / "results.json",
+        {
+            "source": plan.source,
+            "assigned": len(ARMS),
+            "arms": ledger,
+            "pairs": outcomes,
+            "browser": "not_verified",
+        },
+    )
+    return Counter(v["status"] for v in ledger.values())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["freeze", "anonymize", "firsts", "tally"])
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("seals", nargs="*")
+    args = parser.parse_args()
+    stages = {
+        "freeze": (freeze, 0),
+        "anonymize": (anonymize, 1),
+        "firsts": (firsts, 1),
+        "tally": (tally, 2),
+    }
+    run, n = stages[args.stage]
+    if len(args.seals) != n:
+        parser.error(f"Expected {n} seal(s)")
+    try:
+        print(run(args.folder, *args.seals))
+    except ValidationError as exc:
+        fields = [e["loc"] for e in exc.errors(include_input=False)]
+        parser.error(f"Invalid form fields: {fields}")
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    except (ValueError, TypeError, KeyError, IndexError, ArithmeticError) as exc:
+        parser.error(f"Invalid input in {args.stage} ({type(exc).__name__})")
+
+
+if __name__ == "__main__":
+    main()
