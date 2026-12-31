@@ -51,6 +51,13 @@ MENTION = re.compile(rf"(?:提到|谈起|说起|想起|回忆起|听说|提起|�
 DAY = re.compile(
     r"第([0-9一二三四五六七八九十百零两]+)(?:天|日)|初[一二三四五六七八九十]|[零一二三四五六七八九十百两0-9]+(?:年|月|天|日|时辰)(?:前|后)?|次日|昨日|当天|当晚|此后|从前"
 )
+# Keep the original offsets. Only subject recognition and claim comparison
+# skip a leading story date, even when the author omitted the pause.
+STORY_LEAD = re.compile(
+    r"^\s*(?P<day>第[0-9一二三四五六七八九十百零两]+[天日])"
+    r"(?P<clock>凌晨|一早|清晨|早晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|晚上|夜里|深夜|[子丑寅卯辰巳午未申酉戌亥]时)?"
+    r"[，,\s]*"
+)
 RECALL = re.compile(r"回忆|想起|当初|当年|记得|忆起|那时|曾经|昔日|往日")
 REPORT = re.compile(
     r"谎称|骗称|假称|声称|宣称|自称|撒谎|说谎|谎报|谣传|误传|道听途说|听闻|传闻|谣言|流言|传言|传说|风传|相传|据[说传称闻]|听说|编造|捏造|造谣|诬称|假话|谎话|谎言|杜撰|瞎编|无稽之谈"
@@ -586,6 +593,7 @@ def day_number(value):
 
 
 def names(text):
+    text = STORY_LEAD.sub("", text)
     return list(
         dict.fromkeys(
             name
@@ -618,6 +626,14 @@ def channel(text):
 def reception_clauses(text):
     start = 0
     for boundary in CLAUSE_BREAK.finditer(text):
+        # Keep a transition between a named actor and its verb. With a
+        # second subject or an earlier action it remains a clause break.
+        if (
+            boundary[0] in {"而", "随后"}
+            and (actor := PERSON.match(text[start:]))
+            and actor.start("modifiers") <= boundary.start() - start < actor.end("modifiers")
+        ):
+            continue
         if boundary[0] in {"并且", "并", "也", "又", "还", "却"} and not CHANNEL.search(
             text, start, boundary.start()
         ):
@@ -873,6 +889,7 @@ def cues(text, *, object_lead=""):
             if not match:
                 return ""
             fragment = re.split(r"[，,；。！？：]", text[: match.start()])[-1]
+            fragment = STORY_LEAD.sub("", fragment)
             direct = re.search(
                 rf"(?:由|是|让|叫|请|^)({NAME})(?:{TRANSITION})?(?:{VISIBILITY})?(?:亲自|本人|最后|来|仍|才|又|最终|先|负责|只管|负责最后|却|已|独自)?$",
                 fragment,

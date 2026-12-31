@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import Field
 
+from app.parser import HEADING, ordinal
+
 from .anchors import merge_intervals
 from .contracts import Contract, Evidence, Index, ReviewRequest
 from .policy import ModelBlocked, ModelFailure, digest, packed
@@ -34,6 +36,9 @@ class Span:
     start: int
     text: str
     separator: str = ""
+    # Private coordinates survive trimming. They are never part of visible().
+    chapter_order: int | None = None
+    chapter_number: tuple[str, int] | None = None
 
     @property
     def end(self):
@@ -238,8 +243,11 @@ def assemble(req: ReviewRequest, catalog: dict, editions: list[dict], memory: di
     missing_prefix = []
     missing_target = []
     entered_target = False
+    order_by_id = {c["id"]: i for i, c in enumerate(catalog["chapters"])}
     for edition in editions:
         chapter = edition["id"]
+        heading = HEADING.match(edition.get("title", "").strip())
+        number = (heading[2], ordinal(heading[1])) if heading else None
         if chapter in target_ids:
             entered_target = True
         if chapter and versions[chapter] != edition["version"]:
@@ -275,6 +283,8 @@ def assemble(req: ReviewRequest, catalog: dict, editions: list[dict], memory: di
                 0,
                 p["text"],
                 "\n" if i else "",
+                order_by_id.get(chapter),
+                number,
             )
             if (chapter, p["id"]) in indexes:
                 raise ScopeError("同章段号重复")

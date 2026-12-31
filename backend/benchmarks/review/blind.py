@@ -15,7 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from app.editorial.gateway import Response, strict_object
 from app.editorial.policy import digest
 from benchmarks.exercise import check_quotes, require
-from benchmarks.review.replay import same, verify_previous, verify_product
+from benchmarks.review.replay import (
+    evidence_time,
+    first_publication,
+    same,
+    verify_previous,
+    verify_product,
+)
 from benchmarks.review.trace import blind_reads, check_original, exchanges
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -214,11 +220,11 @@ def check_timing(plan, capture, calls, assigned, now, product):
     # Gateway and benchmark measure whole ms. A positive sub-ms recording uses 1 ms.
     tick = timedelta(milliseconds=1)
     require(wall < now - assigned + tick, "Elapsed time exceeds assignment window")
-    created = datetime.fromisoformat(capture["report"]["created_at"]) if product else None
+    created = evidence_time(capture["report"]["created_at"]) if product else None
     first, last = now, assigned
     for call in calls:
-        start = datetime.fromisoformat(call["started_at"])
-        finish = datetime.fromisoformat(call["finished_at"])
+        start = evidence_time(call["started_at"])
+        finish = evidence_time(call["finished_at"])
         require(assigned <= start <= finish <= now, "Missing, stale or inconsistent receipt")
         if created is not None:
             require(assigned <= created <= start, "Call outside product run")
@@ -233,10 +239,15 @@ def check_timing(plan, capture, calls, assigned, now, product):
                 "Invalid call duration",
             )
     # Overlapping calls consume the same wall time. Include gaps between calls.
-    span = last - (created or first)
+    if product:
+        published = first_publication(capture)
+        require(last <= published <= now, "Publication outside product run")
+        span = published - created
+    else:
+        span = last - first
     require(
         span <= wall + tick / 2 and span <= timedelta(milliseconds=plan.max_wait_ms),
-        "Call span exceeds reported time or budget",
+        "Review span exceeds reported time or budget",
     )
 
 
@@ -309,7 +320,7 @@ def independent(plan, capture, arm, ticket, used):
     if arm != "direct":
         require(capture["build"] == getattr(plan, arm), "Wrong product revision")
     require(capture["fresh"] is True, "Replayed answer")
-    assigned = datetime.fromisoformat(ticket["assigned_at"])
+    assigned = evidence_time(ticket["assigned_at"])
     product = arm != "direct"
     total = 0
     cost = Decimal(0)

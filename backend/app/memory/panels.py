@@ -186,6 +186,7 @@ def fragments(item, location):
         pieces[0] = {**base, **{k: [] for k in keys}}
     if len(pieces) > 1 and (
         item.get("kind") in {"personality", "conflict", "doubt", "plan"}
+        or any(e["chapter_id"] != item.get("chapter_id") for e in item.get("counter", []))
         or (item.get("modality") == "negated" and item.get("counter"))
     ):
         for fragment in pieces.values():

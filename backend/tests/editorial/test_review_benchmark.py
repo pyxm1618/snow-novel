@@ -4,6 +4,7 @@ import json
 import os
 import time
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -385,6 +386,13 @@ async def test_anonymous_replay(manuscript, provider, wire, tmp_path):
                 "build": getattr(plan, arm),
                 "wire": sent,
             }
+            created = datetime.fromisoformat(report["created_at"])
+            returned = max(datetime.fromisoformat(c["finished_at"]) for c in trace["calls"])
+            published = datetime.fromisoformat(trace["events"][-1]["at"])
+            until_return = round((returned - created).total_seconds() * 1000)
+            assert until_return + 0.5 < (published - created).total_seconds() * 1000
+            with pytest.raises(RuntimeError, match="Review span"):
+                blind.independent(plan, dict(captured, elapsed_ms=until_return), arm, ticket, set())
             # Mutate copies of genuine offline product receipts, including the
             # gateway fields absent from the synthetic single-call reading.
             for group, field, wrong in (
@@ -557,6 +565,11 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     def check(mutated, expected):
         with pytest.raises(RuntimeError, match=expected):
             blind.independent(plan, mutated, "current", ticket, set())
+
+    for bad_event in (None, "published", {"stage": "published"}):
+        mutated = deepcopy(original)
+        mutated["trace"]["events"][-1] = bad_event
+        check(mutated, "stage event|timestamp")
 
     for kind in ("decisions", "seals", "events", "dependencies"):
         for duplicate in (False, True):

@@ -1,9 +1,13 @@
 """Flag direct counterexamples to an objective premise for human review."""
 
 import re
+from itertools import groupby
+
+from app.memory.boundaries import direct_denial, named_references, reference
+from app.memory.sources import source_index
 
 from .anchors import merge_intervals
-from .events import DATED, UNCERTAIN, action_pattern, events, story_time
+from .events import CURRENT, DATED, UNCERTAIN, action_pattern, events, story_time, time_supports
 from .intent import QUOTED, compact
 from .reading import Locator, citation
 
@@ -22,7 +26,6 @@ NEGATION = re.compile(r"不|没|未|无|别|莫|否认|从未")
 DENIAL = re.compile(r"^(?:并|仍|还|一直|始终|从)?(?:没有|没|未曾|未|不曾)")
 ACTION = re.compile(r"^(?:轻轻|重重|悄悄|当场|亲自|直接|已经|又|便|就|也|正|已)*")
 NUMBER = r"[一二三四五六七八九十两几\d]+"
-CURRENT = {"此刻", "此时", "当下", "当时", "现在", "当前", "现场"}
 CORRECTION = re.compile(r"^(?:更正|订正|勘误|前文有误|原记录有误)[:,]")
 RETRACT = re.compile(r"^(?:上句|上一句|上文|上一条|上一段|这句|这条记录)(?:有误|不实|作废|记错了)$")
 
@@ -111,6 +114,86 @@ def unsupported_assertion(finding, fact):
     )
 
 
+def chapter_passages(rows):
+    return [{"id": row.paragraph_id, "text": row.text} for row in rows]
+
+
+def complete_prefix(rows):
+    """Do not invent adjacency, quotation scope or a sentence start across missing text."""
+    if rows[0].separator or rows[0].chapter_order is None:
+        return False
+    return all(
+        not row.start and row.index == rows[0].index + n and row.version == rows[0].version
+        for n, row in enumerate(rows)
+    )
+
+
+def named_denial(fact, source, visible):
+    """Resolve a unique, direct retraction using only the current check's actual spans."""
+    origin = str(source.chapter_id)
+    if not any(
+        row.chapter_id != origin and ("章" in row.text or "回" in row.text) for row in visible
+    ):
+        return None
+    chapters = {
+        chapter: list(rows)
+        for chapter, rows in groupby(merge_intervals(visible), key=lambda r: r.chapter_id)
+        if chapter
+    }
+    originals = chapters.get(origin)
+    if not originals or not complete_prefix(originals) or originals[0].version != source.version:
+        return None
+    first = originals[0]
+    speaker = source_index(chapter_passages(originals), clipped=True)
+    statements = []
+    for row, part, _ in visible_statements(originals):
+        if speaker(row.index - first.index, part.start(), ""):
+            continue
+        raw = row.text[part.start() : part.end()]
+        matches = list(events(fact, raw))
+        if len(matches) != 1:
+            continue
+        start, end, when, positive = matches[0]
+        if end != len(raw) - 1 or positive != fact.positive:
+            continue
+        cited = (
+            row.paragraph_id == source.paragraph_id
+            and part.start() + start < source.end
+            and source.start < part.start() + end
+            and time_supports(when, story_time(fact.time))
+        )
+        statements.append((raw, cited))
+    if not any(cited for _, cited in statements):
+        return None
+    for rows in chapters.values():
+        later = rows[0]
+        if not complete_prefix(rows) or later.chapter_order <= first.chapter_order:
+            continue
+        chapter = {
+            "id": later.chapter_id,
+            "version": later.version,
+            "paragraphs": chapter_passages(rows),
+        }
+        for correction in named_references(chapter, clipped=True):
+            if "reversal" in correction:
+                continue
+            quote = correction["quote"]
+            number, _ = reference(quote)
+            if number is None:
+                if first.chapter_order + 1 != later.chapter_order:
+                    continue
+            elif (
+                first.chapter_number != number
+                or sum(block[0].chapter_number == number for block in chapters.values()) != 1
+            ):
+                continue
+            if [cited for raw, cited in statements if direct_denial(raw, quote)] != [True]:
+                continue
+            row = next(r for r in rows if r.paragraph_id == correction["paragraph_id"])
+            return citation(Locator(ref=row.ref, start=correction["start"], quote=quote), visible)
+    return None
+
+
 def evidence_issue(opinion, visible):
     if opinion.perspective != "text":
         return None
@@ -128,6 +211,11 @@ def evidence_issue(opinion, visible):
                 return "所引原句未交代这一动作的主体、行为或对象，缺少可核实的依据。"
             finding.checked_support = support
             finding.reason = "原引文未写明这一动作，核验时另有同一时点的原文支持。"
+        source = finding.checked_support or finding.evidence[fact.source]
+        if correction := named_denial(fact, source, visible):
+            if correction not in finding.counter:
+                finding.counter.append(correction)
+            return "本次核对的后文明确否认了原先的记载，请对照引文与更正复核。"
     return None
 
 

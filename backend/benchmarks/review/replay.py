@@ -30,6 +30,41 @@ def same(actual, expected, section):
     )
 
 
+def evidence_time(value):
+    # fromisoformat silently truncates fractional seconds beyond microseconds.
+    require(
+        isinstance(value, str) and not re.search(r"[.,]\d{7}", value),
+        "Missing or unsupported timestamp precision",
+    )
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        raise RuntimeError("Malformed evidence timestamp") from None
+    require(at.tzinfo is not None, "Evidence timestamp requires a time zone")
+    return at
+
+
+def first_publication(capture):
+    # Replay verifies the complete stage sequence. Only a standalone first edition qualifies.
+    events = capture["trace"].get("events")
+    require(
+        isinstance(events, list) and events and all(isinstance(event, dict) for event in events),
+        "Missing or malformed publication evidence",
+    )
+    publication_events = [event for event in events if event.get("stage") == "published"]
+    revision = capture["report"].get("report_revision")
+    require(
+        len(publication_events) == 1
+        and publication_events[0] is events[-1]
+        and type(revision) is int
+        and revision == 1
+        and type(events[-1].get("report_revision")) is int
+        and events[-1]["report_revision"] == revision,
+        "Inconsistent first publication",
+    )
+    return evidence_time(events[-1].get("at"))
+
+
 def task(plan, capture, chapter):
     report, trace = capture["report"], capture["trace"]
     same(report, Review.model_validate(report).model_dump(mode="json"), "public report")
@@ -104,14 +139,14 @@ class Replay:
         self.target = trace["target"]
         self.records = {k: iter(trace[k + "s"]) for k in ("seal", "decision", "event")}
         self.dependencies = []
-        self.at = datetime.fromisoformat(capture["report"]["created_at"])
+        self.at = evidence_time(capture["report"]["created_at"])
         self.stage = None
         self.seq = 2
         self.lower, self.upper = 1, 1024
         self.remaining = plan.max_tokens
 
     def advance(self, timestamp):
-        at = datetime.fromisoformat(timestamp)
+        at = evidence_time(timestamp)
         require(self.at <= at <= datetime.now(UTC), "Out-of-order product evidence")
         self.at = at
 
@@ -121,8 +156,8 @@ class Replay:
         self.stage = stage
         self.seq += 1
         event = next(self.records["event"], None)
-        require(event is not None, "Missing stage event")
-        self.advance(event["at"])
+        require(isinstance(event, dict), "Missing or malformed stage event")
+        self.advance(event.get("at"))
         same(event, {"stage": stage, "seq": self.seq, "at": event["at"], **fields}, "stage event")
 
     async def invoke(self, route, stage, part, prompt, payload, schema):
@@ -283,12 +318,12 @@ def verify_previous(current, other):
         and publication.same_conditions(report["request"])
         == publication.same_conditions(prior["request"])
     )
-    published = datetime.fromisoformat(prior_trace["events"][-1]["at"])
+    published = first_publication(other)
     history = next((row for row in trace["dependencies"] if row["stage"] == "stability"), None)
     if history and history["previous_run"] == prior["run_id"]:
         ranking = next(c for c in trace["calls"] if c["route"] == "joint")
         require(
-            same_task and published <= datetime.fromisoformat(ranking["started_at"]),
+            same_task and published <= evidence_time(ranking["started_at"]),
             "Inconsistent previous run",
         )
         grades = {a["id"]: a["score"] for a in prior["assessments"]}

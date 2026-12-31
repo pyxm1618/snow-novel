@@ -2,11 +2,18 @@
 
 import re
 
+from app.parser import ordinal
+
 from .anchors import merge_intervals
 from .intent import QUOTED, assertion_groups, compact
 
 # Keep the day, era and any other qualifier. Only exchange the clock expression.
 CLOCK = {
+    "清晨": "早晨",
+    "早上": "早晨",
+    "黄昏": "傍晚",
+    "晚上": "夜里",
+    "夜半": "午夜",
     "午正": "正午",
     "中午十二点": "正午",
     "正午十二点": "正午",
@@ -19,6 +26,8 @@ CLOCK = {
     "前一天": "昨日",
     "前一日": "昨日",
     "昨天": "昨日",
+    "当天": "当日",
+    "明天": "明日",
     "今天": "今日",
     "翌日": "次日",
     "此时": "此刻",
@@ -27,14 +36,23 @@ CLOCK = {
 CLOCK_WORD = re.compile("|".join(sorted(CLOCK, key=len, reverse=True)))
 DATE = r"(?:第[一二三四五六七八九十两\d]+[日天]|[一二三四五六七八九十\d]+月[初一二三四五六七八九十\d]+日?)"
 DAY = rf"(?:前一日|前一天|次日|翌日|当日|当天|[昨今明前后][日天晚夜早]|{DATE})"
-DATED = re.compile(
-    rf"(?:{DATE}|初[一二三四五六七八九十]|[一二三四五六七八九十\d]+日)"
-    r"(?:正午|午夜|黎明|天亮|早晨|清晨|中午|上午|午后|下午|傍晚|黄昏|夜里|深夜|夜半|"
-    r"[子丑寅卯辰巳午未申酉戌亥]时|[一二三四五六七八九十两\d]+[点时])?"
+PERIOD = (
+    r"(?:凌晨|正午|午夜|黎明|天亮|早晨|清晨|早上|中午|上午|午后|下午|傍晚|黄昏|晚上|夜里|深夜|夜半)"
 )
-MOMENT = re.compile(
-    rf"(?:{DAY})?(?:{'|'.join(CLOCK.values())}|早晨|清晨|中午|上午|午后|下午|傍晚|黄昏|"
-    rf"夜里|深夜|夜半|当时|[子丑寅卯辰巳午未申酉戌亥]时|[一二三四五六七八九十两\d]+[点时])|{DAY}"
+HOUR = r"[零一二三四五六七八九十两\d]{1,3}[点时]"
+CLOCK_TIME = rf"(?:{PERIOD}(?:{HOUR})?|[子丑寅卯辰巳午未申酉戌亥]时|{HOUR})"
+DATED = re.compile(rf"(?:{DATE}|初[一二三四五六七八九十]|[一二三四五六七八九十\d]+日){CLOCK_TIME}?")
+MOMENT = re.compile(rf"(?:{DAY})?(?:{CLOCK_TIME}|{CLOCK_WORD.pattern}|此刻|当时)|{DAY}")
+CURRENT = {"此刻", "此时", "当下", "当时", "现在", "当前", "现场"}
+PERIODS = {
+    "上午": {"早晨"},
+    "中午": {"正午"},
+    "下午": {"午后"},
+    "夜里": {"深夜", "午夜"},
+}
+DAY_NUMBER = re.compile(r"第([一二三四五六七八九十两\d]{1,12})[日天]")
+CHECK_LEAD = re.compile(
+    r"^(?:原文|引文|正文|核验(?:结果)?|核对(?:后)?)(?:明确)?(?:(?:可见|表明|显示|记载|写明|确认|发现|是)[:,]?|[:,])"
 )
 MODIFIER = r"(?:亲自出面|亲自|亲手|当场|亲身|已经|直接|确实|悄悄|轻轻|也|就|便|已|曾|又|仍|才|却)*+"
 DENIAL = r"(?:并|仍|还|一直|始终|从|根本)?(?:没有|没|未曾|未|不曾|从未|并未|不)"
@@ -46,6 +64,32 @@ UNCERTAIN = re.compile(
 
 def story_time(label):
     return CLOCK_WORD.sub(lambda m: CLOCK[m[0]], compact(label))
+
+
+def time_parts(label):
+    day = re.match(DAY, label)
+    if not day:
+        return "", label
+    number = DAY_NUMBER.fullmatch(day[0])
+    date = f"第{ordinal(number[1])}日" if number else day[0]
+    return date, label[day.end() :]
+
+
+def time_supports(observed, claimed):
+    """A narrower observation can support a broader claim, never the reverse."""
+    if observed == claimed or (not observed and claimed in CURRENT):
+        return True
+    day, clock = time_parts(claimed)
+    seen_day, seen_clock = time_parts(observed)
+    if day and day != seen_day:
+        return False
+    if not clock or clock == seen_clock:
+        return True
+    # An exact hour after a daypart preserves that daypart.
+    part = re.match(PERIOD, seen_clock)
+    if not part:
+        return False
+    return clock == part[0] or part[0] in PERIODS.get(clock, ())
 
 
 def action_pattern(fact, *, dated=False):
@@ -109,7 +153,36 @@ def events(fact, text):
             moment = ""
 
 
-def cited_issue(fact, source, visible, judgment):
+def assertion_issue(fact, prose, observed, label, other_times):
+    """Only compare literal assertions of this actor, action and object."""
+    claimed = story_time(fact.time)
+    for clauses in assertion_groups(prose):
+        statement = CHECK_LEAD.sub("", ",".join(clauses))
+        for _, _, time, positive in events(fact, statement):
+            if time and time != claimed and (time, positive) in other_times:
+                # Another occurrence in this same finding has its own citation.
+                continue
+            if positive != fact.positive:
+                if (
+                    time == claimed
+                    or (not time and len(observed) <= 1)
+                    or (time and time_supports(claimed, time))
+                ):
+                    return f"{label}对同一动作的肯否与事实前提相反，请对照引文复核。"
+            elif (
+                time
+                and observed
+                and not any(
+                    time_supports(moment, time) and value == positive for moment, value in observed
+                )
+            ):
+                return f"引文未能支持{label}所述动作的发生时间，请核实。"
+    return None
+
+
+def cited_issue(fact, opinion, visible):
+    finding = opinion.finding
+    source = finding.evidence[fact.source]
     rows = merge_intervals(
         row
         for row in visible
@@ -123,36 +196,35 @@ def cited_issue(fact, source, visible, judgment):
         for start, end, time, positive in events(fact, row.text)
         if row.start + start < source.end and source.start < row.start + end
     ]
-    if not observed:
-        return None
     claimed = story_time(fact.time)
-    same = {positive for time, positive in observed if time == claimed}
-    if not same and len(observed) == 1 and not observed[0][0]:
-        same = {observed[0][1]}
-    if not same:
-        # A wrong day cannot be proved by today's identical act. A bare clock
-        # may still refer to the dated occurrence in its own citation.
-        day = re.match(DAY, claimed)
-        wrong_day = day and all(time and not time.startswith(day[0]) for time, _ in observed)
-        if wrong_day or len(observed) > 1 or any(value != fact.positive for _, value in observed):
+    if observed:
+        same = {value for time, value in observed if time_supports(time, claimed)}
+        if (
+            not same
+            and len(observed) == 1
+            and (claimed in CURRENT or not MOMENT.fullmatch(claimed))
+        ):
+            # Deictic or unspecified labels do not add a date or a clock.
+            same = {observed[0][1]}
+        if not same:
             return "引文中同一动作的时点无法与事实前提对应，请核对发生时间。"
-        return None
-    if len(same) > 1:
-        return "引文中同一时点的动作有相反记载，请核实事件和时点。"
-    if fact.positive not in same:
-        if not any(time == claimed for time, _ in observed) and claimed not in {
-            "此刻",
-            "当时",
-            "现在",
-            "当前",
-        }:
-            return "引文中的相反动作缺少对应时点，请核实是否为同一事件。"
-        return "引文明确记载的动作与所列事实前提相反，请复核。"
-    for clauses in assertion_groups(judgment):
-        for _, _, time, value in events(fact, ",".join(clauses)):
-            if (time == claimed or (not time and len(observed) == 1)) and value != fact.positive:
-                return "判断对所引动作的肯否与引文和事实前提相反，请复核。"
-    return None
+        if len(same) > 1:
+            return "引文中同一时点的动作有相反记载，请核实事件和时点。"
+        if fact.positive not in same:
+            if not any(time == claimed for time, _ in observed) and claimed not in CURRENT:
+                return "引文中的相反动作缺少对应时点，请核实是否为同一事件。"
+            return "引文明确记载的动作与所列事实前提相反，请复核。"
+    other_times = {
+        (story_time(other.time), other.positive)
+        for other in opinion.facts
+        if other.channel == fact.channel
+        and other.subject == fact.subject
+        and other.predicate == fact.predicate
+        and other.object == fact.object
+    }
+    return assertion_issue(
+        fact, finding.judgment, observed, "判断", other_times
+    ) or assertion_issue(fact, finding.reason, observed, "核验理由", other_times)
 
 
 def premise_issue(opinion, visible):
@@ -163,7 +235,7 @@ def premise_issue(opinion, visible):
             continue
         source = opinion.finding.evidence[fact.source]
         if source.chapter_id is not None:
-            issue = cited_issue(fact, source, visible, opinion.finding.judgment)
+            issue = cited_issue(fact, opinion, visible)
             if issue:
                 return issue
     return None

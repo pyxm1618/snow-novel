@@ -297,7 +297,7 @@ async def text_hits(ctx, lib, query, *, question):
     candidates = []
     corrections = defaultdict(list)
     for row in lib.rows:
-        if row.get("modality") != "negated":
+        if row.get("modality") != "negated" and not row.get("challenged_correction"):
             continue
         witness = row["evidence"][0]
         for counter in row.get("counter", []):

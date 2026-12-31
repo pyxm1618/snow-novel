@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -124,7 +124,11 @@ def test_wall_time_covers_calls_including_gaps_without_double_counting(tmp_path)
         return {"started_at": at(begin), "finished_at": at(end), "elapsed_ms": end - begin}
 
     now = start + timedelta(seconds=1)
-    sample = {"report": {"created_at": at(0)}, "elapsed_ms": 100}
+    sample = {
+        "report": {"created_at": at(0), "report_revision": 1},
+        "trace": {"events": [{"stage": "published", "report_revision": 1, "at": at(100)}]},
+        "elapsed_ms": 100,
+    }
     overlap = [call(25, 100), call(0, 75)]
     blind.check_timing(plan, sample, overlap, start, now, True)
     for calls, elapsed in [
@@ -142,6 +146,59 @@ def test_wall_time_covers_calls_including_gaps_without_double_counting(tmp_path)
     plan.max_wait_ms = 60000
     with pytest.raises(RuntimeError, match="assignment window"):
         blind.check_timing(plan, dict(sample, elapsed_ms=2000), overlap, start, now, True)
+
+
+def test_first_publication_precision_and_deadline(tmp_path):
+    _, plan, ticket = prepare(tmp_path)
+    start = datetime.fromisoformat(ticket["assigned_at"])
+    now = start + timedelta(seconds=1)
+    end = start + timedelta(milliseconds=20)
+    calls = [{"started_at": start.isoformat(), "finished_at": end.isoformat(), "elapsed_ms": 20}]
+    event = {"stage": "published", "report_revision": 1}
+    capture = {
+        "report": {"created_at": start.isoformat(), "report_revision": 1},
+        "trace": {"events": [event]},
+        "elapsed_ms": 100,
+    }
+
+    def check():
+        blind.check_timing(plan, capture, calls, start, now, True)
+
+    plan.max_wait_ms = 101
+    boundary = start + timedelta(microseconds=100500)
+    event["at"] = boundary.astimezone(timezone(timedelta(hours=8))).isoformat()
+    check()
+    event["at"] = (boundary + timedelta(microseconds=1)).isoformat()
+    with pytest.raises(RuntimeError, match="span"):
+        check()
+    plan.max_wait_ms = 100
+    event["at"] = (start + timedelta(microseconds=100001)).isoformat()
+    with pytest.raises(RuntimeError, match="span"):
+        check()
+    event["at"] = (start + timedelta(milliseconds=100)).isoformat().replace("+00:00", "Z")
+    check()
+    for bad in (
+        None,
+        "unknown",
+        boundary.replace(tzinfo=None).isoformat(),
+        "2026-01-01T00:00:00.1000001Z",
+        start.isoformat(),
+        (now + timedelta(microseconds=1)).isoformat(),
+    ):
+        capture["trace"]["events"] = [dict(event, at=bad)]
+        with pytest.raises(RuntimeError, match="timestamp|Publication"):
+            check()
+    for events in (
+        [],
+        [dict(event, stage="finished")],
+        [dict(event, report_revision=True)],
+        [dict(event, report_revision=2)],
+        [event, dict(event)],
+        [event, dict(event, stage="followup")],
+    ):
+        capture["trace"]["events"] = events
+        with pytest.raises(RuntimeError, match="publication"):
+            check()
 
 
 def test_overlong_direct_receipt_cannot_hide_behind_short_total(tmp_path):

@@ -158,12 +158,20 @@ def qualify_choice(row):
 
 
 def qualify_dispatch(row):
+    from .actors import MESSAGE
+
     frame = assertion_frame(row)
     quote = row["evidence"][0]["quote"]
     method = row.get("channel") or ""
     if not method or method not in quote:
         return dict(row, state="uncertain", reason="原文缺少可定位的送出动作。")
     prefix, _, tail = quote.partition(method)
+    intent = prefix.partition(row["subject"])[2]
+    # 请 in 邀请函 and a delivered 命令 are part of the object. A request
+    # or command before 把/将 still qualifies the sender's action.
+    obj = re.search(r"[把将](.+)", intent)
+    if obj and MESSAGE.fullmatch(obj[1]):
+        intent = intent[: obj.start()]
     # The established "写信：…" channel describes a written communication.
     # Drafting alone, especially an unsent draft, cannot prove dispatch.
     draft = method == "写信" and (
@@ -179,8 +187,9 @@ def qualify_dispatch(row):
         or any(rule.search(frame[: frame.find(method)]) for rule in (REPORT, CONDITION, CONJECTURE))
         or QUESTION.search(frame)
         or re.search(
-            r"想|欲|拟|要|准备|计划|打算|假装|否认|称|没|未|不|可能|让|请|命令|决定|试图|被",
-            prefix.partition(row["subject"])[2],
+            r"想|欲|拟|要|准备|计划|打算|假装|否认|称|没|未|不|可能|让|请|命令|决定|试图|被|"
+            r"预计|预定|希望|愿意|或许|也许|怕|会|将$",
+            intent,
         )
         or re.search(r"是假的|遭否认|不属实|并没有寄|并未寄", frame)
     ):
@@ -191,7 +200,10 @@ def qualify_dispatch(row):
 def qualify_knowledge(row):
     if row.get("state") == "sent" and row["source"] == "local":
         return qualify_dispatch(row)
-    if row.get("state") not in PERCEIVED:
+    # Receiving an item needs the same source checks as reading one. It
+    # still does not grant the recipient access to its contents in role search.
+    reception = row.get("state") == "received"
+    if not reception and row.get("state") not in PERCEIVED:
         return row
     before, quote, after = framing(row["evidence"][0], row["source"])
     before = row.get("sentence_prefix", before)
@@ -233,6 +245,13 @@ def qualify_knowledge(row):
     verb = CHANNEL.search(quote, start)
     prefix = before + quote[: verb.start() if verb else start]
     prefix = prefix[row.get("after_quotation", 0) :]
+    if reception and re.search("计划|准备|打算|预定|希望|预计|可能|也许|或许", prefix):
+        return dict(
+            row,
+            state="uncertain",
+            modality="hypothesis",
+            reason="只写到计划或推测，尚不能确认消息已送达。",
+        )
     if verb and verb.lastgroup == "withdrawn":
         return dict(row, state="withdrawn", channel=verb[0], reason="原文写明信念已改变。")
     if row.get("source_modality"):
@@ -276,7 +295,11 @@ def qualify_knowledge(row):
         and REPORT.search(after)
         or re.search("遭否认|被否认|不属实|是假的", after)
         or prefix.endswith(("不", "未", "没", "不再", "不曾", "不肯", "拒绝"))
-        or (verb and verb.lastgroup not in PERCEIVED)
+        or (
+            verb
+            and verb.lastgroup not in PERCEIVED
+            and not (reception and verb.lastgroup == "received")
+        )
         or row.get("modality") in {"negated", "hypothesis", "claim"}
     ):
         return dict(row, state="uncertain", reason="获知这一说法的渠道或真实性待核。")
