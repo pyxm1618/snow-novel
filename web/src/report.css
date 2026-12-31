@@ -1,0 +1,173 @@
+.reviewPanel.hasPrimary {
+  width: clamp(480px, 46vw, 712px);
+  padding: 21px 30px 62px;
+}
+.reviewPanel.hasPrimary > header {
+  margin-bottom: 3px;
+}
+.reviewPanel.hasPrimary .report {
+  margin-top: 6px;
+}
+.reviewPanel .report > .critique {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-auto-flow: row;
+  gap: 4px 12px;
+  padding: 17px 0 12px;
+}
+.report > .critique > :not(details),
+.report > .critique > details[open] {
+  grid-column: 1/-1;
+}
+.report > .critique > h3 {
+  display: flex;
+  align-items: center;
+  font: 600 17px/1.6 var(--serif);
+  letter-spacing: 0.025em;
+}
+.report > .critique > h3 small {
+  margin-left: auto;
+  letter-spacing: 0;
+}
+.report > .critique.revisit > h3 {
+  color: #795228;
+}
+.reviewPanel .report > .critique > h4 {
+  margin: 0 0 3px;
+  font: 600 23px/1.48 var(--serif);
+}
+.report > .critique > p {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.65;
+  color: #273b34;
+}
+.report > .critique > p > span {
+  color: #436659;
+  margin-right: 12px;
+  font-size: 15px;
+  font-weight: 500;
+}
+.report > .critique > p.trade > span {
+  color: var(--rust);
+}
+.report > .critique > .citation {
+  margin-top: 4px;
+}
+.report .citation small {
+  color: #51685e;
+  font-family: var(--serif);
+  font-size: 15px;
+  white-space: pre-wrap;
+}
+.report .citation button {
+  flex-shrink: 0;
+  padding: 2px 0;
+}
+.report > .critique > details {
+  padding: 0;
+  border-top: 0;
+}
+.report > .critique > details > summary {
+  font-size: 15px;
+  padding: 4px 0;
+}
+.report > .critique > details[open] {
+  background: #edf2ea;
+  padding: 10px 16px;
+}
+.reviewPanel.expandedReport {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  width: 100%;
+  max-width: none;
+  padding-inline: max(28px, calc((100% - 1280px) / 2));
+}
+.reviewPanel.expandedReport .report {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 46px;
+  align-items: start;
+}
+.expandedReport .report > :not(.critique),
+.expandedReport .report > .critique:only-of-type {
+  grid-column: 1/-1;
+}
+@media (min-width: 986px) {
+  .expandedReport .report:has(> .critique + .critique + .critique) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: clamp(24px, 2.5vw, 36px);
+  }
+  .expandedReport
+    .report:has(> .critique + .critique + .critique)
+    > .critique
+    > h4 {
+    text-wrap: balance;
+  }
+}
+@media (max-width: 985px) {
+  .reviewPanel.hasPrimary {
+    width: min(660px, 100%);
+    max-width: 100%;
+    padding: 17px 20px 58px;
+  }
+  .reviewPanel.expandedReport {
+    width: 100%;
+  }
+  .reviewPanel.expandedReport .report {
+    display: block;
+  }
+}
+@media (max-width: 550px) {
+  .reviewPanel.hasPrimary > header {
+    flex-wrap: wrap;
+  }
+  .reviewPanel.hasPrimary > header button {
+    padding-inline: 4px;
+  }
+  .reviewPanel .report > .critique > h4 {
+    font-size: 21px;
+  }
+  .reviewPanel .report > .critique > h3 {
+    flex-wrap: wrap;
+  }
+}
+.versionLink {
+  color: var(--green);
+  padding: 0 10px;
+  font-size: 14px;
+}
+.editions article,
+.scoreChanges > div {
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+.editions h3 {
+  margin: 22px 0 7px;
+}
+.editions h4 {
+  font-size: 19px;
+}
+.editions p,
+.editions .quote span {
+  white-space: pre-wrap;
+}
+.editions > .spread {
+  margin: 12px 0;
+}
+.editions > .spread button {
+  flex-shrink: 0;
+}
+.editions > .spread label {
+  min-width: 0;
+}
+.scoreChanges strong {
+  color: var(--green);
+  font: 600 18px var(--serif);
+}
+.expandedReport .verdict .scoreChanges {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 0 26px;
+}

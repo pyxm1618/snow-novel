@@ -1,0 +1,18 @@
+# Explicit opt-in only after independent permission, cost and processing checks.
+services:
+  api:
+    secrets: [model_policy]
+    environment:
+      SNOW_MODEL_POLICY_FILE: /run/secrets/model_policy
+  interactive: &approved
+    networks: [egress]
+    secrets: [model_policy, model_key]
+    environment:
+      SNOW_MODEL_POLICY_FILE: /run/secrets/model_policy
+      SNOW_MODEL_KEY_FILE: /run/secrets/model_key
+  batch: *approved
+networks:
+  egress:
+secrets:
+  model_policy: {file: "${SNOW_ROOT:?}/secrets/model-policy.json"}
+  model_key: {file: "${SNOW_ROOT:?}/secrets/model-key"}

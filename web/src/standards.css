@@ -1,0 +1,112 @@
+.goalParts,
+.recommendRules,
+.rulesPanel,
+.ruleText,
+.standardChanges {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.goalParts,
+.recommendRules {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.goalParts > div {
+  padding-top: 9px;
+}
+.reviewPanel form.reviewBrief {
+  gap: 13px;
+}
+.standardChanges strong {
+  margin-right: 10px;
+}
+@media (min-width: 1110px) {
+  .goalParts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 18px;
+  }
+  .goalParts > small {
+    grid-column: 1 / -1;
+  }
+  .goalParts .spread {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+}
+.goalParts b,
+.ruleText b,
+.rulesPanel b {
+  color: #325646;
+  font-weight: 500;
+}
+.goalParts small,
+.recommendRules small,
+.rulesPanel small {
+  color: var(--muted);
+}
+.reviewPanel .goalParts p,
+.recommendRules p,
+.rulesPanel p {
+  margin: 3px 0;
+}
+.goalParts button,
+.recommendRules button,
+.rulesPanel button {
+  font-size: 14px;
+  padding: 3px 9px 3px 0;
+  white-space: nowrap;
+}
+.recommendRules h3 {
+  font-size: 18px;
+}
+.recommendRules > details:first-of-type {
+  border: 0;
+}
+.recommendRules summary {
+  font-weight: 600;
+}
+.recommendRules summary small {
+  font-weight: 400;
+}
+.ruleText b {
+  display: inline-block;
+  margin-right: 9px;
+}
+.standardChanges {
+  margin-bottom: 10px;
+  padding-inline-start: 12px;
+  border-left: 2px solid #96b1a2;
+}
+.standardChanges > div + div {
+  padding-top: 7px;
+}
+.standardChanges del {
+  color: var(--muted);
+}
+.rulesPanel article {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rulesPanel .row input {
+  min-width: 0;
+}
+.rulesPanel article details {
+  padding: 0;
+  border: 0;
+}
+.personStandard details {
+  padding: 0;
+  border: 0;
+}
+.standardEdit.stack {
+  gap: 11px;
+}
+.standardEdit textarea {
+  min-height: 54px;
+  resize: vertical;
+}
+.standardEdit input[readonly] {
+  background: var(--wash);
+  border: none;
+}

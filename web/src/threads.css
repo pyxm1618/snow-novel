@@ -1,0 +1,230 @@
+.lineResults {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.threadBook {
+  font: 17px/1.55 var(--serif);
+  min-height: 0;
+  flex: 1;
+  display: grid;
+  grid-template-rows: minmax(0, 1.65fr) minmax(136px, 1fr) auto;
+}
+.threadMatrix,
+.threadDetail,
+.threadOptions {
+  overflow: auto;
+}
+.threadMatrix table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: center;
+}
+.threadMatrix th,
+.threadMatrix td {
+  padding: 0;
+}
+.threadMatrix th {
+  position: sticky;
+  top: 0;
+  background: var(--paper);
+  z-index: 2;
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 500;
+  height: 42px;
+}
+.threadMatrix th:nth-last-child(2) {
+  width: 104px;
+}
+.threadMatrix th:last-child {
+  width: 130px;
+}
+.threadMatrix :is(td, th):first-child {
+  text-align: left;
+  width: 213px;
+  position: sticky;
+  background: var(--paper);
+  left: 0;
+  z-index: 1;
+}
+.threadMatrix th:first-child {
+  z-index: 3;
+  padding-left: 8px;
+}
+.threadMatrix td:first-child > div {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+.threadMatrix td:first-child button,
+.threadMatrix th button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 6px;
+}
+.threadMatrix th button {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+.threadMatrix td:first-child button b {
+  font-size: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.threadMatrix small {
+  font-family: var(--serif);
+  flex-shrink: 0;
+}
+.threadMatrix .lineFocus td {
+  background: var(--wash);
+}
+.threadMatrix tbody tr:hover td {
+  background: #eef3eb;
+}
+.bandCell {
+  position: relative;
+  width: 100%;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 4px;
+}
+.bandCell:before {
+  position: absolute;
+  top: 50%;
+  height: 1px;
+  width: 100%;
+  content: "";
+  background: #cbd4ca;
+}
+.bandCell:hover,
+.bandCell.bandOn {
+  background: #c5ddcd5c;
+}
+.threadBook i {
+  display: inline-block;
+  position: relative;
+  width: 28px;
+  flex-shrink: 1;
+}
+.bandCell i {
+  width: 88%;
+}
+.threadBook .advance {
+  border-top: 3px solid var(--green);
+}
+.threadBook .mention {
+  border-top: 2px dashed var(--green);
+}
+.threadBook .pause {
+  border-inline: 2px solid var(--rust);
+  width: 7px;
+  min-width: 7px;
+  height: 15px;
+  background: var(--paper);
+}
+.threadDetail,
+.threadLegend {
+  border-top: 1px solid var(--line);
+  padding: 10px 6px;
+}
+.threadDetail h2 {
+  font-size: 22px;
+  margin-right: 12px;
+  color: var(--green);
+}
+.threadDetail button,
+.threadLegend {
+  font-size: 15px;
+}
+.threadLegend {
+  padding-bottom: 0;
+}
+.threadLegend i {
+  margin-left: 18px;
+}
+.threadOptions {
+  max-height: 36vh;
+}
+.threadAlert {
+  font-size: 16px;
+  color: var(--rust);
+  margin-top: 5px;
+}
+.lineEvent {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto;
+  align-items: baseline;
+  gap: 18px;
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.lineEvent > span {
+  color: var(--muted);
+}
+.lineEvent > button.green {
+  font-size: 17px;
+  padding-left: 0;
+}
+.eventQuote {
+  color: var(--muted);
+  padding: 0;
+}
+.compareLines {
+  display: grid;
+  gap: 22px;
+}
+.compareLines article + article {
+  border-left: 1px solid var(--line);
+  padding-left: 20px;
+}
+.compareLines .lineEvent {
+  display: flex;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+}
+.compareLines .lineEvent > div {
+  flex-basis: 100%;
+}
+@media (max-width: 740px) {
+  .lineResults {
+    overflow: auto;
+  }
+  .threadBook {
+    min-height: 490px;
+  }
+  .threadLegend {
+    font-size: 12px;
+  }
+  .threadLegend i {
+    width: 17px;
+    margin-left: 0;
+  }
+  .lineEvent {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .compareLines {
+    display: block;
+  }
+  .compareLines article + article {
+    border-left: none;
+    padding-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
