@@ -2,12 +2,12 @@
 from copy import deepcopy
 
 import pytest
+from test_bounded_protocol import captured, fixture_candidate, locator
+from test_revisions import edit
 
 from app.editorial.author_prose import check_report
 from app.editorial.intent import QUOTED
 from app.editorial.policy import ModelFailure, digest
-from test_bounded_protocol import captured, fixture_candidate, locator
-from test_revisions import edit
 
 BODY = "原文两处停顿的长短不同。"
 SOURCE_BODY = "原文“停了两拍”与“停了五拍”的长短形成区分。"

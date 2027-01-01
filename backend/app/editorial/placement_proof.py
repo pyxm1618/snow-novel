@@ -7,16 +7,26 @@ is the only explanatory material eligible for public projection.
 from collections import Counter
 from typing import Literal
 
-from pydantic import Field, JsonValue, SkipValidation, ValidationError, field_serializer, field_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    SkipValidation,
+    ValidationError,
+    field_serializer,
+    field_validator,
+)
 
 from .author_prose import (
-    evidence_literals, unsafe_prose, opposite_direction,
-    quoted_supply_spans, offers_prose_or_predicts_results,
+    evidence_literals,
+    offers_prose_or_predicts_results,
+    opposite_direction,
+    quoted_supply_spans,
+    unsafe_prose,
 )
-from .intent import QUOTED, compact
 from .contracts import Contract, Index, Text
 from .first_read import Short
 from .intake import canonical_json, original_json
+from .intent import QUOTED, compact
 from .policy import digest
 
 FIELDS = ("judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason")

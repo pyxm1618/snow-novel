@@ -2,15 +2,14 @@
 from copy import deepcopy
 
 import pytest
+from test_bounded_protocol import captured, fixture_candidate, locator
+from test_revisions import edit
 
 from app.editorial.author_prose import check_report, unsafe_prose
 from app.editorial.placement_proof import HOLD_REASON
 from app.editorial.policy import ModelFailure, digest
 from app.editorial.publication import Selection
 from app.editorial.session import admit_answer
-from test_bounded_protocol import captured, fixture_candidate, locator
-from test_revisions import edit
-
 
 BODY = "原文两处停顿的长短不同。"
 P = "把这条节奏意见放在次要栏的理由：" + BODY

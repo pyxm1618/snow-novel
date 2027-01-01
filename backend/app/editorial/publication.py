@@ -9,14 +9,20 @@ from pydantic import Field, PrivateAttr, StringConstraints, ValidationError, fie
 from .assessment import ObservedFact, ReviewLane
 from .author_prose import CONFLICT, opposite_direction, unsafe_prose
 from .contracts import Contract, Evidence, Text
-from .events import attributed_source, events, reason_issue, shared_event, story_time, time_supports
-from .evidence_projection import grade_submission, selection_projection, verified_explanation
+from .events import attributed_source, events, shared_event, story_time, time_supports
+from .evidence_projection import grade_submission, selection_projection
 from .first_read import Short
 from .grade_quotes import EditorialSpanProof, reason_spans
 from .models import Artifact
+from .placement_proof import AUDIT as PLACEMENT_AUDIT
 from .placement_proof import (
-    AUDIT as PLACEMENT_AUDIT, HOLD_REASON, PlacementAudit, apply_audit, destination,
-    prepare_audit, project_public_placement, render_basis,
+    HOLD_REASON,
+    PlacementAudit,
+    apply_audit,
+    destination,
+    prepare_audit,
+    project_public_placement,
+    render_basis,
 )
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .reading import CITATION_CONTEXT_RADIUS
