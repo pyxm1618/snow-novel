@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Reproduce the M1 offline single-build measurement. No API keys or live submissions.
+
+Run with the locked backend Python 3.14 environment. Use a fresh private output
+outside every checkout. The private audit ZIP is an input, never a repository asset.
+Module observations and the evaluator's completion are separate in ledger.json.
+"""
+
+import argparse
+import collections
+import hashlib
+import json
+import os
+import platform
+import stat
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+BASE = "8558f2d8fbfc86645347ac5fdf7de61ef97c32f0"
+ROOT = Path(__file__).resolve().parents[1]
+STATES = ("complete", "partial", "failed", "blocked", "not_tested", "not_applicable")
+CASES = {
+    *(
+        f"{k}{n}"
+        for k, size in (("R", 8), ("E", 6), ("D", 4), ("S", 4), ("K", 10))
+        for n in range(1, size + 1)
+    ),
+    *(f"F{n}-{arm}" for n in range(1, 5) for arm in ("true", "wrong", "absent")),
+    "W1",
+    "W2",
+    "W3",
+    "N1",
+    "N4",
+    "N12",
+}
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def now():
+    return datetime.now(UTC).isoformat()
+
+
+def sha(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def new_output(path):
+    path = Path(path).expanduser()
+    check(not os.path.lexists(path), "output must not already exist, even as a link")
+    p = path.parent.resolve(strict=True) / path.name
+    check(
+        not any((part / ".git").exists() for part in (p, *p.parents)),
+        "private evidence must be outside all Git checkouts",
+    )
+    p.mkdir(mode=0o700)
+    return p
+
+
+def save(path, value):
+    tmp = path.with_name("." + path.name + ".next")
+    tmp.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(tmp, path)
+
+
+def artifact(root, rel):
+    rel = Path(rel)
+    check(not rel.is_absolute() and ".." not in rel.parts, "unsafe artifact path")
+    p = root / rel
+    check(
+        p.resolve() == root.resolve() / rel and not root.is_symlink(),
+        "artifact is a link",
+    )
+    s = p.stat()
+    check(
+        stat.S_ISREG(s.st_mode) and s.st_size > 0,
+        "expected non-empty regular artifact: " + str(rel),
+    )
+    return p
+
+
+def read(root, rel):
+    return json.loads(artifact(root, rel).read_bytes())
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], stderr=subprocess.DEVNULL
+    )
+
+
+def allowed_addition(name):
+    return name in {
+        "ops/m1-review.py",
+        "backend/benchmarks/review/README.md",
+        "backend/benchmarks/review/M1.md",
+    } or name.startswith(
+        (
+            "backend/benchmarks/review/m1_",
+            "backend/tests/test_m1_",
+            "web/tests/m1_",
+            "web/tests/m1-",
+        )
+    )
+
+
+def snapshot(root, base=BASE):
+    # Compare the entire baseline (not only app/), including the original CI, public
+    # fixtures and web build. Ignore unrelated tools only if explicitly M1 additions.
+    check(
+        git(root, "rev-parse", "--show-toplevel").decode().strip()
+        == str(root.resolve()),
+        "this script must be in the root of its checkout",
+    )
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    git(root, "merge-base", "--is-ancestor", base, head)
+    names = lambda *args: [os.fsdecode(x) for x in git(root, *args).split(b"\0") if x]
+    original = set(names("ls-tree", "-r", "--name-only", "-z", base))
+    delta = set(names("diff", "--name-only", "--no-renames", "-z", base, "--"))
+    delta.update(names("ls-files", "--others", "--exclude-standard", "-z"))
+    manifest = {}
+    for name in sorted(delta):
+        # Documentation does not enter the product. Record its hash if it changes.
+        check(
+            allowed_addition(name)
+            and (name not in original or name.lower().endswith(".md")),
+            "product or supporting fixture differs from fixed base: " + name,
+        )
+        p = artifact(root, name)
+        manifest[name] = {"sha256": sha(p), "executable": os.access(p, os.X_OK)}
+    return {
+        "tested_base": base,
+        "tested_tree": git(root, "rev-parse", base + "^{tree}").decode().strip(),
+        "tool_head": head,
+        "tool_tree": git(root, "rev-parse", "HEAD^{tree}").decode().strip(),
+        "tool_worktree_clean": not bool(git(root, "status", "--porcelain", "-uall")),
+        "m1_delta": manifest,
+    }
+
+
+def child_env(pg):
+    # Deliberately exclude ambient DB URLs, proxy/provider config, pytest flags,
+    # Python startup hooks and model credentials. PG clusters are created by children.
+    permitted = (
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PW_CHANNEL",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "SNOW_M1_WEB_MODULES",
+    )
+    env = {k: os.environ[k] for k in permitted if k in os.environ}
+    env["PATH"] = os.pathsep.join(
+        (str(Path(sys.executable).parent), str(pg), env.get("PATH", os.defpath))
+    )
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def history_data(out):
+    rows, s = read(out, "rows.json"), read(out, "summary.json")
+    check(
+        isinstance(rows, list)
+        and len(rows) == 50
+        and {r["case"] for r in rows} == CASES,
+        "incomplete or duplicate historical case IDs",
+    )
+    check(
+        s["baseline"] == BASE and s["db_stopped"] is True,
+        "historical base/shutdown missing",
+    )
+    cases = []
+    statuses, observations, expectations = [], [], []
+    for r in rows:
+        code = r["case"]
+        for folder, key in (("historical", "sha256"), ("fresh", "fresh_sha256")):
+            p = artifact(out, f"{folder}/{code}.json")
+            check(
+                sha(p) == r[key] and json.loads(p.read_bytes())["code"] == code,
+                "case receipt digest/identity mismatch: " + code,
+            )
+        report = r["fresh"]["report_status"]
+        status = r["measurement"]
+        local = r["fresh_expected"]
+        check(
+            report in ("complete", "partial", "failed")
+            and status in ("reproduced", "changed")
+            and isinstance(local, bool),
+            "unmeasured or invalid case: " + code,
+        )
+        cases.append(
+            {
+                "case": code,
+                "measurement": status,
+                "product_report_status": report,
+                "local_expectation_met": local,
+            }
+        )
+        statuses.append(report)
+        observations.append(status)
+        expectations.append("met" if local else "not_met")
+    check(
+        s["report_statuses"] == dict(collections.Counter(statuses))
+        and s["observations"] == dict(collections.Counter(observations)),
+        "historical count mismatch",
+    )
+    check(
+        s["result"] == "reproduced" and observations.count("reproduced") == 50,
+        "changed or incomplete fixed-baseline observations; consult history/rows.json",
+    )
+    return {
+        "cases": cases,
+        "observations": s["observations"],
+        "product_reports": s["report_statuses"],
+        "local_product_expectations": dict(collections.Counter(expectations)),
+    }
+
+
+def route_data(out, expected_status="complete"):
+    cap, screen, s = (
+        read(out, n) for n in ("capture.json", "viewport.json", "route-summary.json")
+    )
+    source, case, direct = (
+        read(out, n) for n in ("api-first.json", "interaction.json", "direct.json")
+    )
+    raw = read(out, "wire.json")
+    p = artifact(out, "first-screen.png")
+    with p.open("rb") as f:
+        check(
+            f.read(8) == b"\x89PNG\r\n\x1a\n" and p.stat().st_size > 64,
+            "missing actual PNG viewport",
+        )
+    run = cap["report"]["run_id"]
+    check(
+        run
+        and s["B"]["report_id"] == run == screen["run_id"]
+        and cap["report"]["report_revision"] == screen["report_revision"] == 1,
+        "author report/viewport run or first revision mismatch",
+    )
+    check(
+        source["report"] == cap["report"]
+        and source["trace"] == cap["trace"]
+        and bool(cap["wire"])
+        and raw
+        and direct
+        and cap["chapter"]["paragraphs"],
+        "missing original artifacts for direct/product/first report",
+    )
+    check(
+        screen["mode"] == "browser"
+        and screen["width"] > 0
+        and screen["height"] > 0
+        and screen["scroll_y"] == screen["panel_scroll"] == 0
+        and isinstance(screen["cards"], list),
+        "not an observed default viewport",
+    )
+    check(
+        case["first_run"] == run
+        and case["source_run_revision"] == 1
+        and case["save_http"] == case["feedback_http"] == 200
+        and case["source"]["marked"]
+        and case["original_front_and_scores_intact"] is True
+        and case["history_count"] == 2
+        and case["challenge_run"] != run
+        and case["challenge_final_status"] in ("complete", "partial")
+        and case["original_reads_equal"] is True
+        and case["clicked_id"]
+        and case["verdict"]["target_id"] == case["clicked_id"],
+        "missing linked interaction",
+    )
+    check(
+        s["B"]["receipt_count"] > 0
+        and s["B"]["status"] == cap["report"]["status"] == expected_status
+        and s["C"]["status"] == "not_applicable"
+        and s["C"]["reason"]
+        and s["D"]["new_model_calls"] == 0
+        and s["paid_model_calls"] == 0,
+        "same-draft or single-answer replay contract incomplete",
+    )
+    gaps = cap["report"]["gaps"]
+    check(
+        isinstance(gaps, list)
+        and len(gaps) == (7 if expected_status == "partial" else 0),
+        "partial arm did not retain its seven observed gaps",
+    )
+    if expected_status == "complete":
+        sample = read(out, "anonymous-single.json")
+        check(
+            sample["status"] == "offline_single_report_no_panel"
+            and sample["text"]
+            and sample["human_reviews"] == 0,
+            "missing complete single anonymous sample",
+        )
+    else:
+        check(
+            not os.path.lexists(out / "anonymous-single.json"),
+            "partial capture cannot yield an admitted anonymous sample",
+        )
+    return {
+        "run_id": run,
+        "product_status": expected_status,
+        "receipt_count": s["B"]["receipt_count"],
+        "gap_count": len(gaps),
+        "challenge_status": case["challenge_final_status"],
+        "chapter_hash": s["chapter_hash"],
+        "first_revision": 1,
+        "first_viewport": "browser",
+        "A": "offline_direct_fixture",
+        "B": "offline_product_protocol",
+        "C": {"status": "not_applicable", "reason": s["C"]["reason"]},
+        "D": "same_product_answer_no_new_request",
+        "paid_calls": 0,
+        "new_candidate_comparison": "not_applicable: one build",
+    }
+
+
+def trace_data(out, route):
+    s, ledger, controls = (
+        read(out, n) for n in ("summary.json", "ledger.json", "controls.json")
+    )
+    report = read(route, "capture.json")["report"]
+    check(
+        s["run_id"] == ledger["run_id"] == report["run_id"]
+        and ledger["report_revision"] == report["report_revision"] == 1
+        and ledger["source"] == "offline_product_and_browser_observations",
+        "trace did not bind the route's original report",
+    )
+    inputs = ledger["input_sha256"]
+    for n in ("capture", "viewport"):
+        check(
+            inputs[n] == sha(artifact(route, n + ".json")), "trace input changed: " + n
+        )
+    check(
+        ledger["routes"]
+        and ledger["candidates"]
+        and isinstance(ledger["read_effect_links"], list),
+        "missing route observations",
+    )
+    cs = controls["cases"]
+    check(
+        len(cs) == 7
+        and s["controls"] == {"total": 7, "passed": 7, "failed": 0}
+        and all(c["instrument_pass"] is True for c in cs),
+        "missing or invalid instrument controls",
+    )
+    counts = dict(collections.Counter(c["observed"]["status"] for c in cs))
+    check(
+        counts == {"preserved": 2, "diverged": 4, "partial": 1},
+        "missing normal, diverged, or unknown controls",
+    )
+    copies = read(out, "viewport-copy-controls.json")
+    rows = copies["controls"]
+    unobserved = copies["not_applicable_missing_visible_or_ordered_control"]
+    names = [row["control"] for row in rows] + list(unobserved)
+    check(
+        copies["run_id"] == report["run_id"]
+        and copies["input_sha256"] == inputs
+        and len(names) == 4
+        and set(names)
+        == {
+            "replace_visible_quote",
+            "extra_dom_card",
+            "missing_dom_card",
+            "reordered_dom",
+        },
+        "viewport-copy controls not accounted for",
+    )
+    check(
+        all(
+            row["instrument_pass"] is True
+            and row["upstream_identical"] is True
+            and row["first_difference"] == "viewport"
+            for row in rows
+        )
+        and s["viewport_copy_controls"]
+        == {"total": len(rows), "passed": len(rows), "not_observable": len(unobserved)},
+        "captured viewport controls did not reproduce, or totals conflict",
+    )
+    obs = s["observation_status"]
+    check(obs in ("complete", "partial"), "unclassified observation coverage")
+    return {
+        "run_id": report["run_id"],
+        "observation_status": obs,
+        "instrument_controls": s["controls"],
+        "captured_viewport_controls": s["viewport_copy_controls"],
+        "control_observations": counts,
+        "mapping_limits": "See trace/ledger.json; textual anchors alone do not prove intent.",
+    }
+
+
+def new_ledger():
+    return {
+        "schema": "snow-m1-offline-v1",
+        "admission": "not_ready",
+        "execution": {
+            s: {"status": "not_tested"}
+            for s in ("preflight", "history", "route", "route-partial", "trace")
+        },
+        "observations": {},
+        "formal_quality": {
+            "status": "blocked",
+            "not_an_offline_pass": True,
+            "conditions": [
+                "Authorized manuscript, scope, provider processing and data terms",
+                "Approved endpoint, verifiable model revision, sampling and receipts",
+                "New limit for spending, tokens, retries and elapsed time; no old budget",
+                "Independent genre editor with sealed rubric, anonymous human author",
+                "Independent unseen cases and frozen protocol before live execution",
+            ],
+        },
+        "independent_review": {"status": "not_tested", "decision": None},
+        "scope": "Single R16 product build; offline fixture and seen controls only; stop at M1.",
+    }
+
+
+def finish(ledger):
+    counts = collections.Counter(x["status"] for x in ledger["execution"].values())
+    ledger["execution_counts"] = {s: counts[s] for s in STATES}
+    if counts["complete"] == len(ledger["execution"]):
+        ledger["admission"] = "submit_offline_measurement_only"
+    else:
+        ledger["admission"] = "not_ready"
+
+
+def execute(name, command, cwd, env, validate, path, ledger, *args):
+    entry = {"status": "failed", "started_utc": now(), "exit_code": None}
+    ledger["execution"][name] = entry
+    try:
+        proc = subprocess.run(
+            command,
+            check=False,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        entry["exit_code"] = proc.returncode
+        check(
+            proc.returncode == 0,
+            f"{name} exit {proc.returncode}; inspect its private outputs",
+        )
+        ledger["observations"][name] = validate(path, *args)
+        entry["status"] = "complete"
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        entry["reason"] = str(exc)
+    entry["finished_utc"] = now()
+    return entry
+
+
+def run(archive, out_arg, pg_bin):
+    os.umask(0o077)
+    out = new_output(out_arg)
+    ledger = new_ledger()
+    manifest = {
+        "schema": ledger["schema"],
+        "started_utc": now(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "paid_model_evaluation": False,
+    }
+    finish(ledger)
+    save(out / "ledger.json", ledger)
+    save(out / "manifest.json", manifest)
+    try:
+        pre = ledger["execution"]["preflight"]
+        pre["status"] = "failed"
+        check(
+            sys.version_info[:2] == (3, 14),
+            "use the locked Python 3.14 backend environment",
+        )
+        archive = archive.expanduser().resolve(strict=True)
+        pg = pg_bin.expanduser().resolve(strict=True)
+        check(
+            archive.is_file() and archive.stat().st_size > 0,
+            "need the private audit ZIP",
+        )
+        env = child_env(pg)
+        version = subprocess.check_output(
+            [pg / "postgres", "--version"], env=env, text=True
+        ).strip()
+        check(" 16." in version, "a PostgreSQL 16 bin directory is required")
+        for component in ("m1_history.py", "m1_route.sh", "m1_trace.py"):
+            artifact(ROOT, "backend/benchmarks/review/" + component)
+        manifest.update(snapshot(ROOT))
+        manifest.update(postgres=version, input_archive_sha256=sha(archive))
+        save(out / "manifest.json", manifest)
+        pre["status"] = "complete"
+        save(out / "ledger.json", ledger)
+        bench = ROOT / "backend/benchmarks/review"
+        execute(
+            "history",
+            [
+                sys.executable,
+                str(bench / "m1_history.py"),
+                "--archive",
+                str(archive),
+                "--out",
+                str(out / "history"),
+                "--pg-bin",
+                str(pg),
+            ],
+            ROOT,
+            env,
+            history_data,
+            out / "history",
+            ledger,
+        )
+        finish(ledger)
+        save(out / "ledger.json", ledger)
+        execute(
+            "route",
+            ["bash", str(bench / "m1_route.sh"), str(out / "route")],
+            ROOT,
+            env,
+            route_data,
+            out / "route",
+            ledger,
+        )
+        finish(ledger)
+        save(out / "ledger.json", ledger)
+        execute(
+            "route-partial",
+            [
+                "bash",
+                str(bench / "m1_route.sh"),
+                str(out / "route-partial"),
+                "--omit-inspections",
+            ],
+            ROOT,
+            env,
+            route_data,
+            out / "route-partial",
+            ledger,
+            "partial",
+        )
+        normal, partial = (
+            ledger["observations"].get(k) for k in ("route", "route-partial")
+        )
+        if (
+            normal
+            and partial
+            and (
+                normal["run_id"] == partial["run_id"]
+                or normal["chapter_hash"] != partial["chapter_hash"]
+            )
+        ):
+            ledger["execution"]["route-partial"].update(
+                status="failed",
+                reason="different test arm must have same edition and a fresh run",
+            )
+        finish(ledger)
+        save(out / "ledger.json", ledger)
+        if ledger["execution"]["route"]["status"] == "complete":
+            execute(
+                "trace",
+                [
+                    sys.executable,
+                    "-m",
+                    "benchmarks.review.m1_trace",
+                    "--capture",
+                    str(out / "route/capture.json"),
+                    "--viewport",
+                    str(out / "route/viewport.json"),
+                    "--out",
+                    str(out / "trace"),
+                ],
+                ROOT / "backend",
+                env,
+                trace_data,
+                out / "trace",
+                ledger,
+                out / "route",
+            )
+        else:
+            ledger["execution"]["trace"] = {
+                "status": "blocked",
+                "reason": "no admitted author route",
+            }
+        final_snapshot = snapshot(ROOT)
+        check(
+            all(manifest.get(k) == v for k, v in final_snapshot.items()),
+            "working build or tool inputs changed during the run; results cannot be sealed",
+        )
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        ledger["execution"]["preflight"] = {"status": "failed", "reason": str(exc)}
+    finally:
+        finish(ledger)
+        manifest["finished_utc"] = now()
+        # Private file index only. Do not copy child output or raw wire content to the console.
+        manifest["artifacts"] = {
+            p.relative_to(out).as_posix(): sha(p)
+            for d in ("history", "route", "route-partial", "trace")
+            if (out / d).is_dir()
+            for p in sorted((out / d).rglob("*"))
+            if p.is_file() and p.resolve() == p and not p.is_symlink()
+        }
+        save(out / "ledger.json", ledger)
+        manifest["ledger_sha256"] = sha(out / "ledger.json")
+        save(out / "manifest.json", manifest)
+    print(ledger["admission"] + ": " + str(out / "ledger.json"), flush=True)
+    for name, entry in ledger["execution"].items():
+        if "reason" in entry:
+            print(f"{name}: {entry['reason']}", file=sys.stderr)
+    return int(ledger["admission"] != "submit_offline_measurement_only")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for opt in ("--archive", "--out", "--pg-bin"):
+        parser.add_argument(opt, type=Path, required=True)
+    a = parser.parse_args()
+    try:
+        sys.exit(run(a.archive, a.out, a.pg_bin))
+    except (ValueError, OSError) as e:
+        parser.exit(2, str(e) + "\n")
