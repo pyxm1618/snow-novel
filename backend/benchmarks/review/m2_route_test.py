@@ -24,6 +24,16 @@ from benchmarks.review.m1_route_paint import verify_paint_artifacts
 from benchmarks.review.m2_evidence import audit_front
 from benchmarks.review.stimuli import BAR, SOUND
 
+# These arms alter only the explicitly synthetic provider response. The
+# candidate evaluator has no fixture-specific branches.
+MIXED = {
+    "mixed-counter-invalid": ("counter", "invalid"),
+    "mixed-invalid-counter": ("invalid", "counter"),
+    "mixed-support-invalid": ("support", "invalid"),
+    "mixed-support-counter": ("support", "counter"),
+    "mixed-counter-support": ("counter", "support"),
+}
+
 
 def candidate_reply(schema, inputs, system, control):
     result = fixture_answer(
@@ -33,6 +43,9 @@ def candidate_reply(schema, inputs, system, control):
         for item in result["candidates"]:
             if item["evidence"][0]["quote"] == BAR:
                 item["effect"] = "门外有人轻轻咳了一声，落闩后的停手让戒备和期待同时可见"
+    if schema == "Draft" and control in MIXED and "文学编辑。" in system:
+        for item in result["candidates"]:
+            item["effect"] = "门外无人咳嗽；阿梨的迟疑使重逢停顿；听到咳声形成声响反差。"
     if schema == "Checks":
         for item, check in zip(inputs["candidates"], result["checks"], strict=True):
             fields = [
@@ -74,6 +87,41 @@ def candidate_reply(schema, inputs, system, control):
                     fields[1]["claims"][-1]["sources"].append(
                         {"ref": "p2", "quote": SOUND[4:-1], "start": 4}
                     )
+            if control in MIXED and item["id"].startswith("literary."):
+                counter = {
+                    "assertion": "门外无人咳嗽",
+                    "fact": {
+                        "subject": "门外人",
+                        "predicate": "发出",
+                        "object": "咳声",
+                        "time": "冬至",
+                        "channel": "objective",
+                        "positive": False,
+                    },
+                    "relation": "contradicted",
+                    "sources": [{"ref": "p2", "quote": SOUND, "start": 0}],
+                }
+                invalid = {
+                    "assertion": "阿梨的迟疑",
+                    "fact": {
+                        "subject": "阿梨",
+                        "predicate": "迟疑",
+                        "object": "重逢",
+                        "time": "冬至",
+                        "channel": "objective",
+                        "positive": True,
+                    },
+                    "relation": "supported",
+                    "sources": [{"ref": "p99", "quote": "并不在正文", "start": 0}],
+                }
+                support = {
+                    **counter,
+                    "assertion": "听到咳声",
+                    "fact": {**counter["fact"], "positive": True},
+                    "relation": "supported",
+                }
+                claims = {"counter": counter, "invalid": invalid, "support": support}
+                fields[1]["claims"] = [claims[k] for k in MIXED[control]]
             check["semantic"] = {"fields": fields, "advice_consistent": True}
     if (
         schema == "Grading"
@@ -182,12 +230,61 @@ def seal_first(out, wire, plan, control, _):
         assert answer == candidate_reply(schema, inputs, system, arm)
     observations = m1.observe_view(report, screen, chapter, api["catalog"])
     expected = {
-        ("literary", 1): "pending" if arm == "hold-fact" else "kept",
+        ("literary", 1): "pending" if arm == "hold-fact" or arm in MIXED else "kept",
         ("commercial", 1): "kept",
     }
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
     preserved = audit_front(chapter, report, trace, wire, expected)
+    if arm in MIXED:
+        lit = next(f for f in report["findings"] if f["route"] == "literary")
+        com = next(f for f in report["findings"] if f["route"] == "commercial")
+        order = MIXED[arm]
+        # Product buffers positive sources until the entire claim loop is clean;
+        # counter witnesses already appended before interruption remain.
+        counter_count = int("counter" in order and order[0] != "invalid")
+        assert report["status"] == "partial" and lit["status"] == "pending"
+        assert com["status"] == "verified" and report["first_screen"] == [com["id"]]
+        assert len(lit["evidence"]) == 1 and len(lit["counter"]) == counter_count
+        assert all(e["quote"] == SOUND for e in lit["counter"])
+        results = {}
+        for fault in ("unadmitted_support", "wrong_counter", "delete_original", "forged_verified"):
+            changed = deepcopy(capture)
+            f = next(i for i in changed["report"]["findings"] if i["id"] == lit["id"])
+            known = next(i for i in changed["report"]["findings"] if i["id"] == com["id"])[
+                "evidence"
+            ][0]
+            if fault == "unadmitted_support":
+                f["evidence"].append(deepcopy(known))
+            elif fault == "wrong_counter":
+                f["counter"] = [] if counter_count else [deepcopy(known)]
+            elif fault == "delete_original":
+                f["evidence"] = []
+            else:
+                f["status"] = "verified"
+            changed["trace"]["reports"][0]["findings"] = deepcopy(changed["report"]["findings"])
+            try:
+                # Direct candidate source validation (not merely expected-disposition
+                # check or whole anonymous replay) rejects the manipulated capture.
+                m2_evidence.EvidenceAudit(
+                    chapter, changed["report"], changed["trace"], changed["wire"]
+                ).verify(f)
+            except RuntimeError, ValueError, KeyError, IndexError:
+                results[fault] = "rejected"
+            else:
+                raise AssertionError(f"Invalid mixed evidence admitted: {fault}")
+        m1.save(
+            out / "mixed-check-controls.json",
+            {
+                "order": list(order),
+                "receipt_count": len(seen),
+                "status": report["status"],
+                "literary_evidence": lit["evidence"],
+                "literary_counter": lit["counter"],
+                "commercial_status": com["status"],
+                "negative": results,
+            },
+        )
     if arm in {"augment-evidence", "augment-multi-source"}:
         lit = next(f for f in report["findings"] if f["route"] == "literary")
         assert len(lit["evidence"]) == (3 if arm == "augment-multi-source" else 2)
@@ -239,7 +336,10 @@ def seal_first(out, wire, plan, control, _):
             try:
                 audit_front(chapter, changed["report"], changed["trace"], changed["wire"], expected)
             except RuntimeError as exc:
-                assert "Verified finding lacks complete supported semantic check" in str(exc)
+                assert str(exc) in {
+                    "Verified finding lacks complete supported semantic check",
+                    "Candidate did not survive actual check",
+                }
                 checks[fault] = "rejected"
             else:
                 raise AssertionError(f"Missing verified semantic prerequisite accepted: {fault}")
@@ -248,7 +348,7 @@ def seal_first(out, wire, plan, control, _):
     assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
     literary = [a for a in report["assessments"] if a["route"] == "literary"]
     assert len(literary) == 2 and all(
-        a["score"] == (None if arm == "hold-fact" else 7) for a in literary
+        a["score"] == (None if arm == "hold-fact" or arm in MIXED else 7) for a in literary
     )
     # Candidate protocol is checked by the exact current implementation, not
     # by the old build. Full anonymous intake remains conditional on real input.

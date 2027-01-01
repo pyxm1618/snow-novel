@@ -6,8 +6,18 @@ audit and anonymous replay are unchanged; only the candidate may add evidence.
 
 from copy import deepcopy
 
-from app.editorial.assessment import SEMANTIC_FIELDS, Candidate, Checks
-from app.editorial.reading import Locator, Span, citation
+from app.editorial.assessment import (
+    Candidate,
+    Check,
+    Checks,
+    Draft,
+    ReviewLane,
+    bind,
+    retain_checked,
+)
+from app.editorial.contracts import ReviewRequest
+from app.editorial.proofs import cut_inputs
+from app.editorial.reading import assemble
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review import blind
 from benchmarks.review.trace import audit_front as m1_audit_front
@@ -20,6 +30,20 @@ class EvidenceAudit:
     def __init__(self, chapter, report, trace, wire):
         self.chapter = chapter
         self.report = report
+        self.request = ReviewRequest.model_validate(report["request"])
+        require(
+            self.request.scope == "chapter"
+            and self.request.context in {"prefix", "target"}
+            and str(self.request.chapter_id) == chapter["id"]
+            and self.request.version == chapter["version"],
+            "Candidate source replay requires the assigned single chapter",
+        )
+        edition = {**chapter, "volume_id": None}
+        self.scope = assemble(self.request, {"chapters": [edition]}, [edition], {})
+        require(
+            not self.scope.lead and [row.anchor() for row in self.scope.target] == trace["target"],
+            "Candidate replay source range differs from frozen target",
+        )
         self.trace = trace
         self.drafts = {}
         self.checks = {}
@@ -28,7 +52,7 @@ class EvidenceAudit:
                 for n, row in enumerate(answer["candidates"], 1):
                     identity = f"{call['route']}.{call['id']}.{n}"
                     require(identity not in self.drafts, "Duplicate draft identity")
-                    self.drafts[identity] = (call, inputs, row)
+                    self.drafts[identity] = (call, inputs, row, Draft.model_validate(answer).gaps)
             elif call["stage"] in {"check", "cut_check"}:
                 checks = Checks.model_validate(answer).model_dump(mode="json")["checks"]
                 seals = [
@@ -54,149 +78,140 @@ class EvidenceAudit:
                     require(ident not in self.checks, "Duplicate semantic receipt")
                     self.checks[ident] = (call, inputs, packets[ident], check)
 
-    def bind(self, loc, inputs):
-        # The actual request's ref and coordinate map, not the report, supply identity.
+    def spans(self, rows, *, core=False):
+        # Match the actual transmitted ref, text and extent against the
+        # frozen chapter; report evidence never supplies a source identity.
+        allowed = {s.ref: s for s in (self.scope.target if core else self.scope.context)}
         spans = []
-        for row in [*inputs["core"], *inputs["sources"]]:
-            ref, start, text = row["ref"], row["start"], row["text"]
-            p = self.chapter["paragraphs"][int(ref[1:]) - 1]
+        for raw in rows:
+            row = allowed.get(raw["ref"])
+            start, end = raw["start"], raw["start"] + len(raw["text"])
             require(
-                ref == f"p{int(ref[1:])}"
-                and 0 <= start <= start + len(text) <= len(p["text"])
-                and p["text"][start : start + len(text)] == text,
+                row is not None and row.start <= start <= end <= row.end,
                 "Source outside assigned chapter",
             )
-            spans.append(
-                Span(
-                    ref,
-                    self.chapter["id"],
-                    self.chapter["version"],
-                    p["id"],
-                    None,
-                    int(ref[1:]),
-                    start,
-                    text,
-                    row["sep"],
-                )
+            visible = row.trim(start, end)
+            require(
+                visible.visible() == raw, "Source bytes or coordinates differ from actual chapter"
             )
-        bound = citation(Locator.model_validate(loc), spans).model_dump(mode="json")
-        require(
-            check_quotes([bound], {self.chapter["id"]: self.chapter}) > 0,
-            "Wrong chapter/edition/paragraph coordinates",
+            spans.append(visible)
+        return spans
+
+    def reconstruct(self, identity):
+        """Re-run the exact candidate deterministic bind/check mutation in wire order.
+
+        No report evidence, fact index, reported extent, or disposition can
+        feed the reconstruction. In particular, any prefix mutation already
+        performed when a later locator fails is kept exactly as in production.
+        """
+        call, inputs, raw, draft_gaps = self.drafts[identity]
+        candidate = Candidate.model_validate(raw)
+        core = self.spans(inputs["core"], core=True)
+        sources = self.spans(inputs["sources"])
+        route = call["route"]
+        opinion = bind(
+            identity,
+            route,
+            candidate,
+            core,
+            sources,
+            [*inputs["gaps"], *draft_gaps],
+            self.request,
         )
-        return bound
+        first = opinion.finding.model_dump(mode="json")
+        expected_packet = {
+            "id": identity,
+            **candidate.model_dump(mode="json"),
+            "extent": opinion.extent,
+        }
+        checked_inputs = inputs
+        visible = [*core, *sources]
+        stage = "check"
+        if opinion.extent == "first":
+            limited = cut_inputs(
+                opinion, candidate, core, sources, inputs["observations"], inputs["task"]
+            )
+            if limited is None:
+                require(identity not in self.checks, "Unexpected receipt for unestablished cutoff")
+                return first, opinion
+            checked_inputs, visible = limited
+            stage = "cut_check"
+        audited = self.checks.get(identity)
+        require(audited is not None, "Missing actual candidate check receipt")
+        checked_call, actual, packet, check = audited
+        require(
+            checked_call["route"] == route
+            and checked_call["stage"] == stage
+            and checked_call["started_at"] >= call["finished_at"]
+            and packet == expected_packet
+            and {k: v for k, v in actual.items() if k != "candidates"} == checked_inputs,
+            "Semantic request differs from reconstructed candidate and source task",
+        )
+        lane = ReviewLane(route, [])
+        retain_checked(
+            lane,
+            opinion,
+            Check.model_validate(check),
+            checked_inputs["task"],
+            checked_inputs["observations"],
+            visible,
+            self.request.mode == "focused",
+            core if stage == "check" else (),
+            self.scope.target if stage == "check" else (),
+        )
+        require(
+            lane.opinions == [opinion] and not lane.failures,
+            "Candidate did not survive actual check",
+        )
+        return first, opinion
 
     def verify(self, finding, item=None):
         identity = finding["id"]
-        call, inputs, raw = self.drafts[identity]
+        call, _, raw, _ = self.drafts[identity]
         require(item is None or item == raw, "Wrong original draft")
         require(finding["route"] == call["route"], "Wrong draft route")
-        # Retain M1's strict original text check, applied only to the exact original
-        # prefix. Separate checks below require all original support and counters.
+        # Preserve the existing M1 content and original-prefix checks. The
+        # candidate's exact deterministic check then verifies every final bound
+        # support/counter/fact, including already-admitted evidence on partial
+        # failure. A malformed input is not an excuse to add arbitrary material.
         prefix = deepcopy(finding)
         prefix["evidence"] = finding["evidence"][: len(raw["evidence"])]
         check_original(prefix, raw)
-        support = [self.bind(loc, inputs) for loc in raw["evidence"]]
-        counter = [self.bind(loc, inputs) for loc in raw["counter"]]
-        original = Candidate.model_validate(raw).model_dump(mode="json")
-        facts = deepcopy(original["premises"])
+        original, opinion = self.reconstruct(identity)
+        expected = opinion.finding.model_dump(mode="json")
+        basis = self.trace["reports"][0]["basis"][identity]
         require(
-            finding["evidence"][: len(support)] == support
-            and finding["counter"][: len(counter)] == counter,
-            "Original evidence or counter coordinates changed",
-        )
-        original_support, original_facts = support.copy(), facts.copy()
-        basis = self.trace["reports"][0]["basis"][identity]["facts"]
-        if (
-            finding["status"] != "verified"
-            and finding["evidence"] == support
-            and finding["counter"] == counter
-            and basis == facts
-        ):
-            # A genuinely paused malformed or unresolved check need not be a
-            # successful source proof; it simply cannot authorize additions.
-            return
-        audited = self.checks.get(identity)
-        verified_check = False
-        if audited:
-            checked_call, checked_inputs, packet, check = audited
-            require(
-                checked_call["route"] == call["route"]
-                and checked_call["started_at"] >= call["finished_at"]
-                and all(packet[k] == v for k, v in original.items() if k != "extent"),
-                "Semantic request differs from original candidate",
-            )
-            audit = check["semantic"]
-            if audit:
-                fields = {field["field"]: field for field in audit["fields"]}
-                valid = (
-                    len(fields) == len(audit["fields"])
-                    and set(fields) == set(SEMANTIC_FIELDS)
-                    and all(
-                        field["text"] == raw[name] and field["coverage"] == "complete"
-                        for name, field in fields.items()
-                    )
-                    and audit["advice_consistent"]
-                )
-                if valid:
-                    candidates = []
-                    all_supported = True
-                    for field in audit["fields"]:
-                        for claim in field["claims"]:
-                            require(
-                                claim["assertion"] in field["text"],
-                                "Semantic claim not bound to original prose",
-                            )
-                            witnesses = [self.bind(loc, checked_inputs) for loc in claim["sources"]]
-                            if claim["relation"] == "contradicted":
-                                all_supported = False
-                                for witness in witnesses:
-                                    if witness not in counter:
-                                        counter.append(witness)
-                            elif claim["relation"] == "supported" and witnesses:
-                                candidates.append((claim["fact"], witnesses))
-                            else:
-                                valid = False
-                    verified_check = (
-                        valid
-                        and all_supported
-                        and check["verdict"] == "supported"
-                        and check["checked_extent"]
-                        == self.trace["reports"][0]["basis"][identity]["extent"]
-                        and check["support"]
-                        and check["safe"]
-                        and check["right_perspective"]
-                        and check["goal_matched"]
-                        and len(check["evidence_relevant"]) == len(original_support)
-                        and len(check["counter_relevant"]) == len(raw["counter"])
-                        and len(check["premises"]) == len(original_facts)
-                        and all(
-                            [
-                                *check["evidence_relevant"],
-                                *check["counter_relevant"],
-                                *check["premises"],
-                            ]
-                        )
-                    )
-                    if verified_check:
-                        for fact, witnesses in candidates:
-                            for witness in witnesses:
-                                if witness not in support:
-                                    support.append(witness)
-                            new_fact = {**fact, "source": support.index(witnesses[0])}
-                            if new_fact not in facts:
-                                facts.append(new_fact)
-        require(
-            finding["status"] != "verified" or verified_check,
+            finding["status"] != "verified" or expected["status"] == "verified",
             "Verified finding lacks complete supported semantic check",
         )
-        aligned = (finding["evidence"], basis)
-        permitted = [(support, facts)]
-        if finding["status"] != "verified":
-            permitted.append((original_support, original_facts))
         require(
-            aligned in permitted and finding["counter"] == counter,
+            finding["status"] == expected["status"]
+            or (expected["status"] == "verified" and finding["status"] == "pending"),
+            "Check disposition differs from actual deterministic replay",
+        )
+
+        # Cut replay can clip context (but not the original source identity or
+        # coordinates). Compare exact final evidence, and original coordinate
+        # prefix independently of that context.
+        def coordinates(rows):
+            return [{k: v for k, v in row.items() if k != "context"} for row in rows]
+
+        for field in ("evidence", "counter"):
+            require(
+                coordinates(finding[field][: len(original[field])]) == coordinates(original[field])
+                and finding[field] == expected[field],
+                "Unwitnessed evidence addition, deletion, or fact binding",
+            )
+        require(
+            basis["facts"] == [f.model_dump(mode="json") for f in opinion.facts]
+            and basis["extent"] == opinion.extent
+            and basis["perspective"] == opinion.perspective
+            and basis["criterion_ids"] == opinion.criterion_ids,
             "Unwitnessed evidence addition, deletion, or fact binding",
+        )
+        require(
+            check_quotes([finding], {self.chapter["id"]: self.chapter}) > 0,
+            "Wrong chapter/edition/paragraph coordinates",
         )
 
 
@@ -239,7 +254,7 @@ def audit_front(chapter, report, trace, wire, assigned):
     audit = EvidenceAudit(chapter, report, trace, wire)
     projected = deepcopy(report)
     for finding in projected["findings"]:
-        _, _, original = audit.drafts[finding["id"]]
+        _, _, original, _ = audit.drafts[finding["id"]]
         # The old audit skipped held findings. On the candidate, check all
         # retained items independently, so an appended counter cannot bypass.
         audit.verify(finding, original)
