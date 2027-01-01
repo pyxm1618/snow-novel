@@ -23,8 +23,8 @@ OTHER = "截取两次相隔的动作有助于比较节奏。"
 
 
 @pytest.mark.parametrize("reason,status", [
-    (BODY, "bound"), (P, "pending"), (N, "held"), (NP, "held"),
-    (NQ, "held"), (NB, "pending"), (P + N, "held"),
+    (BODY, "bound"), (P, "pending"), (N, "pending"), (NP, "pending"),
+    (NQ, "pending"), (NB, "pending"), (P + N, "pending"),
     ("预计平台订阅量将提升20%。", "held"),
 ])
 def test_intake_labels_actual_reasons_never_an_implicit_pass(reason, status):
@@ -95,7 +95,7 @@ async def test_conditional_independent_placement_and_assembled_projection(
             row = payload["placements"][0]
             assert len(payload["placements"]) == 1 and row["id"] == chosen["id"]
             assert row["reason"] == reason and row["reason_hash"] == digest(reason)
-            if arm in {"unquoted", "mixed", "unsupported"}:
+            if arm in {"unquoted", "mixed", "unsupported", "quoted-unsafe", "quoted-period", "other-quote"}:
                 return {"reviews": [{"id": row["id"], "reason_hash": row["reason_hash"],
                                      "coverage": "complete", "verdict": "unsafe",
                                      "segments": [{"start": 0, "end": len(reason), "text": reason,
@@ -168,7 +168,7 @@ async def test_conditional_independent_placement_and_assembled_projection(
     assert proof["public_reason"] == decision["reason"]
     assert proof["destination"] == "details"
     assert (proof["status"] == "bound") == positive
-    if arm == "exact-prior" or arm in {"quoted-unsafe", "quoted-period", "other-quote", "platform"}:
+    if arm in {"exact-prior", "platform"}:
         assert not any(c["stage"] == "placement_check" for c in trace["calls"])
     else:
         calls = [c for c in trace["calls"] if c["stage"] == "placement_check"]

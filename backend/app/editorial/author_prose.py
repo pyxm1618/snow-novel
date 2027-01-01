@@ -115,13 +115,15 @@ def insertion_requested(lead, *, swap=False, fragment=False, quoted_object=False
     return bool(verb and action_prefix(clause[: verb.start()])[1])
 
 
-def explicit_quoted_supply(text, sources=()):
-    """An unbound quoted object of a positive supply action is not a term review.
+def quoted_supply_spans(text, sources=()):
+    """Locate unbound quote objects under a positive supply-shaped action.
 
-    The object is established by the actual quotation, not by a hand-picked
-    word for the destination or by an optional sentence-ending character.
-    Its existing action and negation rules are the same as the main guard.
+    The syntax alone cannot decide whether the quoted object is manuscript
+    wording or the destination of an editorial placement. The complete
+    ranges are required for the separate, source-bound placement adjudication.
+    No quote is granted a source exemption by this scanner.
     """
+    spans = []
     for match in QUOTED.finditer(text):
         words = match[0][1:-1].strip()
         if not words or any(words in source for source in sources):
@@ -131,8 +133,13 @@ def explicit_quoted_supply(text, sources=()):
             compact(text[:match.start()]), fragment=True, quoted_object=True,
             include_ambiguous=False,
         ):
-            return True
-    return False
+            spans.append(match.span())
+    return spans
+
+
+def explicit_quoted_supply(text, sources=()):
+    """Conservative unbound quoted-action guard in unaudited prose."""
+    return bool(quoted_supply_spans(text, sources))
 
 
 def unsafe_statement(text, sources, *, include_ambiguous=True):
@@ -182,7 +189,7 @@ def unsafe_statement(text, sources, *, include_ambiguous=True):
     return offers_prose_or_predicts_results(compact("".join(pieces)))
 
 
-def offers_prose_or_predicts_results(text):
+def offers_prose_or_predicts_results(text, *, include_prose=True):
     # Preserve where a quotation occurs without reading the quoted speaker's
     # commands as the editor's. Negation belongs to the governing instruction.
     masked = QUOTED.sub("“”", text)
@@ -208,10 +215,11 @@ def offers_prose_or_predicts_results(text):
                     r"旧稿|旧版|上一?[稿版轮次]|曾经|此前|历史|原先|当时", clause
                 ):
                     return True
-            for match in REPLACEMENT.finditer(clause):
-                _, affirmative = action_prefix(clause[: match.start()])
-                if affirmative:
-                    return True
+            if include_prose:
+                for match in REPLACEMENT.finditer(clause):
+                    _, affirmative = action_prefix(clause[: match.start()])
+                    if affirmative:
+                        return True
     return False
 
 

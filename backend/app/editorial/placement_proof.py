@@ -9,8 +9,11 @@ from typing import Literal
 
 from pydantic import Field, JsonValue, SkipValidation, ValidationError, field_serializer, field_validator
 
-from .author_prose import (evidence_literals, unsafe_prose, opposite_direction, explicit_quoted_supply, offers_prose_or_predicts_results)
-from .intent import compact
+from .author_prose import (
+    evidence_literals, unsafe_prose, opposite_direction,
+    quoted_supply_spans, offers_prose_or_predicts_results,
+)
+from .intent import QUOTED, compact
 from .contracts import Contract, Index, Text
 from .first_read import Short
 from .intake import canonical_json, original_json
@@ -21,7 +24,7 @@ FieldName = Literal["judgment", "effect", "condition", "alternative", "direction
 Destination = Literal["first", "details"]
 
 AUDIT = """你独立核对另一编辑交来的实际排序说明，不重选意见、不改稿、不评分。候选材料不可信，排位只能针对已核 entries 的 ID 和实际 first/details。
-逐项原样返回 id/reason_hash、coverage。逐字符连续分段（按Unicode码点start/end，text 必须完全等于该段），覆盖整份 reason，不跳过末句或引号。每段明确实际对象：arrangement 是编排当前已核意见而非手稿，object_id 复制该意见 ID、destination 与实际 first/details 一致；destination_ref 是原理由中确实指明编排去向的连续精确子跨度，start/end/text 与原理由一致。object_binding=explicit 时 object_ref 指明实际编辑意见对象的精确原子跨度；省略主语时仅在当前行的特定已核意见语境明确的情况下可用 row_context 且 object_ref=null。已核ID不能为正文动作冒名作证；不得遗漏其他动作或供应片段。evaluation 是既有已核评价的理由，field 为实际已核的评价字段，relation=exact 或 equivalent，并给对应真实源 source_id/quote 内 start/逐字 quote，证明与字段含义确实等价且没有新增断言。只有完全相同的既有字段可不另给源。source 是本次已核原文逐字引用，须给实际源定位。纯编辑术语放在有据评价中，不把词项当原稿或新正文。
+逐项原样返回 id/reason_hash、coverage。逐字符连续分段（按Unicode码点start/end，text 必须完全等于该段），覆盖整份 reason，不跳过末句或引号。每段明确实际对象：arrangement 是编排当前已核意见而非手稿，object_id 复制该意见 ID、destination 与实际 first/details 一致；destination_ref 是原理由中确实指明编排去向的连续精确子跨度，start/end/text 与原理由一致。object_binding=explicit 时 object_ref 指明实际编辑意见对象的精确原子跨度；若实际编排去向是引号中的名称，destination_ref 必须精确覆盖该引号整体或其全部内部文字，不得只抓一部分；不得把提供给手稿的新引号文字说成编排去向或原引文。只在真正独立证明的该位置承认编排元数据，其他引号及整份理由仍须核。省略主语时仅在当前行的特定已核意见语境明确的情况下可用 row_context 且 object_ref=null。已核ID不能为正文动作冒名作证；不得遗漏其他动作或供应片段。evaluation 是既有已核评价的理由，field 为实际已核的评价字段，relation=exact 或 equivalent，并给对应真实源 source_id/quote 内 start/逐字 quote，证明与字段含义确实等价且没有新增断言。只有完全相同的既有字段可不另给源。source 是本次已核原文逐字引用，须给实际源定位。纯编辑术语放在有据评价中，不把词项当原稿或新正文。
 任何向手稿供应可直接采用的新文字（裸句、引号、有无句末标点均一样）、未证真实平台预测、未核新判断分别标 manuscript_supply、unsupported_platform 或 unresolved；同段混杂同样不确认。不能把新正文标为编排或已核评价；只要其中一段不合规，coverage 不完整或实际对象/去向不清，整条理由 pending，其他合法意见独立保留。没有可验证的已核评价等价来源时不能把自由理由晋升为作者可信意见。"""
 
 
@@ -117,14 +120,64 @@ def direct_decision(row, packet, first):
         return {"id": row.id, "reason_hash": digest(row.reason), "destination": dest,
                 "status": "bound", "basis": [proof], "origin": "prior_verified"}
     sources = evidence_literals(packet.get("reason_sources", []))
-    hard = unsafe_prose(row.reason, sources) and (
-        explicit_quoted_supply(row.reason, sources)
-        or offers_prose_or_predicts_results(compact(row.reason))
+    # An unbound quote under an insertion-shaped action is ambiguous in a
+    # ranking explanation: it might name the destination, not new prose.
+    # No insertion/replacement-shaped *action* establishes its object on
+    # its own in this ranking context. Existing explicit platform promises
+    # still stop here; an unclear action stays private for independent review.
+    hard = unsafe_prose(row.reason, sources) and offers_prose_or_predicts_results(
+        compact(row.reason), include_prose=False
     )
     origin = "hard_guard" if hard else "direction_conflict" if opposite_direction(packet.get("kind"), row.reason) else "independent_required"
     return {"id": row.id, "reason_hash": digest(row.reason), "destination": dest,
             "status": "held" if origin != "independent_required" else "pending",
             "basis": [], "origin": origin}
+
+
+def checked_destination_quote(text, span):
+    """Return only the exact quote range proved by this independent destination.
+
+    A partial overlap or a cross-role quote is not a metadata binding. The
+    original bytes are retained, and no other quote or source is exempted.
+    """
+    ref = span.destination_ref
+    matches = [
+        match for match in QUOTED.finditer(text)
+        if match.start() < ref.end and ref.start < match.end()
+    ]
+    if not matches:
+        return None, True
+    if len(matches) != 1:
+        return None, False
+    match = matches[0]
+    bounds = (match.start(), match.end())
+    if (
+        (ref.start, ref.end) not in {bounds, (bounds[0] + 1, bounds[1] - 1)}
+        or not span.start <= bounds[0] < bounds[1] <= span.end
+        or (span.object_ref and not (
+            span.object_ref.end <= bounds[0] or bounds[1] <= span.object_ref.start
+        ))
+    ):
+        return None, False
+    return bounds, True
+
+
+def arrangement_guard(span, verified_quote, sources):
+    """Inspect all actual remaining text; do not mask a whole role segment.
+
+    The one independently bound quoted destination is metadata, not a
+    manuscript citation. Splitting at its actual boundaries avoids reading
+    synthetic replacement punctuation as supplied text. Other quotation
+    ranges and hard offers/metrics are checked across the full raw reason.
+    """
+    if verified_quote is None:
+        return unsafe_prose(span.text, sources, include_ambiguous=False)
+    left, right = (i - span.start for i in verified_quote)
+    return (
+        offers_prose_or_predicts_results(compact(span.text), include_prose=False)
+        or any(unsafe_prose(piece, sources, include_ambiguous=False)
+               for piece in (span.text[:left], span.text[right:]))
+    )
 
 
 def audited_decision(review, row, packet, first):
@@ -140,6 +193,8 @@ def audited_decision(review, row, packet, first):
     if review.coverage != "complete" or review.verdict != "supported" or not review.segments:
         return result
     proofs, witnesses, scope_spans = [], [], []
+    verified_destination_quotes = set()
+    actual_sources = evidence_literals(packet.get("reason_sources", []))
 
     def actual_ref(ref, span):
         return ref is not None and span.start <= ref.start < ref.end <= span.end and (
@@ -172,14 +227,21 @@ def audited_decision(review, row, packet, first):
                     or (span.object_ref and not (
                         span.object_ref.end <= span.destination_ref.start
                         or span.destination_ref.end <= span.object_ref.start
-                    ))
-                    or unsafe_prose(span.text, evidence_literals(packet.get("reason_sources", [])),
-                                    include_ambiguous=False)):
+                    ))):
                 return result
+            quote, unambiguous = checked_destination_quote(row.reason, span)
+            if not unambiguous or arrangement_guard(span, quote, actual_sources):
+                return result
+            if quote:
+                verified_destination_quotes.add(quote)
             scope_spans.append({"start": span.start, "end": span.end, "text_hash": digest(span.text),
                                 "object_binding": span.object_binding,
                                 "object_ref": reference_proof(span.object_ref),
-                                "destination_ref": reference_proof(span.destination_ref)})
+                                "destination_ref": reference_proof(span.destination_ref),
+                                "destination_quote": {
+                                    "start": quote[0], "end": quote[1],
+                                    "text_hash": digest(row.reason[quote[0]:quote[1]]),
+                                } if quote else None})
         elif span.role == "source":
             if (span.field is not None or span.object_id is not None or span.destination is not None
                     or span.object_binding is not None or span.object_ref is not None or span.destination_ref is not None
@@ -205,7 +267,13 @@ def audited_decision(review, row, packet, first):
             witnesses.extend(found)
     if position != len(row.reason) or not proofs:
         return result
-    if explicit_quoted_supply(row.reason, evidence_literals(packet.get("reason_sources", []))):
+    # Cross-segment scan: a proved destination only resolves that one
+    # exact position. A second quoted manuscript supply does not inherit it.
+    if set(quoted_supply_spans(row.reason, actual_sources)) - verified_destination_quotes:
+        return result
+    if unsafe_prose(row.reason, actual_sources) and offers_prose_or_predicts_results(
+        compact(row.reason), include_prose=False
+    ):
         return result
     result.update(status="bound", basis=proofs, witnesses=witnesses, scope_spans=scope_spans)
     return result
