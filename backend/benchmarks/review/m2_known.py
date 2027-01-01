@@ -232,6 +232,7 @@ def run(archive, before, adapter, out, pg_bin, candidate):
                 ),
                 "PYTEST_ADDOPTS": " ".join(
                     (
+                        "-c " + str(source / "backend/pyproject.toml"),
                         "-p pytest_asyncio.plugin",
                         "-p m2_private_adapter",
                         "-p no:cacheprovider",
