@@ -58,7 +58,7 @@ def private_intake(stage, schema):
 def admit_answer(stage, schema, payload, answer):
     """One actual execution/replay contract; private receipt is not admission."""
     validated = schema.model_validate(answer)
-    deferred = {"candidates", "gap_requests"}
+    deferred = {"candidates", "gap_requests", "not_proposed"}
     if stage == "verdict":
         if validated.decision == "modify":
             deferred.update({"replacement", "additional_replacements"})

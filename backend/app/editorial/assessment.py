@@ -28,6 +28,7 @@ from .author_prose import (
     unsafe_prose,
     verified_reason_sources,
 )
+from .bounded_scope import BOUNDED_HOLD, bounded_witness, separate_occurrences
 from .claim_scope import BOOK, obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .discovery import (
@@ -48,6 +49,7 @@ from .evidence_projection import (
 )
 from .first_read import ROLES, Probe, ReadPass, Short
 from .grade_quotes import GradeEditorialRoles, prepare_grade_reason
+from .hypothesis_lineage import HypothesisRef, draft_hypotheses, source_lineage
 from .intake import canonical_json, original_json
 from .policy import ModelFailure, digest, packed
 from .premises import evidence_issue, local_counterexample
@@ -61,6 +63,7 @@ from .verification import additional_text, neutral_questions
 QUERY = """对照自己的顺读观察与本次任务，主动列应回查的反例、原称呼和关键物件。问题限定到具体对象、时点和行动。
 先查事实的反面、别名、最初约定、实际接收、双向关系和例外。terms 给用于找原文的短字面词，没有必要不提问。"""
 DRAFT = """先列支持原句、最强反例与事实前提，再给具体判断。仅引用 core 和 sources，前者是被评对象，后者只作旁证。first_read 中经独立准入的观察只是待审读假设，不是已证实判断，不得引用其中的自由文字作为原文或采用新正文。requested 只有结构化查证目的与实际原文定位；无命中只表示没有可见查证依据，不能当作不存在或事实成立。
+若 observations.read_hypotheses 有对应已准入初读线索，仍需从实际原文独立形成判断。每条实际采用的线索在候选 source_units 中原样复制 id/content_hash（无已知关联可空）；明确决定不提为候选的初读线索，在 Draft.not_proposed 中原样列其 id/content_hash。两者仅记录实际关联，不代表判断优劣或得分；未确定关联可以省略，禁止为清单凑意见。原锚、补充原文和反例按实际来源与语义区分。
 有 neutral_review 时，按 anchors 回到原句，依据所列标准与视角独立提取对象、时间和命题，主动查找其他位置的相反证据。dimension 只写中性主题名。缺少依据留在 gaps，不用邻近话题替代。每条只谈一个实质问题。事实 premises 用肯定谓词，肯否记 positive，保留谁、对谁、故事时点和否定范围，source 按 evidence 从零编号。
 分开作者想要的效果、文学完成度和商业取舍。计划只作计划，不能充当已发生事实。作者文字可能有误。平台仅作适配背景。
 给出本路最值得保留和最值得检查的写法，明确哪笔如何起作用、另一种读法、适用条件、优先方向、忽略后的误改风险和调整代价。
@@ -68,6 +71,7 @@ direction 只写对已有文字的核查或取舍方向，keep 与 revisit 必�
 首屏判断最多32字，作用、条件、代价、优先原因各最多42字，五项合计至多165字，首条引文不超过42个码点。保留关键限定词和代价。没有硬伤也要说清吸引力。不要凑数。先解决影响核心承诺和作者取舍的问题，impact=core，其次 scene，最后 local。
 角色决策只依赖当时实际可知的信息、机会与代价。读者揭晓与角色得知分开。截点回读单列，不能冒充初次发现。
 首次或当时可知须用 extent=first，cut_id 必须来自本路的 reread_turns，并直接引用该处新增文字。全书、从未或始终等全称判断须用 whole。
+extent 表示实际论断的覆盖范围，不表示证据数量。仅比较当前可见原文中的有限几处、而不声称更广范围趋势时，用 local，comparison_occurrences 从 evidence 中按零起点逐项指明互不重叠的实际观察（至少两处），在意见文字中明确限定比较对象与范围，并列能限制该结论的 counter。不能以两处观察证明首次、全书、所有机会或长期趋势；这些仍使用对应范围。无需比较有限几处时 comparison_occurrences 可为空。不按出现次数强制出意见。
 完章须核对专名、标点、重复与错漏字，方言或语气不确定时仅提疑。核伏笔、人物动机、物件、时间、规则与故事线，硬冲突须两侧原文。
 查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，缺口列入 gaps（私有自报文字）。另用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
 criterion_ids 只列该意见直接回答的 task.standards 的 id，不能以同路代替同一问题。专项没有证据时明确写明所缺材料。
@@ -85,7 +89,8 @@ verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 f
 只在有对应证据时确认候选声明中直接回答了标准的 criterion_ids，查清标准对象和视角。无关或缺证填空数组。
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
 CHECK += """
-另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。"""
+另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。
+对有限几处的实际比较，独立判 checked_extent=local；semantic.local_scope 中除了前述 field/boundary/sources，还需 occurrences 从候选 evidence 独立确认至少两处不同、互不重叠的实际观察，逐个核对对象、时点及条件；sources 完整覆盖实际明确比较的可见连续范围（包括其间文字、所列证据与反证，不得只取短句）。counterexamples 中列新发现的实际反证或限定证据，relation=qualifies 仅当仍支持原意见的有限语义，contradicts 则不得确认支持；不可遗漏或把较大范围断言改标局部。如果没有有限比较，occurrences 留空/null，不得自动将 recurring 改为 local。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -113,6 +118,19 @@ class Fact(Contract):
 
 class Candidate(Contract):
     cut_id: Short | None = None
+    comparison_occurrences: list[Index] = Field(default_factory=list, max_length=10, exclude_if=lambda v: not v)
+    source_units: SkipValidation[Annotated[list[HypothesisRef], Field(max_length=12, strict=True)]] = Field(
+        default_factory=list, exclude_if=lambda v: v == []
+    )
+
+    @field_validator("source_units")
+    @classmethod
+    def raw_source_units(cls, value):
+        return original_json(value)
+
+    @field_serializer("source_units")
+    def private_source_units(self, value) -> JsonValue:
+        return value
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
     evidence: list[Locator] = Field(min_length=1, max_length=10)
     counter: list[Locator] = Field(max_length=8)
@@ -142,15 +160,16 @@ class Draft(Contract):
     # Preserve every original ordinal, including entries that cannot be parsed.
     candidates: list
     gaps: list[Short]
+    not_proposed: SkipValidation[Annotated[list[HypothesisRef], Field(max_length=132, strict=True)]] = Field(default_factory=list)
     gap_requests: list[SkipValidation[GapRequest]] = Field(default_factory=list, strict=True, max_length=26)
     inspections: list[Inspection] = Field(default_factory=list, max_length=12)
 
-    @field_validator("gap_requests")
+    @field_validator("gap_requests", "not_proposed")
     @classmethod
     def raw_gap_requests(cls, value):
         return original_json(value)
 
-    @field_serializer("gap_requests")
+    @field_serializer("gap_requests", "not_proposed")
     def private_gaps(self, value) -> JsonValue:
         return value
 
@@ -192,12 +211,19 @@ class FieldReview(Contract):
     claims: list[SemanticClaim] = Field(max_length=12)
 
 
+class ComparisonCounter(Contract):
+    source: Locator
+    relation: Literal["qualifies", "contradicts"]
+
+
 class LocalScopeReview(Contract):
     field: Literal[
         "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
     ]
     boundary: Short
     sources: list[Locator] = Field(min_length=1, max_length=10)
+    occurrences: list[Index] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
+    counterexamples: list[ComparisonCounter] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
 
 
 class SemanticReview(Contract):
@@ -352,6 +378,8 @@ class Opinion:
     criterion_ids: list[str] = field(default_factory=list)
     cut: dict | None = None
     scope_recoverable: bool = False
+    comparison_occurrences: list[int] = field(default_factory=list)
+    comparison_eligible: bool = False
 
     def packet(self):
         packet = {
@@ -415,7 +443,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         raise ScopeError("意见没有依据目标原文")
     if any(f.source >= len(support) for f in candidate.premises):
         raise ScopeError("事实前提未绑定有效引文")
-    if unsafe_prose(candidate.model_dump(), [e.quote for e in support + against]):
+    if unsafe_prose(candidate.model_dump(exclude={"source_units"}), [e.quote for e in support + against]):
         raise ScopeError(UNSAFE)
     if candidate.kind == "conflict" and not independent_sides(candidate.premises, support):
         raise ScopeError("确定冲突必须核对两侧原文及事实")
@@ -439,6 +467,19 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         pending = "未获全书评价范围"
     if extent in {"whole", "first"} and gaps:
         pending = "存在尚未核对的时点或场景"
+    comparison_eligible = (
+        candidate.extent in {"local", "recurring"}
+        and not required.intersection({"first", "whole", "book_trend"})
+        and not any(BOOK.search(getattr(candidate, name)) for name in SEMANTIC_FIELDS)
+    )
+    if candidate.comparison_occurrences:
+        if not comparison_eligible or not separate_occurrences(candidate.comparison_occurrences, support):
+            pending = BOUNDED_HOLD if not pending else pending
+            comparison_eligible = False
+        elif extent == "recurring":
+            # Only an independently proven, actually limited comparison can
+            # release this provisional range hold.
+            pending = BOUNDED_HOLD
     scope_recoverable = bool(
         pending
         and extent in {"whole", "recurring"}
@@ -478,6 +519,8 @@ def bind(identity, route, candidate, core, sources, gaps, req):
             "impact",
             "criterion_ids",
             "cut_id",
+            "comparison_occurrences",
+            "source_units",
         }
     )
     finding = Finding(
@@ -498,6 +541,8 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         identity,
         candidate.criterion_ids,
         scope_recoverable=scope_recoverable,
+        comparison_occurrences=candidate.comparison_occurrences,
+        comparison_eligible=comparison_eligible,
     )
 
 
@@ -686,10 +731,12 @@ async def judge_batch(
     retain_inspections(lane, background["inspection_items"], draft.inspections, key)
     lane.count += len(draft.candidates)
     candidates = []
+    numbered_links = []
     for ordinal, raw in enumerate(draft.candidates, 1):
         identity = f"{route}.{receipt['id']}.{ordinal}"
         try:
             candidate = Candidate.model_validate(raw)
+            numbered_links.append((identity, candidate.source_units))
             bound = bind(
                 identity,
                 route,
@@ -719,6 +766,9 @@ async def judge_batch(
                               "requests_hash": digest(draft.gap_requests),
                               "requests": gap_proof},
             "ordinals": [f"{route}.{receipt['id']}.{i + 1}" for i in range(len(draft.candidates))],
+            "hypothesis_lineage": source_lineage(
+                observations.get("read_hypotheses", []), numbered_links, draft.not_proposed
+            ),
         },
     )
     await check_candidates(
@@ -730,11 +780,27 @@ def retain_checked(
     lane, opinion, check, background, observations, visible, focused, core=(), full_target=()
 ):
     """Every candidate must pass the same gates, including cut and corrected ones."""
-    reconsider_local_scope(opinion, check, core, full_target)
+    proof = check.semantic.local_scope if check.semantic else None
+    structured = bool(opinion.comparison_occurrences or (proof and (proof.occurrences or proof.counterexamples)))
+    bounded_issue, extra_counter = (None, [])
+    if structured:
+        bounded_issue, extra_counter = bounded_witness(opinion, check, core, full_target)
+        if (not bounded_issue and opinion.extent == "recurring"
+                and opinion.finding.status == "pending"
+                and opinion.finding.reason == BOUNDED_HOLD):
+            opinion.extent = "local"
+            opinion.finding.status, opinion.finding.reason = "verified", ""
+    else:
+        reconsider_local_scope(opinion, check, core, full_target)
     reason = apply_check(opinion, check)
     if reason:
         fail_candidate(lane, opinion.finding.id, reason)
         return
+    for evidence in extra_counter:
+        if evidence not in opinion.finding.counter:
+            opinion.finding.counter.append(evidence)
+    if bounded_issue and opinion.finding.status == "verified":
+        opinion.finding.status, opinion.finding.reason = "pending", bounded_issue
     semantic_issue = apply_semantic_review(opinion, check.semantic, visible)
     if semantic_issue and opinion.finding.status == "verified":
         opinion.finding.status = "pending"
@@ -791,7 +857,9 @@ async def check_candidates(
     background = inputs["task"]
     packets = []
     for op, candidate in candidates:
-        hidden = {"dimension"} if route == "independent" else set()
+        hidden = {"source_units"}
+        if route == "independent":
+            hidden.add("dimension")
         packet = {"id": op.finding.id, **candidate.model_dump(mode="json", exclude=hidden)}
         # Keep the draft receipt intact. Ask for the proof required by the actual claim.
         packet["extent"] = op.extent
@@ -909,6 +977,7 @@ async def certify_readings(session, reading, task, scope, include_forms):
         reading.gaps.extend(gaps)
         accepted_queries.append(queries)
         meta["review_receipt"] = receipt["id"]
+        meta["hypothesis_ledger"] = ledger
         proof = {
             "stage": "read_reviewed",
             "route": route,
@@ -970,6 +1039,10 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
             lane.gaps.append(limits[-1])
         observations["requested"] = lookup_observations(dependency)
         observations["boundaries"] = dependency["boundaries"]
+        meta = reading.intake[index]
+        observations["read_hypotheses"] = draft_hypotheses(
+            meta["hypothesis_ledger"], meta["receipt"], [*core, *sources]
+        )
         await judge_batch(
             session, lane, key, core, sources, observations, task, limits, full_target=scope.target
         )

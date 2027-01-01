@@ -38,8 +38,8 @@ async def test_nomination_protocol(manuscript, provider, monkeypatch, case):
     client, path, _ = manuscript
     trace = (await client.get(path + "/reviews/" + report["run_id"] + "/trace")).json()
     assert [digest(raw) for raw in calls] == [item["input_hash"] for item in trace["calls"]]
-    assert REVIEW_TEMPLATE == "editorial-19"
-    assert {item["template"] for item in trace["calls"]} == {"editorial-19"}
+    assert REVIEW_TEMPLATE == "editorial-20"
+    assert {item["template"] for item in trace["calls"]} == {"editorial-20"}
     raw_score = next(
         json.loads(raw)
         for raw, item in zip(calls, trace["calls"], strict=True)

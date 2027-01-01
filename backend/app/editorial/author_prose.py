@@ -68,7 +68,7 @@ DRAFT_LABEL = re.compile(
 )
 # A quotation consumes its own punctuation. A colon outside it can instead
 # introduce a complete unquoted sentence.
-PASSAGE = re.compile(QUOTED.pattern + r'|[:：]\s*+(?P<bare>[^:：。!?！？“‘「『"\r\n]+[。!?！？])')
+PASSAGE = re.compile(QUOTED.pattern + r'|[:：]\s*+(?P<bare>[^:：。!?！？“‘「『"\r\n]+(?:[。!?！？]|$))')
 METRIC = re.compile(
     r"稿费|稿酬|收入|收益|[日月年]入|推荐量|订阅量?|留存率|流失率|追读率?|阅读转化率"
 )
@@ -101,9 +101,13 @@ def insertion_requested(lead, *, swap=False, fragment=False, include_ambiguous=T
         and action_prefix(clause[: verb.start()])[1]
     ):
         return True
-    if fragment:
-        return False
     verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
+    if fragment:
+        # In a positively governed manuscript-target insertion, the supplied
+        # wording is still the directive's object without a terminal mark.
+        # Reuse the existing action/target scope; a bare term or evaluation
+        # without that manuscript-directed action is not an insertion.
+        return bool(verb and PROSE_TARGET.search(clause) and action_prefix(clause[: verb.start()])[1])
     if not verb and include_ambiguous and clause.endswith("写"):
         # The object is the whole following sentence. The editor may qualify
         # the writing instruction without changing its object.

@@ -19,8 +19,8 @@ async def mark_legacy(manuscript, report):
         await bind_scope(db, owner, book)
         ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
         prior = await latest(ctx, identity, "state")
-        assert prior.payload["template"] == "editorial-19"
-        await append(ctx, identity, "state", {**prior.payload, "template": "editorial-18"}, rev=prior.rev+1)
+        assert prior.payload["template"] == "editorial-20"
+        await append(ctx, identity, "state", {**prior.payload, "template": "editorial-19"}, rev=prior.rev+1)
 
 
 async def test_legacy_report_is_readable_but_current_adjudication_requires_fresh_review(manuscript, provider):

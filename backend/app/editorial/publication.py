@@ -25,7 +25,7 @@ COMPARE = """意见已经逐条核实，现在只决定已核 ID 的去向，不
 相同事实肯否相反、同一行为被当作守诺又当成无依据变节、评分理由与意见方向相反，列入 disputes，给具体 ID 和原因。
 同一事实下有条件的审美或商业分歧可以并列，不作为事实冲突。
 比较哪处直接改变本次核心目标或容易造成重要误改，其次才是场景、润色与校对。按优先级选一至三项放在 first，
-优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。
+优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。排序对象就是本次 entries 中的已核意见 ID，而不是手稿段落。placements 可独立声明 arrangement（first 或 details，必须与 first 清单对应）；reason 只写支持这一编排的完整编辑判断，不再用自由叙述写“把某物放在某处”作冒号引述前言。服务端按实际选中状态形成首屏或详情的编排标识；理由内容仍逐字接受证据、替写与平台数据守门，结构标签不能免除任何检查。既有普通独立理由仍可使用。
 独立核对每条 entries.grades：以当前稿、同一标准、十分制为范围，不把引用、假设、其他维度或旧稿分值当成本项结论。
 核查数值是否与理由主张及这个已核意见相容，理由明示数值上限或无分条件时不得认可相反的数字；纯审美不要求唯一正确分数。
 每个 grade 与关联 opinion ID 分别返回 score_reviews，compatible 表示未发现矛盾而非真人校准通过；contradicted 或 insufficient 只暂停该分，
@@ -41,6 +41,7 @@ class Dispute(Contract):
 class Placement(Contract):
     id: Short
     reason: Short
+    arrangement: Literal["first", "details"] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class GradeWitness(Contract):
@@ -433,6 +434,11 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
         or len(first) != len(set(first))
         or set(reasons) != ids
         or len(reasons) != len(answer.placements)
+        or any(
+            row.arrangement is not None
+            and row.arrangement != ("first" if row.id in first else "details")
+            for row in answer.placements
+        )
     ):
         raise ModelFailure("排序遗漏、重复或引用了未提交的意见")
     # A placement cannot reverse the candidate it nominates, even if no

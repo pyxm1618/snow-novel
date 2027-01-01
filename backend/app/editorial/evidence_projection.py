@@ -135,6 +135,11 @@ def checked_projection(audit, candidates, visible):
                     "field": local.field,
                     "boundary_hash": digest(local.boundary),
                     **sources(local.sources),
+                    "occurrences": local.occurrences,
+                    "counterexamples": [
+                        {"reported_relation": item.relation, **sources([item.source])}
+                        for item in local.counterexamples
+                    ],
                 } if local else None,
             }
         rows.append(row)
@@ -147,7 +152,7 @@ def selection_projection(answer):
     return {
         "first": answer.first,
         "placements": [
-            {"id": row.id, "reason_hash": digest(row.reason)} for row in answer.placements
+            {"id": row.id, "reason_hash": digest(row.reason), **({"arrangement": row.arrangement} if row.arrangement is not None else {})} for row in answer.placements
         ],
         "disputes": [
             {"ids": row.ids, "reason_hash": digest(row.reason)} for row in answer.disputes
