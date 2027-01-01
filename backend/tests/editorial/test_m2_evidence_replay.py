@@ -53,7 +53,6 @@ async def test_replayed_checked_support_preserves_actual_source(
     report = await begin(
         source,
         mode="full",
-        scope="chapter",
         context="target",
         goal=GOALS[0],
         end={"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(visible)},
