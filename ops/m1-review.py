@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -253,15 +254,60 @@ COPY_CONTROLS = {
     "missing_raw_judgment",
 }
 GAP_CONTROLS = {"unknown_visible_kind", "missing_raw_judgment"}
+INTERACTION_STAGES = {
+    "source_control",
+    "source_jump",
+    "source_read",
+    "return_to_report",
+    "challenge_form",
+    "challenge_submit",
+    "challenge_readback",
+    "history_readback",
+    "jobs_readback",
+    "completed",
+    "after_first_seal",
+}
 
 
-def route_data(out, expected_status="complete", fault=None):
+FIRST_ARTIFACTS = {
+    "capture.json",
+    "api-first.json",
+    "viewport.json",
+    "first-screen.png",
+    "first-binding.json",
+    "first-summary.json",
+}
+
+
+def checked_first_seal(out, interaction_control=None):
+    binding = read(out, "first-binding.json")
+    seal = read(out, "first-seal.json")
+    check(
+        set(seal) == {*binding, "artifacts"}
+        and all(seal[key] == value for key, value in binding.items())
+        and binding["interaction_control"] == interaction_control
+        and set(seal["artifacts"]) == FIRST_ARTIFACTS,
+        "first seal identity or sealed artifacts are incomplete",
+    )
+    check(
+        all(
+            sha(artifact(out, name)) == digest
+            for name, digest in seal["artifacts"].items()
+        ),
+        "first seal artifact changed",
+    )
+    return binding
+
+
+def route_data(out, expected_status="complete", fault=None, interaction_control=None):
     cap, screen, s = (
         read(out, n) for n in ("capture.json", "viewport.json", "route-summary.json")
     )
     source, case, direct = (
         read(out, n) for n in ("api-first.json", "interaction.json", "direct.json")
     )
+    first_binding = checked_first_seal(out, interaction_control)
+    first_summary = read(out, "first-summary.json")
     raw = read(out, "wire.json")
     p = artifact(out, "first-screen.png")
     with p.open("rb") as f:
@@ -322,6 +368,31 @@ def route_data(out, expected_status="complete", fault=None):
             not os.path.lexists(out / "browser-control.json"),
             "a fault copy cannot be admitted as a normal sample",
         )
+    # The independently validated first report must be sealed before Node
+    # attempts the later interaction. A final failure marker cannot substitute
+    # for this binding or manufacture a first report after a failed workflow.
+    check(
+        first_binding["run_id"] == run
+        and first_binding["report_revision"] == 1
+        and first_binding["chapter_id"] == cap["chapter"]["id"]
+        and first_binding["chapter_version"] == cap["chapter"]["version"]
+        and first_binding["save_http"] == 200
+        and first_binding["original_reads_equal"] is True
+        and first_summary["B"] == s["B"]
+        and first_summary["C"] == s["C"]
+        and first_summary["chapter_hash"] == s["chapter_hash"]
+        and first_summary["paid_model_calls"] == s["paid_model_calls"] == 0
+        and first_summary["D"]["browser_fault"] == s["D"]["browser_fault"] == fault
+        and first_summary["D"]["new_model_calls"] == s["D"]["new_model_calls"] == 0
+        and first_summary["D"]["interaction_status"] == "pending"
+        and first_summary["D"]["interaction_control"]
+        == s["D"]["interaction_control"]
+        == interaction_control
+        and all(
+            row in s["D"]["observations"] for row in first_summary["D"]["observations"]
+        ),
+        "first capture was not independently bound before the author interaction",
+    )
     check(
         case["first_run"] == run
         and case["source_run_revision"] == 1
@@ -335,9 +406,15 @@ def route_data(out, expected_status="complete", fault=None):
         s["D"]["interaction_status"] == interaction_status,
         "interaction status divergence",
     )
+    stage = case["stage"]
+    check(
+        stage in INTERACTION_STAGES and s["D"]["interaction_stage"] == stage,
+        "unknown or divergent interaction stage",
+    )
     if interaction_status == "complete":
         check(
-            case["feedback_http"] == 200
+            stage == "completed"
+            and case["feedback_http"] == 200
             and isinstance(case["source"]["marked"], str)
             and isinstance(case["marked_matches_quote"], bool)
             and case["original_front_and_scores_intact"] is True
@@ -350,17 +427,31 @@ def route_data(out, expected_status="complete", fault=None):
         )
         interaction = {
             "status": "complete",
+            "stage": stage,
             "challenge_status": case["challenge_final_status"],
             "marked_matches_quote": case["marked_matches_quote"],
         }
     else:
         check(
-            interaction_status == "unavailable"
+            interaction_status in ("unavailable", "failed")
+            and stage != "completed"
             and isinstance(case["reason"], str)
             and bool(case["reason"].strip()),
             "unknown interaction result",
         )
-        interaction = {"status": "unavailable", "reason": case["reason"]}
+        # The child has the full safe per-step observation. Report only typed
+        # markers and its private evidence location for an incomplete action.
+        interaction = {
+            "status": interaction_status,
+            "stage": stage,
+            "reason": case["reason"],
+            "evidence": "interaction.json",
+            **{
+                key: case[key]
+                for key in ("feedback_http", "challenge_run", "challenge_final_status")
+                if key in case
+            },
+        }
     check(
         s["B"]["receipt_count"] > 0
         and s["B"]["status"] == cap["report"]["status"] == expected_status
@@ -413,7 +504,9 @@ def route_data(out, expected_status="complete", fault=None):
         "chapter_hash": s["chapter_hash"],
         "first_revision": 1,
         "first_viewport": "browser",
+        "first_sealed": True,
         "browser_fault": fault,
+        "interaction_control": interaction_control,
         "viewport_anomalies": observations,
         "A": "offline_direct_fixture",
         "B": "offline_product_protocol",
@@ -424,10 +517,11 @@ def route_data(out, expected_status="complete", fault=None):
     }
 
 
-def trace_data(out, route, fault=None):
+def trace_data(out, route, fault=None, interaction_control=None):
     s, ledger, controls = (
         read(out, n) for n in ("summary.json", "ledger.json", "controls.json")
     )
+    checked_first_seal(route, interaction_control)
     report = read(route, "capture.json")["report"]
     screen = read(route, "viewport.json")
     route_summary = read(route, "route-summary.json")
@@ -436,7 +530,8 @@ def trace_data(out, route, fault=None):
         and ledger["report_revision"] == report["report_revision"] == 1
         and ledger["source"] == "offline_product_and_browser_observations"
         and screen["ui_received_same_first_report"] is True
-        and screen["browser_fault"] == route_summary["D"]["browser_fault"] == fault,
+        and screen["browser_fault"] == route_summary["D"]["browser_fault"] == fault
+        and route_summary["D"]["interaction_control"] == interaction_control,
         "trace did not bind the route's original report / controlled arm",
     )
     inputs = ledger["input_sha256"]
@@ -667,33 +762,102 @@ def finish(ledger):
         ledger["admission"] = "not_ready"
 
 
+DIAGNOSTIC_CATEGORIES = (
+    ("assertion", rb"\bAssertionError\b"),
+    ("timeout", rb"\bTimeoutError\b|timed out|timeout exceeded"),
+    ("missing_file", rb"\bFileNotFoundError\b|no such file or directory"),
+    ("missing_module", rb"\bModuleNotFoundError\b|cannot find module"),
+    ("permission_denied", rb"permission denied|operation not permitted"),
+    ("disk_full", rb"no space left on device|disk full"),
+    ("postgres", rb"pg_ctl:|initdb:|postgresql.*fatal"),
+    ("browser", rb"playwright|locator\.|browser\."),
+    ("connection", rb"\bConnectionError\b|connection refused|connection reset"),
+    ("runtime", rb"\bRuntimeError\b|\bTypeError\b|\bValueError\b|\bKeyError\b"),
+)
+DIAGNOSTIC_LOCATIONS = (
+    "m1_route_browser.cjs",
+    "m1_route_test.py",
+    "m1_route.sh",
+    "m1_trace.py",
+    "m1_trace_controls.py",
+    "m1_history.py",
+    "ci.sh",
+)
+
+
+def child_diagnostics(stdout, stderr):
+    # Allow-list *only* stable exception categories and our own code locations.
+    # Raw subprocess output can include request context, endpoints and env
+    # values (even though the harness is offline); never copy it to disk/console.
+    combined = (stdout or b"") + b"\n" + (stderr or b"")
+    categories = [
+        name
+        for name, pattern in DIAGNOSTIC_CATEGORIES
+        if re.search(pattern, combined, flags=re.IGNORECASE)
+    ]
+    locations = []
+    for filename in DIAGNOSTIC_LOCATIONS:
+        pattern = re.escape(filename.encode()) + rb'(?::(\d{1,6})|", line (\d{1,6}))'
+        for match in re.finditer(pattern, combined):
+            entry = {"file": filename, "line": int(match.group(1) or match.group(2))}
+            if entry not in locations:
+                locations.append(entry)
+    return {
+        "stdout_bytes": len(stdout or b""),
+        "stderr_bytes": len(stderr or b""),
+        "categories": categories,
+        "code_locations": locations,
+        "raw_output_saved": False,
+    }
+
+
 def execute(name, command, cwd, env, validate, path, ledger, *args):
     entry = {"status": "failed", "started_utc": now(), "exit_code": None}
     ledger["execution"][name] = entry
+    route_step = name in {arm[0] for arm in ROUTE_ARMS}
     try:
         proc = subprocess.run(
             command,
             check=False,
             cwd=cwd,
             env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
         )
         entry["exit_code"] = proc.returncode
-        check(
-            proc.returncode == 0,
-            f"{name} exit {proc.returncode}; inspect its private outputs",
-        )
-        ledger["observations"][name] = validate(path, *args)
-        entry["status"] = "complete"
-        if (
-            name in ("route", "route-partial")
-            and ledger["observations"][name]["interaction"]["status"] == "unavailable"
-        ):
-            entry.update(
-                status="partial",
-                reason="later author action was unavailable; first capture retained",
+        entry["diagnostics"] = child_diagnostics(proc.stdout, proc.stderr)
+        # Except for a route which has independently sealed the first report
+        # before a later interaction failed, a nonzero exit is not admissible.
+        if not route_step:
+            check(
+                proc.returncode == 0,
+                f"{name} exit {proc.returncode}; inspect private diagnostics",
             )
+        observation = validate(path, *args)
+        if route_step:
+            interaction_status = observation["interaction"]["status"]
+            check(observation["first_sealed"] is True, "first capture was not sealed")
+            if proc.returncode != 0:
+                check(
+                    interaction_status == "failed",
+                    f"{name} exit {proc.returncode} without a structured later-action failure",
+                )
+            ledger["observations"][name] = observation
+            entry["traceable_first_capture"] = True
+            if interaction_status == "failed":
+                entry.update(
+                    status="failed",
+                    reason="later author action failed; sealed first capture retained",
+                )
+            elif interaction_status == "unavailable":
+                entry.update(
+                    status="partial",
+                    reason="later author action unavailable; sealed first capture retained",
+                )
+            else:
+                entry["status"] = "complete"
+        else:
+            ledger["observations"][name] = observation
+            entry["status"] = "complete"
     except (
         ValueError,
         KeyError,
@@ -737,12 +901,16 @@ def run_author_arms(out, bench, env, ledger):
                 ledger["execution"][route].update(
                     status="failed",
                     reason="test arms require same edition and distinct first run",
+                    traceable_first_capture=False,
                 )
             seen_runs.add(run_id)
             edition = edition or digest
         finish(ledger)
         save(out / "ledger.json", ledger)
-        if ledger["execution"][route]["status"] in ("complete", "partial"):
+        if (
+            ledger["execution"][route]["status"] in ("complete", "partial")
+            or ledger["execution"][route].get("traceable_first_capture") is True
+        ):
             execute(
                 trace,
                 [

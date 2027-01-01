@@ -232,7 +232,7 @@ def make_route_fixture(gate, out, fault=None):
     source = {
         "report": report,
         "trace": {"test": True},
-        "chapter": {"version": 2, "paragraphs": [{"text": "门"}]},
+        "chapter": {"id": "chapter", "version": 2, "paragraphs": [{"text": "门"}]},
     }
     cap = {**source, "wire": [{"test": True}]}
     heading = ("建议重看" if fault == "reverse-kind" else "值得留") + " · 题材"
@@ -287,6 +287,8 @@ def make_route_fixture(gate, out, fault=None):
             "new_model_calls": 0,
             "observations": diffs,
             "interaction_status": "unavailable",
+            "interaction_stage": "source_control",
+            "interaction_control": None,
         },
         "paid_model_calls": 0,
         "chapter_hash": "same",
@@ -306,6 +308,7 @@ def make_route_fixture(gate, out, fault=None):
             "interaction",
             {
                 "status": "unavailable",
+                "stage": "source_control",
                 "first_run": "run",
                 "source_run_revision": 1,
                 "save_http": 200,
@@ -316,9 +319,34 @@ def make_route_fixture(gate, out, fault=None):
         ),
     ):
         gate.save(out / (name + ".json"), content)
+    gate.save(
+        out / "first-binding.json",
+        {
+            "run_id": "run",
+            "report_revision": 1,
+            "chapter_id": "chapter",
+            "chapter_version": 2,
+            "save_http": 200,
+            "original_reads_equal": True,
+            "interaction_control": None,
+        },
+    )
+    first = {**summary, "D": {**summary["D"], "interaction_status": "pending"}}
+    gate.save(out / "first-summary.json", first)
     # Header is sufficient for the gate's lightweight artifact existence check.
     (out / "first-screen.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"test" * 20)
+    seal_fixture(gate, out)
     return cap, screen, summary
+
+
+def seal_fixture(gate, out):
+    gate.save(
+        out / "first-seal.json",
+        {
+            **gate.read(out, "first-binding.json"),
+            "artifacts": {n: gate.sha(out / n) for n in gate.FIRST_ARTIFACTS},
+        },
+    )
 
 
 def test_observed_ui_difference_and_unavailable_action_do_not_discard_capture(tmp_path):
@@ -332,6 +360,9 @@ def test_observed_ui_difference_and_unavailable_action_do_not_discard_capture(tm
         gate.route_data(out, "complete", "reverse-kind")
     screen["report_revision"] = 2
     gate.save(out / "viewport.json", screen)
+    with pytest.raises(ValueError, match="seal artifact changed"):
+        gate.route_data(out, "complete", "reverse-judgment")
+    seal_fixture(gate, out)
     with pytest.raises(ValueError, match="revision"):
         gate.route_data(out, "complete", "reverse-judgment")
 
@@ -429,6 +460,7 @@ def test_fault_gate_requires_bound_actual_visible_heading_not_flags(tmp_path, fa
     # real heading's evidence. Its measured source is mandatory.
     screen["cards"][0]["fields"][field]["fully_visible"] = False
     gate.save(route / "viewport.json", screen)
+    seal_fixture(gate, route)
     ledger["input_sha256"]["viewport"] = gate.sha(route / "viewport.json")
     gate.save(trace / "ledger.json", ledger)
     copies = gate.read(trace, "viewport-copy-controls.json")
@@ -436,3 +468,162 @@ def test_fault_gate_requires_bound_actual_visible_heading_not_flags(tmp_path, fa
     gate.save(trace / "viewport-copy-controls.json", copies)
     with pytest.raises(ValueError, match="not fully observed"):
         gate.trace_data(trace, route, fault)
+
+
+def test_child_diagnostic_saves_only_fixed_categories_and_code_locations(tmp_path):
+    gate = module()
+    ledger = gate.new_ledger()
+    cmd = [
+        "sh",
+        "-c",
+        (
+            "printf 'DATABASE_URL=private-value-should-not-be-kept\n' ; "
+            "printf 'Traceback: m1_route_browser.cjs:139:21 TimeoutError: private-secret\n' >&2; "
+            "exit 3"
+        ),
+    ]
+    result = gate.execute("trace", cmd, tmp_path, {}, lambda _: {}, tmp_path, ledger)
+    assert result["status"] == "failed" and result["exit_code"] == 3
+    assert result["diagnostics"]["stdout_bytes"] and result["diagnostics"]["stderr_bytes"]
+    assert "timeout" in result["diagnostics"]["categories"]
+    assert {"file": "m1_route_browser.cjs", "line": 139} in result["diagnostics"]["code_locations"]
+    assert result["diagnostics"]["raw_output_saved"] is False
+    assert "private-secret" not in str(ledger) and "private-value" not in str(ledger)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "status", "expected", "traceable"),
+    [
+        (0, "complete", "complete", True),
+        (0, "unavailable", "partial", True),
+        (0, "failed", "failed", True),
+        (1, "failed", "failed", True),
+        (1, "complete", "failed", False),
+        (1, "unavailable", "failed", False),
+    ],
+)
+def test_later_failure_never_counts_as_admission_but_bound_capture_survives(
+    tmp_path, exit_code, status, expected, traceable
+):
+    gate = module()
+    ledger = gate.new_ledger()
+
+    def admitted_capture(_):
+        return {
+            "interaction": {"status": status},
+            "run_id": "first",
+            "chapter_hash": "same",
+            "first_sealed": True,
+        }
+
+    result = gate.execute(
+        "route-kind",
+        ["sh", "-c", f"exit {exit_code}"],
+        tmp_path,
+        {},
+        admitted_capture,
+        tmp_path,
+        ledger,
+    )
+    assert result["status"] == expected
+    assert result.get("traceable_first_capture", False) is traceable
+    assert ("route-kind" in ledger["observations"]) is traceable
+    gate.finish(ledger)
+    assert ledger["admission"] == "not_ready"
+
+
+def test_trace_continues_after_failed_interaction_only_if_first_capture_bound(
+    tmp_path, monkeypatch
+):
+    gate = module()
+    ledger = gate.new_ledger()
+    called = []
+
+    def fake_execute(name, command, cwd, env, validate, path, journal, *args):
+        called.append(name)
+        journal["execution"][name]["status"] = "failed"
+        if name == "route":
+            journal["execution"][name]["traceable_first_capture"] = True
+            journal["observations"][name] = {
+                "run_id": "r",
+                "chapter_hash": "same",
+                "interaction": {"status": "failed"},
+            }
+
+    monkeypatch.setitem(gate.run_author_arms.__globals__, "execute", fake_execute)
+    gate.run_author_arms(tmp_path, tmp_path, {}, ledger)
+    assert "trace" in called
+    assert all(name not in called for name in ("trace-partial", "trace-kind", "trace-judgment"))
+    assert ledger["execution"]["route"]["status"] == "failed"
+    assert ledger["admission"] == "not_ready"
+
+
+def test_failed_later_action_nonzero_keeps_only_independently_sealed_first_report(tmp_path):
+    gate = module()
+    out = tmp_path / "route"
+    _, _, final = make_route_fixture(gate, out)
+    # Non-formal unit control: it simulates outcome markers only and does not
+    # claim browser activity. The first report must remain byte-bound.
+    first_control = "fail-after-feedback"
+    binding = gate.read(out, "first-binding.json")
+    binding["interaction_control"] = first_control
+    gate.save(out / "first-binding.json", binding)
+    first = gate.read(out, "first-summary.json")
+    first["D"]["interaction_control"] = first_control
+    gate.save(out / "first-summary.json", first)
+    seal_fixture(gate, out)
+    final["D"].update(
+        interaction_status="failed",
+        interaction_stage="challenge_readback",
+        interaction_control=first_control,
+    )
+    gate.save(out / "route-summary.json", final)
+    action = gate.read(out, "interaction.json")
+    action.update(
+        status="failed",
+        stage="challenge_readback",
+        feedback_http=200,
+        challenge_run="different-child",
+        reason="later measurement error",
+    )
+    gate.save(out / "interaction.json", action)
+    before = gate.sha(out / "first-seal.json")
+    ledger = gate.new_ledger()
+    step = gate.execute(
+        "route",
+        ["sh", "-c", "exit 1"],
+        tmp_path,
+        {},
+        gate.route_data,
+        out,
+        ledger,
+        "complete",
+        None,
+        first_control,
+    )
+    assert step["status"] == "failed" and step["traceable_first_capture"]
+    assert gate.sha(out / "first-seal.json") == before
+    observation = ledger["observations"]["route"]
+    assert observation["interaction"]["status"] == "failed"
+    assert observation["interaction"]["feedback_http"] == 200
+    assert observation["interaction"]["stage"] == "challenge_readback"
+    assert gate.new_ledger()["formal_quality"]["status"] == "blocked"
+    with pytest.raises(ValueError, match="first seal identity"):
+        gate.route_data(out, "complete")
+    # A final failure marker cannot rescue a missing independent original.
+    (out / "first-binding.json").unlink()
+    rejected = gate.new_ledger()
+    step = gate.execute(
+        "route",
+        ["sh", "-c", "exit 1"],
+        tmp_path,
+        {},
+        gate.route_data,
+        out,
+        rejected,
+        "complete",
+        None,
+        first_control,
+    )
+    assert step["status"] == "failed" and not step.get("traceable_first_capture")
+    assert "route" not in rejected["observations"]

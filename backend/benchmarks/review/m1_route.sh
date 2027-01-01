@@ -2,14 +2,17 @@
 # The public author route, with a fresh local PG and an in-process offline provider.
 set -euo pipefail
 umask 077
-usage() { echo "usage: m1_route.sh NEW_PRIVATE_OUTPUT_DIR [--omit-inspections | --browser-fault reverse-kind|reverse-judgment]" >&2; exit 2; }
-unset SNOW_M1_OMIT_INSPECTIONS SNOW_M1_BROWSER_FAULT
+usage() { echo "usage: m1_route.sh NEW_PRIVATE_OUTPUT_DIR [--omit-inspections | --browser-fault reverse-kind|reverse-judgment | --interaction-control fail-after-feedback]" >&2; exit 2; }
+unset SNOW_M1_OMIT_INSPECTIONS SNOW_M1_BROWSER_FAULT SNOW_M1_INTERACTION_CONTROL
 [[ $# -ge 1 ]] || usage
 case "$#" in
   1) ;;
   2) [[ "$2" = "--omit-inspections" ]] || usage; export SNOW_M1_OMIT_INSPECTIONS=1 ;;
-  3) [[ "$2" = "--browser-fault" ]] || usage
-     case "$3" in reverse-kind|reverse-judgment) export SNOW_M1_BROWSER_FAULT="$3" ;; *) usage ;; esac ;;
+  3) case "$2:$3" in
+       --browser-fault:reverse-kind|--browser-fault:reverse-judgment) export SNOW_M1_BROWSER_FAULT="$3" ;;
+       --interaction-control:fail-after-feedback) export SNOW_M1_INTERACTION_CONTROL="$3" ;;
+       *) usage ;;
+     esac ;;
   *) usage ;;
 esac
 root=$(cd "$(dirname "$0")/../../.." && pwd -P)

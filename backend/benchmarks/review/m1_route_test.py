@@ -26,6 +26,14 @@ from benchmarks.review.trace import audit_front, blind_reads, exchanges
 HERE = Path(__file__).parent
 ROOT = HERE.parents[2]
 ROUTES = ["literary", "commercial", "free"]
+FIRST_ARTIFACTS = (
+    "capture.json",
+    "api-first.json",
+    "viewport.json",
+    "first-screen.png",
+    "first-binding.json",
+    "first-summary.json",
+)
 
 
 def save(where, value):
@@ -266,98 +274,14 @@ def observe_view(report, screen):
     return rows
 
 
-async def test_m1_public_author_route(tmp_path, monkeypatch):
-    check_isolation()
-    out = Path(os.environ["SNOW_M1_ROUTE_OUT"])
-    assert not any(out.iterdir()) and not out.resolve().is_relative_to(ROOT.resolve())
-    site = configure_site(tmp_path)
-    control = (
-        blind.read(tmp_path / "browser-control.json")
-        if (tmp_path / "browser-control.json").is_file()
-        else None
-    )
-    if control:
-        save(out / "browser-control.json", control)
-    wire = []
-    offline_gateway(monkeypatch, wire)
-    permit = tmp_path / "permit"
-    monkeypatch.setenv("SNOW_MODEL_POLICY_FILE", str(permit))
-    from app.main import app
-
-    plan = SimpleNamespace(
-        model="deepseek-flash",
-        goal=GOALS[0],
-        visible=[BAR, SOUND],
-        edition_sha256=digest([BAR, SOUND]),
-        thinking=True,
-        max_tokens=200000,
-        input_cny_per_million="1",
-        output_cny_per_million="4",
-    )
-    a = direct(plan, {"plan": digest(["single-build-offline", plan.goal, plan.visible])})
-    # Direct fixture's synthetic cost/timing counters are not actual provider billing.
-    save(out / "direct.json", a)
-    save(tmp_path / "source.json", {"visible": plan.visible, "goal": plan.goal})
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.listen()
-    server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
-    serving = asyncio.create_task(server.serve(sockets=[sock]))
-    jobs = asyncio.create_task(pump())
-    browser = None
-    try:
-        for _ in range(200):
-            if server.started:
-                break
-            if serving.done():
-                await serving
-            await asyncio.sleep(0.05)
-        assert server.started
-        # Node receives no connection strings, secret paths, session tokens or model config.
-        node_env = {
-            k: os.environ[k]
-            for k in ("HOME", "PATH", "TMPDIR", "LANG", "PW_CHANNEL", "PLAYWRIGHT_BROWSERS_PATH")
-            if k in os.environ
-        }
-        node_env["SNOW_API_ORIGIN"] = f"http://127.0.0.1:{port}"
-        browser = await asyncio.create_subprocess_exec(
-            "node",
-            str(HERE / "m1_route_browser.cjs"),
-            str(site),
-            str(tmp_path),
-            str(out),
-            env=node_env,
-        )
-        async with asyncio.timeout(180):
-            while browser.returncode is None:
-                if jobs.done():
-                    await jobs
-                if (tmp_path / "identity.json").exists() and not permit.exists():
-                    ident = json.loads((tmp_path / "identity.json").read_text())
-                    save(tmp_path / "permit.tmp", {"permits": [synthetic_permit(ident)]})
-                    (tmp_path / "permit.tmp").rename(permit)
-                await asyncio.sleep(0.1)
-        assert browser.returncode == 0, "Author route stopped; retained partial observations"
-    finally:
-        if browser and browser.returncode is None:
-            browser.terminate()
-            await browser.wait()
-        jobs.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await jobs
-        server.should_exit = True
-        await serving
-        sock.close()
-        # Persist only model payload and visible answers, never HTTP headers or hidden reasoning.
-        save(out / "wire.json", wire)
-
+def seal_first(out, wire, plan, control):
+    """Check the first browser/API/receipt binding before allowing any follow-up."""
     api = blind.read(out / "api-first.json")
     report, trace, chapter = api["report"], api["trace"], api["chapter"]
     ids = {c["provider_id"] for c in trace["calls"]}
     first = [w for w in wire if w["reply"]["id"] in ids]
+    assert len(first) == len(wire), "A later call started before the first seal"
     capture = {**api, "wire": first}
-    save(out / "capture.json", capture)
     seen = exchanges(report, trace, first)
     hashes = blind_reads(chapter, report, trace, first, [], ROUTES)
     count = audit_front(
@@ -394,12 +318,109 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
     assert screen["scroll_y"] == screen["panel_scroll"] == 0
     observations = observe_view(report, screen)
     assert screen.get("browser_fault") == (control and control["fault"])
-    check = blind.read(out / "interaction.json")
-    assert check["original_reads_equal"]
-    if check["status"] == "complete":
+    binding = blind.read(out / "first-binding.json")
+    assert binding == {
+        "run_id": report["run_id"],
+        "report_revision": 1,
+        "chapter_id": chapter["id"],
+        "chapter_version": chapter["version"],
+        "save_http": 200,
+        "original_reads_equal": True,
+        "interaction_control": os.environ.get("SNOW_M1_INTERACTION_CONTROL"),
+    }
+    with (out / "first-screen.png").open("rb") as png:
+        assert png.read(8) == b"\x89PNG\r\n\x1a\n"
+    assert (out / "first-screen.png").stat().st_size > 64
+    # Only a checked, independently readable first report can authorize the
+    # later browser action. Never overwrite this original capture.
+    save(out / "capture.json", capture)
+    summary = {
+        "scope": "one build, public synthetic two-paragraph chapter, no human/paid model",
+        "chapter_hash": plan.edition_sha256,
+        "A": "independent fixed direct-read fixture",
+        "B": {
+            "report_id": report["run_id"],
+            "receipt_count": len(seen),
+            "published": count,
+            "read_receipt_hashes": hashes,
+            "status": report["status"],
+        },
+        "C": {
+            "status": "not_applicable",
+            "reason": "one chapter only; all supplied core/sources/carry match target; no expanded source",
+        },
+        "D": {
+            "source": "B; same report and revision before challenge",
+            "new_model_calls": 0,
+            "browser_fault": control and control["fault"],
+            "observations": observations,
+            "interaction_status": "pending",
+            "interaction_control": binding["interaction_control"],
+            "evidence": ["viewport.json", "first-screen.png", "first-binding.json"],
+        },
+        "paid_model_calls": 0,
+        "actual_provider_revision": None,
+        "paid_cny": 0,
+        "author": "Playwright automation; not human evaluation",
+        "product_replay": "not_applicable: partial input"
+        if partial
+        else "existing blind.product_text (including verify_product) passed",
+    }
+    save(out / "first-summary.json", summary)
+    save(
+        out / "first-seal.json",
+        {
+            **binding,
+            "artifacts": {
+                name: sha256((out / name).read_bytes()).hexdigest() for name in FIRST_ARTIFACTS
+            },
+        },
+    )
+    return summary
+
+
+def finalize_interaction(out, summary, browser_rc):
+    """Keep first-stage evidence even when a later browser operation fails."""
+    binding = blind.read(out / "first-binding.json")
+    seal = blind.read(out / "first-seal.json")
+    assert all(seal[k] == v for k, v in binding.items())
+    assert set(seal["artifacts"]) == set(FIRST_ARTIFACTS)
+    assert all(
+        sha256((out / name).read_bytes()).hexdigest() == value
+        for name, value in seal["artifacts"].items()
+    )
+    assert summary == blind.read(out / "first-summary.json")
+    path = out / "interaction.json"
+    if not path.exists():
+        assert browser_rc != 0, "Browser returned success without an interaction record"
+        save(
+            path,
+            {
+                "status": "failed",
+                "stage": "after_first_seal",
+                "reason": "Browser exited without recording the later interaction",
+                "first_run": binding["run_id"],
+                "source_run_revision": 1,
+                "save_http": 200,
+                "saved_version": binding["chapter_version"],
+                "original_reads_equal": True,
+            },
+        )
+    check = blind.read(path)
+    assert (
+        check["original_reads_equal"] is True
+        and check["first_run"] == binding["run_id"]
+        and check["source_run_revision"] == 1
+        and check["saved_version"] == binding["chapter_version"]
+        and check["save_http"] == 200
+    )
+    status = check["status"]
+    if status == "complete":
+        assert browser_rc == 0 and check["stage"] == "completed"
         assert check["verdict"]["target_id"] == check["clicked_id"]
+        assert check["original_front_and_scores_intact"] and check["history_count"] == 2
         if not check.get("marked_matches_quote"):
-            observations.append(
+            summary["D"]["observations"].append(
                 {
                     "id": check["clicked_id"],
                     "field": "source_mark",
@@ -408,40 +429,115 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
                     "status": "mismatch",
                 }
             )
-        assert check["original_front_and_scores_intact"]
     else:
-        assert check["status"] == "unavailable" and check["reason"]
+        assert status in ("unavailable", "failed") and check["reason"] and check["stage"]
+        assert (browser_rc == 0) == (status == "unavailable")
+    summary["D"]["interaction_status"] = status
+    summary["D"]["interaction_stage"] = check["stage"]
+    summary["D"]["evidence"].append("interaction.json")
+    save(out / "route-summary.json", summary)
+    return status
+
+
+async def test_m1_public_author_route(tmp_path, monkeypatch):
+    check_isolation()
+    out = Path(os.environ["SNOW_M1_ROUTE_OUT"])
+    assert not any(out.iterdir()) and not out.resolve().is_relative_to(ROOT.resolve())
+    site = configure_site(tmp_path)
+    control = (
+        blind.read(tmp_path / "browser-control.json")
+        if (tmp_path / "browser-control.json").is_file()
+        else None
+    )
+    if control:
+        save(out / "browser-control.json", control)
+    wire = []
+    offline_gateway(monkeypatch, wire)
+    permit = tmp_path / "permit"
+    monkeypatch.setenv("SNOW_MODEL_POLICY_FILE", str(permit))
+    from app.main import app
+
+    plan = SimpleNamespace(
+        model="deepseek-flash",
+        goal=GOALS[0],
+        visible=[BAR, SOUND],
+        edition_sha256=digest([BAR, SOUND]),
+        thinking=True,
+        max_tokens=200000,
+        input_cny_per_million="1",
+        output_cny_per_million="4",
+    )
+    a = direct(plan, {"plan": digest(["single-build-offline", plan.goal, plan.visible])})
+    # Direct fixture's synthetic cost/timing counters are not actual provider billing.
+    save(out / "direct.json", a)
     save(
-        out / "route-summary.json",
+        tmp_path / "source.json",
         {
-            "scope": "one build, public synthetic two-paragraph chapter, no human/paid model",
-            "chapter_hash": plan.edition_sha256,
-            "A": "independent fixed direct-read fixture",
-            "B": {
-                "report_id": report["run_id"],
-                "receipt_count": len(seen),
-                "published": count,
-                "read_receipt_hashes": hashes,
-                "status": report["status"],
-            },
-            "C": {
-                "status": "not_applicable",
-                "reason": "one chapter only; all supplied core/sources/carry match target; no expanded source",
-            },
-            "D": {
-                "source": "B; same report and revision before challenge",
-                "new_model_calls": 0,
-                "browser_fault": control and control["fault"],
-                "observations": observations,
-                "interaction_status": check["status"],
-                "evidence": ["viewport.json", "first-screen.png", "interaction.json"],
-            },
-            "paid_model_calls": 0,
-            "actual_provider_revision": None,
-            "paid_cny": 0,
-            "author": "Playwright automation; not human evaluation",
-            "product_replay": "not_applicable: partial input"
-            if partial
-            else "existing blind.product_text (including verify_product) passed",
+            "visible": plan.visible,
+            "goal": plan.goal,
+            "interaction_control": os.environ.get("SNOW_M1_INTERACTION_CONTROL"),
         },
     )
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.listen()
+    server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
+    jobs = asyncio.create_task(pump())
+    browser = None
+    summary = None
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            if serving.done():
+                await serving
+            await asyncio.sleep(0.05)
+        assert server.started
+        # Node receives no connection strings, secret paths, session tokens or model config.
+        node_env = {
+            k: os.environ[k]
+            for k in ("HOME", "PATH", "TMPDIR", "LANG", "PW_CHANNEL", "PLAYWRIGHT_BROWSERS_PATH")
+            if k in os.environ
+        }
+        node_env["SNOW_API_ORIGIN"] = f"http://127.0.0.1:{port}"
+        browser = await asyncio.create_subprocess_exec(
+            "node",
+            str(HERE / "m1_route_browser.cjs"),
+            str(site),
+            str(tmp_path),
+            str(out),
+            env=node_env,
+        )
+        async with asyncio.timeout(180):
+            while browser.returncode is None:
+                if jobs.done():
+                    await jobs
+                if (tmp_path / "identity.json").exists() and not permit.exists():
+                    ident = json.loads((tmp_path / "identity.json").read_text())
+                    save(tmp_path / "permit.tmp", {"permits": [synthetic_permit(ident)]})
+                    (tmp_path / "permit.tmp").rename(permit)
+                if summary is None and (tmp_path / "first-ready").exists():
+                    summary = seal_first(out, wire, plan, control)
+                    save(tmp_path / "first-ack.tmp", {"run_id": summary["B"]["report_id"]})
+                    (tmp_path / "first-ack.tmp").rename(tmp_path / "first-ack.json")
+                await asyncio.sleep(0.1)
+    finally:
+        if browser and browser.returncode is None:
+            browser.terminate()
+            await browser.wait()
+        jobs.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await jobs
+        server.should_exit = True
+        await serving
+        sock.close()
+        # Persist only model payload and visible answers, never HTTP headers or hidden reasoning.
+        save(out / "wire.json", wire)
+        if summary is not None:
+            assert browser is not None and browser.returncode is not None
+            finalize_interaction(out, summary, browser.returncode)
+
+    assert summary is not None, "No first report passed the seal"
+    assert browser.returncode == 0, "Author route stopped after first seal; see interaction.json"

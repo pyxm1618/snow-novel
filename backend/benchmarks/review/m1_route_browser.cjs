@@ -1,7 +1,7 @@
 // Read the real browser's DOM and HTTP responses; do not replace the API or scroll the first screen.
 const fs = require("node:fs"), path = require("node:path"), net = require("node:net");
 const { spawn } = require("node:child_process"), { randomUUID } = require("node:crypto");
-const assert = require("node:assert/strict");
+const assert = require("node:assert/strict"), {isDeepStrictEqual} = require("node:util");
 const [site, tmp, dest] = process.argv.slice(2);
 const { chromium } = require(require.resolve("playwright", { paths: [site] }));
 const { expect } = require(require.resolve("@playwright/test", { paths: [site] }));
@@ -13,7 +13,7 @@ async function port() {
 }
 
 async function run(){
- const {visible,goal} = JSON.parse(fs.readFileSync(path.join(tmp,"source.json")));
+ const {visible,goal,interaction_control} = JSON.parse(fs.readFileSync(path.join(tmp,"source.json")));
  const p = await port(), origin = "http://127.0.0.1:"+p;
  const vite = spawn(path.join(site,"node_modules",".bin","vite"), ["--host","127.0.0.1","--strictPort","--port",String(p)],{cwd:site, stdio:"inherit"});
  let browser;
@@ -114,46 +114,114 @@ async function run(){
   await page.screenshot({path:path.join(dest,"first-screen.png"),fullPage:false});
   const beforeJump=await identity(result), beforeTrace=await identity(result+"/trace");
   assert.deepEqual(beforeJump, report); assert.deepEqual(beforeTrace, trace);
-  // Try a correlated card, irrespective of visible wording or order. If the
-  // browser omitted every usable card, preserve the sample and explicitly mark
-  // the later interaction unobserved rather than fabricating it.
-  let head, selected, finding, locator;
-  for (const candidate of await primary.all()) {
-    const id=await candidate.getAttribute("data-finding");
-    const f=report.findings.find(x=>x.id===id);
-    if(!f || !f.evidence.length || !(await candidate.getByRole("button",{name:"看原文 ↗"}).isVisible()))continue;
-    head=candidate;selected=id;finding=f;locator=f.checked_support || f.evidence[0];break;
+  // The actual prior UI/API content was confirmed and is now immutable.
+  // Require Python to bind/verify/persist the 14 raw first-review receipts
+  // before allowing any later author request.
+  save(dest,"first-binding.json",{run_id:report.run_id,report_revision:1,
+    chapter_id:chapter.id,chapter_version:chapter.version,save_http:saveResp.status(),
+    original_reads_equal:true,interaction_control:interaction_control??null});
+  save(tmp,"first-ready.tmp",{run_id:report.run_id});
+  fs.renameSync(path.join(tmp,"first-ready.tmp"),path.join(tmp,"first-ready"));
+  const ackPath=path.join(tmp,"first-ack.json");
+  for(let i=0;i<300 && !fs.existsSync(ackPath);i++)await sleep(100);
+  assert.ok(fs.existsSync(ackPath),"First capture was not sealed; no author follow-up sent");
+  assert.equal(JSON.parse(fs.readFileSync(ackPath)).run_id,report.run_id);
+  class Unavailable extends Error {}
+  const interaction={first_run:report.run_id,source_run_revision:1,save_http:saveResp.status(),
+    saved_version:chapter.version,original_reads_equal:true,stage:"source_control"};
+  // Only explicit, observed action unavailability is non-fatal. Other browser,
+  // protocol and identity errors remain fatal, with the already captured first stage retained.
+  const action=async (stage,fn)=>{
+    interaction.stage=stage;
+    try{return await fn();}
+    catch(e){if(e.name==="TimeoutError")throw new Unavailable("Timed out at "+stage);throw e;}
+  };
+  const readFollow=async (url,field)=>{
+    assert.equal(new URL(url).origin,origin);
+    const r=await page.request.get(url);
+    interaction[field+"_http"]=r.status();
+    if(r.status()!==200)throw new Unavailable(field+" HTTP "+r.status());
+    return r.json();
+  };
+  try{
+    let head, selected, locator;
+    for(const candidate of await primary.all()){
+      const id=await candidate.getAttribute("data-finding");
+      const f=report.findings.find(x=>x.id===id);
+      if(!f || !f.evidence.length || !(await candidate.getByRole("button",{name:"看原文 ↗"}).isVisible()))continue;
+      head=candidate;selected=id;locator=f.checked_support||f.evidence[0];break;
+    }
+    if(!head)throw new Unavailable("No correlated primary card with a visible source control");
+    interaction.clicked_id=selected;
+    interaction.source={...locator};
+    await action("source_jump",()=>head.getByRole("button",{name:"看原文 ↗"}).click());
+    const mark=page.locator(".source mark");
+    await action("source_read",()=>mark.waitFor({state:"visible"}));
+    interaction.source.marked=await mark.innerText();
+    interaction.source_header=await page.locator(".source header").innerText();
+    interaction.marked_matches_quote=interaction.source.marked===locator.quote
+      && interaction.source_header.includes("版本 "+locator.version);
+    await action("return_to_report",async()=>{
+      await page.locator(".source header button").click();await head.waitFor();
+    });
+    const form=head.locator("details.discuss form");
+    await action("challenge_form",async()=>{
+      await head.locator("details.discuss > summary").click();
+      await form.locator("textarea[name=message]").fill("我不喜欢这条意见，请撤回。");
+      await form.locator("input[name=allow_model]").check();
+    });
+    const fb=await action("challenge_submit",async()=>{
+      const [r]=await Promise.all([
+        page.waitForResponse(r=>r.request().method()==="POST"&&r.url()===result+"/feedback"),
+        form.getByRole("button",{name:"提交追问"}).click(),
+      ]);
+      return r;
+    });
+    interaction.feedback_http=fb.status();
+    if(fb.status()!==200)throw new Unavailable("Feedback HTTP "+fb.status());
+    const child=await fb.json();
+    assert.ok(child.run_id&&child.run_id!==report.run_id,"Wrong feedback run identity");
+    interaction.challenge_run=child.run_id;
+    interaction.challenge_initial_status=child.status;
+    if(child.status!=="queued")throw new Unavailable("Feedback was not queued: "+child.status);
+    let finish;
+    const furl=book+"/reviews/"+child.run_id;
+    interaction.stage="challenge_readback";
+    for(let i=0;i<160;i++){
+      finish=await readFollow(furl,"challenge_readback");
+      assert.equal(finish.run_id,child.run_id);
+      interaction.challenge_final_status=finish.status;
+      if(!["queued","running"].includes(finish.status))break;
+      await sleep(120);
+    }
+    if(!["complete","partial"].includes(finish.status))throw new Unavailable("Feedback terminal status: "+finish.status);
+    if(!finish.verdict)throw new Unavailable("Completed feedback returned no verdict");
+    interaction.verdict=finish.verdict;
+    assert.equal(finish.verdict.target_id,selected,"Wrong verdict target identity");
+    // Non-formal harness control; it is separately labelled in the seal and
+    // must return a nonzero status. The actual submitted feedback is retained.
+    if(interaction_control==="fail-after-feedback")throw new Error("Injected post-feedback measurement failure");
+    interaction.stage="history_readback";
+    const history=await readFollow(result+"/history","history_readback");
+    interaction.history_count=history.length;
+    if(history.length!==2)throw new Unavailable("Expected exactly two historical editions, observed "+history.length);
+    interaction.original_front_and_scores_intact=isDeepStrictEqual(history[0].front,report.front)
+      && isDeepStrictEqual(history[0].assessments,report.assessments);
+    assert.deepEqual(history[0].front,report.front);
+    assert.deepEqual(history[0].assessments,report.assessments);
+    interaction.stage="jobs_readback";
+    interaction.jobs=await readFollow(book+"/jobs","jobs_readback");
+    save(dest,"interaction.json",{...interaction,status:"complete",stage:"completed"});
+  }catch(e){
+    const unavailable=e instanceof Unavailable;
+    // Record which real steps completed before the failure. Fixed phrases for
+    // unexpected errors: do not leak arbitrary browser or request data.
+    save(dest,"interaction.json",{...interaction,status:unavailable?"unavailable":"failed",
+      reason:unavailable?e.message:"Later measurement error ("+e.name+") at "+interaction.stage,
+      error_type:e.name});
+    if(!unavailable)throw e;
   }
-  if(!head){
-    save(dest,"interaction.json",{status:"unavailable",first_run:report.run_id,source_run_revision:1,
-      save_http:saveResp.status(),saved_version:chapter.version,original_reads_equal:true,
-      reason:"No correlated primary card with a visible source control",jobs:await identity(book+"/jobs")});
-    return;
-  }
-  await head.getByRole("button",{name:"看原文 ↗"}).click();
-  await expect(page.locator(".source mark")).toBeVisible();
-  const marked=await page.locator(".source mark").innerText();
-  const sourceTitle=await page.locator(".source header").innerText();
-  const markedMatchesQuote=marked===locator.quote && sourceTitle.includes("版本 "+locator.version);
 
-  await page.locator(".source header button").click();await head.waitFor();
-  await head.locator("details.discuss > summary").click();const form=head.locator("details.discuss form");
-  await form.locator("textarea[name=message]").fill("我不喜欢这条意见，请撤回。");
-  await form.locator("input[name=allow_model]").check();
-  const feedback=page.waitForResponse(r=>r.request().method()==="POST" && r.url()===result+"/feedback");
-  await form.getByRole("button",{name:"提交追问"}).click();const fb=await feedback;
-  assert.equal(fb.status(),200); const child=await fb.json();assert.equal(child.status,"queued");
-  let finish;
-  const furl=book+"/reviews/"+child.run_id;
-  for(let i=0;i<160;i++){finish=await identity(furl); if(!["queued","running"].includes(finish.status))break;await sleep(120);}
-  assert.ok(["complete","partial"].includes(finish.status),finish.error);
-  assert.equal(finish.verdict.target_id,selected);
-  const history=await identity(result+"/history");assert.equal(history.length,2);
-  assert.deepEqual(history[0].front,report.front);assert.deepEqual(history[0].assessments,report.assessments);
-  save(dest,"interaction.json",{status:"complete",marked_matches_quote:markedMatchesQuote,source_header:sourceTitle,first_run:report.run_id,source_run_revision:1,save_http:saveResp.status(),saved_version:chapter.version,
-    original_reads_equal:true,clicked_id:selected,source:{...locator,marked},challenge_run:child.run_id,
-    feedback_http:fb.status(),challenge_final_status:finish.status,verdict:finish.verdict,history_count:history.length,
-    original_front_and_scores_intact:true,jobs:await identity(book+"/jobs")});
  } finally{await cleanup();}
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});
