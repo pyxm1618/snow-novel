@@ -160,6 +160,41 @@ def citation_parts(text):
     }
 
 
+def observed_check_variant(before, after):
+    """Recognize only the two bounded response deltas, independent of an arm flag."""
+    if not (
+        isinstance(before, dict)
+        and isinstance(after, dict)
+        and set(before) == set(after)
+        and isinstance(before.get("checks"), list)
+        and isinstance(after.get("checks"), list)
+        and len(before["checks"]) == len(after["checks"]) == 1
+        and {k: v for k, v in before.items() if k != "checks"}
+        == {k: v for k, v in after.items() if k != "checks"}
+    ):
+        return None
+    old, new = before["checks"][0], after["checks"][0]
+    if not (
+        isinstance(old, dict)
+        and isinstance(new, dict)
+        and set(old) == set(new)
+        and isinstance(old.get("id"), str)
+        and old["id"].startswith("literary.")
+        and old.get("support") is True
+        and new.get("support") is False
+        and old.get("verdict") == "supported"
+        and isinstance(new.get("reason"), str)
+        and new["reason"].strip()
+    ):
+        return None
+    changed = {k for k in old if old[k] != new[k]}
+    if changed == {"support", "reason"} and new["verdict"] == "supported":
+        return "support-only"
+    if changed == {"support", "reason", "verdict"} and new["verdict"] == "pending":
+        return "pending-verdict"
+    return None
+
+
 def control_observation(capture, rows):
     """Fixed-fixture observation, not a literary judgment. Do not guess missing stages."""
     rep, tr = capture["report"], capture["trace"]
@@ -221,78 +256,121 @@ def control_observation(capture, rows):
             "input_hash": call["input_hash"],
             "answer_hash": call["answer_hash"],
         }
-        target = arm and call["stage"] == "check" and call["route"] == "literary"
-        if target:
-            try:
-                changed_expected = check_control(normal, arm)
-            except AssertionError, KeyError, ValueError:
+        target = call["stage"] == "check" and call["route"] == "literary"
+        if target and (answer != normal or arm):
+            variant = observed_check_variant(normal, answer) if schema == "Checks" else None
+            if variant is None:
                 return result
+            if arm:
+                try:
+                    changed_expected = check_control(normal, arm)
+                except AssertionError, KeyError, ValueError:
+                    return result
+                if (
+                    variant != arm
+                    or control.get("provider_id") != w["reply"]["id"]
+                    or control.get("request_sha256") != digest(w["request"].encode())
+                    or control.get("before") != normal
+                    or control.get("after") != answer
+                    or answer != changed_expected
+                ):
+                    return result
+            # A changed response alone is not a candidate-linked diagnosis.
+            # The actual checked seal and the actual candidate row must both
+            # bind that response to the original literary candidate.
+            row = answer["checks"][0]
+            seals = [
+                x for x in tr["seals"] if x.get("receipt") == call["id"] and x["stage"] == "checked"
+            ]
             if (
-                schema != "Checks"
-                or control.get("provider_id") != w["reply"]["id"]
-                or control.get("request_sha256") != digest(w["request"].encode())
-                or control.get("before") != normal
-                or control.get("after") != answer
-                or answer != changed_expected
-                or answer["checks"][0]["id"] != literary["candidate"]["id"]
-                or not literary["checks"]
+                row["id"] != literary["candidate"]["id"]
+                or len(seals) != 1
+                or len(seals[0]["checks"]) != 1
+                or any(seals[0]["checks"][0].get(k) != v for k, v in row.items())
+                or len(literary["checks"]) != 1
                 or literary["checks"][0]["receipt"] != call["id"]
+                or any(
+                    literary["checks"][0].get(k) != row[k]
+                    for k in ("id", "support", "verdict", "reason")
+                )
             ):
                 return result
-            live.append(info)
+            changed_fields = sorted(
+                k for k in normal["checks"][0] if normal["checks"][0][k] != row[k]
+            )
+            live.append(
+                {
+                    **info,
+                    "variant": variant,
+                    "changed_fields": changed_fields,
+                    "provider_id": w["reply"]["id"],
+                    "baseline_check_sha256": digest(normal),
+                    "observed_check_sha256": digest(answer),
+                    "checked_candidate": row["id"],
+                    "baseline_check": normal["checks"][0],
+                    "observed_check": row,
+                }
+            )
         else:
-            # The control changed only one response. Later product requests
-            # may differ because the verified candidate set changed.
+            # Recompute every non-target actual response against its own
+            # actual request (later requests may change because a card was held).
             if answer != normal:
                 return result
             unchanged.append(info)
             if call["stage"] in ("read", "draft"):
                 prior.append(info)
-    if not arm:
+    if not live and not arm:
         result["experiment"] = "met" if preserved else "not_met"
         return result
     if (
         len(prior) != 6
+        or {(x["route"], x["stage"]) for x in prior}
+        != {
+            (lane, stage)
+            for lane in ("literary", "commercial", "free")
+            for stage in ("read", "draft")
+        }
         or len(live) != 1
         or len(unchanged) + 1 != len(capture["wire"])
         or any(x["position"] >= live[0]["position"] for x in prior if x["route"] == "literary")
         or literary["candidate"].get("judgment") != "保留抽回半寸的动作"
         or [q.get("quote") for q in literary["candidate"]["evidence"]] != [BAR]
+        or not all(q.get("verified_chapter_location") for q in literary["candidate"]["evidence"])
     ):
         return result
-    # We have established the controlled first changed response, rather than
-    # guessing a model's intentions or deriving 'check' from the arm label alone.
-    result["first_observed_difference"] = "check"
-    result["proof"] = {
-        "read_draft_same_fixture_receipts": prior,
-        "other_responses_same_fixture_given_actual_inputs": unchanged,
-        "changed_check_receipt": live[0]["receipt"],
-        "changed_fields": sorted(
-            k
-            for k, v in control["before"]["checks"][0].items()
-            if control["after"]["checks"][0][k] != v
-        ),
-    }
     a = actual["literary"]
     c = actual["commercial"]
     lit_grades = [g for g in rep["assessments"] if g["route"] == "literary"]
-    result["experiment"] = (
-        "met"
-        if (
-            a["status"] == "pending"
-            and a["where"] == "detail"
-            and a["finding_status"] == "pending"
-            and a["first_position"] is None
-            and a["scores"] == [None, None]
-            and {g["dimension"] for g in lit_grades} == {"文学完成度", "作者意图达成"}
-            and all(not g["finding_ids"] for g in lit_grades)
-            and all(c[k] == v for k, v in expected["commercial"].items())
-            and c["first_position"] == 1
-            and c["finding_status"] == "verified"
-            and rep["status"] == "partial"
-            and len(rep["gaps"]) == 4
-            and len(capture["wire"]) == 13
-        )
-        else "not_met"
+    established_outcome = (
+        a["status"] == "pending"
+        and a["where"] == "detail"
+        and a["finding_status"] == "pending"
+        and a["first_position"] is None
+        and a["scores"] == [None, None]
+        and {g["dimension"] for g in lit_grades} == {"文学完成度", "作者意图达成"}
+        and all(not g["finding_ids"] for g in lit_grades)
+        and all(c[k] == v for k, v in expected["commercial"].items())
+        and c["first_position"] == 1
+        and c["finding_status"] == "verified"
+        and rep["status"] == "partial"
+        and len(rep["gaps"]) == 4
+        and len(capture["wire"]) == 13
     )
+    if not arm and not established_outcome:
+        # A response variation without its expected bound disposition is not
+        # sufficient for this narrow unannounced-fault localization.
+        return result
+    result["first_observed_difference"] = "check"
+    result["proof"] = {
+        "source": "declared_fixture_control" if arm else "unannounced_fixture_deviation",
+        "read_draft_same_fixture_receipts": prior,
+        "other_responses_same_fixture_given_actual_inputs": unchanged,
+        "changed_check_receipt": live[0]["receipt"],
+        "changed_fields": live[0]["changed_fields"],
+        "actual_change": live[0],
+        "bound_outcome_established": established_outcome,
+    }
+    # Observing an undeclared defect does not satisfy the normal keep
+    # expectation and is never admitted as one of the named experiments.
+    result["experiment"] = "met" if arm and established_outcome else "not_met"
     return result

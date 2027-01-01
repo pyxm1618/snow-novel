@@ -514,6 +514,16 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         and product["experiment"] in ("met", "not_met", "unknown"),
         "unclassified product observation",
     )
+    proof = product.get("proof") or {}
+    if proof.get("source") == "unannounced_fixture_deviation":
+        check(
+            check_arm is None
+            and product["arm"] is None
+            and product["experiment"] == "not_met"
+            and product["first_observed_difference"] == "check"
+            and proof["bound_outcome_established"] is True,
+            "undeclared response deviation cannot be admitted as normal or as a named control",
+        )
     admitted = os.path.lexists(out / "anonymous-single.json")
     if admitted:
         sample = read(out, "anonymous-single.json")
@@ -746,6 +756,25 @@ def trace_data(out, route, fault=None, interaction_control=None):
                 "actual": product["actual"],
                 "proof": product["proof"],
             }
+    elif (
+        fault is None
+        and (product.get("proof") or {}).get("source")
+        == "unannounced_fixture_deviation"
+    ):
+        proof = product["proof"]
+        check(
+            product["arm"] is None
+            and product["experiment"] == "not_met"
+            and product["first_observed_difference"] == "check"
+            and proof["bound_outcome_established"] is True,
+            "undeclared response deviation cannot be a named control pass",
+        )
+        fault_proof = {
+            "first_difference": "check",
+            "observation_only": True,
+            "actual": product["actual"],
+            "proof": proof,
+        }
     elif fault in ("reverse-version", "reverse-chapter"):
         expected = "quote_version" if fault == "reverse-version" else "quote_chapter"
         matches = [

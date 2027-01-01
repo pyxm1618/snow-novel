@@ -142,3 +142,212 @@ def test_first_seal_rejects_wrong_manuscript_receipts_or_identity_before_product
     wrong["catalog"]["chapters"][0]["version"] = 3
     with pytest.raises(ValueError, match="catalog/version"):
         validate_first_evidence(wrong)
+
+
+def ab_projection(monkeypatch, variant="support-only"):
+    """Pure localization projection; not actual raw/provider receipt evidence."""
+    from benchmarks.review import m1_ab as ab
+    from benchmarks.review.stimuli import BAR, SOUND
+
+    old = {
+        "checks": [
+            {
+                "id": "literary.one",
+                "support": True,
+                "verdict": "supported",
+                "reason": "base",
+                "safe": True,
+            }
+        ]
+    }
+    changed = ab.check_control(old, variant)
+    changed_row = changed["checks"][0]
+    steps = [
+        ("literary", "read"),
+        ("commercial", "read"),
+        ("free", "read"),
+        ("literary", "probe"),
+        ("literary", "draft"),
+        ("literary", "check"),
+        ("commercial", "probe"),
+        ("commercial", "draft"),
+        ("commercial", "check"),
+        ("commercial", "score"),
+        ("free", "probe"),
+        ("free", "draft"),
+        ("joint", "priority"),
+    ]
+    calls = []
+    wire = []
+    baselines = {}
+    for i, (lane, stage) in enumerate(steps):
+        receipt = f"call-{i}"
+        provider = f"provider-{i}"
+        actual = changed if i == 5 else {"answer": i}
+        baseline = old if i == 5 else actual
+        baselines[i] = baseline
+        calls.append(
+            {
+                "route": lane,
+                "stage": stage,
+                "id": receipt,
+                "provider_id": provider,
+                "input_hash": f"input-{i}",
+                "answer_hash": f"answer-{i}",
+            }
+        )
+        wire.append({"request": str(i), "reply": {"id": provider}, "unit": actual})
+    monkeypatch.setattr(
+        ab,
+        "unpack",
+        lambda w: (
+            "Checks" if w["request"] == "5" else "unit",
+            {"index": int(w["request"])},
+            "",
+            w["unit"],
+        ),
+    )
+    monkeypatch.setattr(
+        ab, "fixture_answer", lambda schema, inputs, system, omit=False: baselines[inputs["index"]]
+    )
+    rows = [
+        {
+            "candidate": {
+                "route": "literary",
+                "id": "literary.one",
+                "judgment": "保留抽回半寸的动作",
+                "evidence": [{"quote": BAR, "verified_chapter_location": {"id": "p"}}],
+            },
+            "disposition": {"status": "pending", "where": "detail"},
+            "api_first_position": None,
+            "published_finding": {"status": "pending"},
+            "checks": [{"receipt": "call-5", **changed_row}],
+        },
+        {
+            "candidate": {"route": "commercial", "id": "commercial.one"},
+            "disposition": {"status": "kept", "where": "first"},
+            "api_first_position": 1,
+            "published_finding": {"status": "verified"},
+        },
+    ]
+    grades = [
+        {"route": "literary", "dimension": d, "score": None, "finding_ids": []}
+        for d in ("文学完成度", "作者意图达成")
+    ]
+    grades.append(
+        {
+            "route": "commercial",
+            "dimension": "连载吸引力",
+            "score": 7,
+            "finding_ids": ["commercial.one"],
+        }
+    )
+    capture = {
+        "chapter": {"paragraphs": [{"text": BAR}, {"text": SOUND}]},
+        "report": {"assessments": grades, "status": "partial", "gaps": [1, 2, 3, 4]},
+        "trace": {
+            "calls": calls,
+            "seals": [
+                {"receipt": "call-5", "stage": "checked", "checks": [{**changed_row, "joins": []}]}
+            ],
+        },
+        "wire": wire,
+        "check_control": None,
+    }
+    return capture, rows, old, changed
+
+
+@pytest.mark.parametrize(
+    "variant,fields",
+    [
+        ("support-only", ["reason", "support"]),
+        ("pending-verdict", ["reason", "support", "verdict"]),
+    ],
+)
+def test_undeclared_bound_check_deviation_is_localized_but_not_a_pass(monkeypatch, variant, fields):
+    from benchmarks.review.m1_ab import control_observation
+
+    c, rows, _, _ = ab_projection(monkeypatch, variant)
+    observed = control_observation(c, rows)
+    assert observed["arm"] is None and observed["experiment"] == "not_met"
+    assert observed["first_observed_difference"] == "check"
+    proof = observed["proof"]
+    assert proof["source"] == "unannounced_fixture_deviation" and proof["bound_outcome_established"]
+    assert proof["changed_fields"] == fields
+    assert (
+        proof["changed_check_receipt"] == "call-5"
+        and len(proof["other_responses_same_fixture_given_actual_inputs"]) == 12
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "prior-response",
+        "second-response",
+        "other-check-field",
+        "wrong-seal",
+        "wrong-candidate",
+        "wrong-outcome",
+        "unbound-source",
+    ],
+)
+def test_undeclared_partial_proof_does_not_guess_check(monkeypatch, fault):
+    from benchmarks.review.m1_ab import control_observation
+
+    c, rows, _, _ = ab_projection(monkeypatch)
+    if fault == "prior-response":
+        c["wire"][0]["unit"] = {"different": True}
+    elif fault == "second-response":
+        c["wire"][9]["unit"] = {"different": True}
+    elif fault == "other-check-field":
+        c["wire"][5]["unit"] = deepcopy(c["wire"][5]["unit"])
+        c["wire"][5]["unit"]["checks"][0]["safe"] = False
+    elif fault == "wrong-seal":
+        c["trace"]["seals"][0]["checks"][0]["support"] = True
+    elif fault == "wrong-candidate":
+        rows[0]["candidate"]["id"] = "literary.other"
+    elif fault == "wrong-outcome":
+        c["report"]["assessments"][0]["score"] = 7
+    else:
+        rows[0]["candidate"]["evidence"][0]["verified_chapter_location"] = None
+    got = control_observation(c, rows)
+    assert (
+        got["first_observed_difference"] is None
+        and got["proof"] is None
+        and got["experiment"] == "unknown"
+    )
+
+
+def test_named_control_still_needs_exact_declared_response_and_binding(monkeypatch):
+    from app.editorial.policy import digest
+    from benchmarks.review.m1_ab import control_observation
+
+    c, rows, old, changed = ab_projection(monkeypatch)
+    c["check_control"] = {
+        "arm": "support-only",
+        "provider_id": "provider-5",
+        "request_sha256": digest(b"5"),
+        "before": old,
+        "after": changed,
+    }
+    result = control_observation(c, rows)
+    assert result["proof"]["source"] == "declared_fixture_control" and result["experiment"] == "met"
+    c["check_control"]["request_sha256"] = "incorrect"
+    assert control_observation(c, rows)["proof"] is None
+
+
+def test_normal_responses_without_deviation_do_not_report_a_first_difference(monkeypatch):
+    from benchmarks.review.m1_ab import control_observation
+
+    c, rows, old, _ = ab_projection(monkeypatch)
+    c["wire"][5]["unit"] = old
+    c["report"]["assessments"][0]["score"] = 7
+    c["report"]["assessments"][1]["score"] = 7
+    rows[0].update(
+        disposition={"status": "kept", "where": "first"},
+        api_first_position=1,
+        published_finding={"status": "verified"},
+    )
+    assert control_observation(c, rows)["experiment"] == "met"
+    assert control_observation(c, rows)["first_observed_difference"] is None
