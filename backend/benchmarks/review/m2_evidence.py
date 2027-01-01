@@ -4,7 +4,11 @@ This is bounded to the M1/M2 single clipped chapter comparison. Original M1
 audit and anonymous replay are unchanged; only the candidate may add evidence.
 """
 
+import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from types import SimpleNamespace
 
 from app.editorial.assessment import (
     Candidate,
@@ -16,8 +20,9 @@ from app.editorial.assessment import (
     retain_checked,
 )
 from app.editorial.contracts import ReviewRequest
-from app.editorial.proofs import cut_inputs
+from app.editorial.proofs import check_prefix, cut_inputs
 from app.editorial.reading import assemble
+from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review import blind
 from benchmarks.review.trace import audit_front as m1_audit_front
@@ -47,7 +52,12 @@ class EvidenceAudit:
         self.trace = trace
         self.drafts = {}
         self.checks = {}
-        for call, inputs, answer in exchanges(report, trace, wire):
+        self.exchanges = exchanges(report, trace, wire)
+        self.systems = {
+            item["reply"]["id"]: json.loads(item["request"])["messages"][0]["content"]
+            for item in wire
+        }
+        for call, inputs, answer in self.exchanges:
             if call["stage"] in {"draft", "cross_draft"}:
                 for n, row in enumerate(answer["candidates"], 1):
                     identity = f"{call['route']}.{call['id']}.{n}"
@@ -163,7 +173,60 @@ class EvidenceAudit:
             lane.opinions == [opinion] and not lane.failures,
             "Candidate did not survive actual check",
         )
+        if opinion.extent == "first" and opinion.finding.status == "verified":
+            self.replay_prefix(opinion)
         return first, opinion
+
+    def replay_prefix(self, opinion):
+        """Replay any later prefix proof from recorded actual calls, never dispatch."""
+        audit = self
+        route = opinion.finding.route
+        identity = opinion.finding.id
+        remaining = {
+            c["id"]: (c, payload, answer)
+            for c, payload, answer in self.exchanges
+            if c["stage"] == "earlier"
+            and c["route"] == route
+            and c["key"].startswith(f"{route}.earlier.{identity}.")
+        }
+        proof = [
+            d
+            for d in self.trace["dependencies"]
+            if d.get("stage") == "first_proof" and d.get("id") == identity
+        ]
+
+        class PrefixReplay:
+            window = Session.window
+
+            def __init__(self):
+                self.request = audit.request
+                self.catalog = {"chapters": [audit.chapter]}
+                self.rate = SimpleNamespace(input_limit=audit.trace["budget"]["input_limit"])
+
+            async def invoke(self, route, stage, part, prompt, payload, schema):
+                matches = [
+                    (c, answer)
+                    for c, actual, answer in remaining.values()
+                    if c["key"] == f"{route}.{stage}.{part}"
+                    and actual == payload
+                    and audit.systems[c["provider_id"]]
+                    == instruction(prompt, schema) + "\n只返回一个 JSON 对象。"
+                ]
+                require(len(matches) == 1, "Missing or unbound first-proof receipt")
+                call, answer = matches[0]
+                del remaining[call["id"]]
+                return schema.model_validate(answer), call
+
+            async def record(self, kind, key, payload):
+                require(
+                    kind == "dependency" and proof == [payload],
+                    "Missing or inconsistent first-proof dependency",
+                )
+                proof.clear()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(asyncio.run, check_prefix(PrefixReplay(), self.scope, opinion)).result()
+        require(not remaining and not proof, "Unconsumed first-proof evidence")
 
     def verify(self, finding, item=None):
         identity = finding["id"]
@@ -206,7 +269,9 @@ class EvidenceAudit:
             basis["facts"] == [f.model_dump(mode="json") for f in opinion.facts]
             and basis["extent"] == opinion.extent
             and basis["perspective"] == opinion.perspective
-            and basis["criterion_ids"] == opinion.criterion_ids,
+            and basis["criterion_ids"] == opinion.criterion_ids
+            and basis["cut"] == opinion.cut
+            and finding.get("checked_support") == expected.get("checked_support"),
             "Unwitnessed evidence addition, deletion, or fact binding",
         )
         require(
