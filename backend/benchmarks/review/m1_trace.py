@@ -7,12 +7,17 @@ Author-facing output and structured audit answers only, never hidden reasoning.
 import argparse
 import hashlib
 import json
-import re
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
-from benchmarks.review import trace
+from benchmarks.review.m1_ab import (
+    CITATION_FIELDS,
+    citation_parts,
+    control_observation,
+    source_fields,
+    validate_first_evidence,
+)
 from benchmarks.review.m1_route_paint import METHOD, demonstrated, verify_paint_artifacts
 from benchmarks.review.m1_trace_controls import run_controls
 from benchmarks.review.replay import same
@@ -166,9 +171,10 @@ def read_visible_field(card, field):
     if not card:
         return None, "card_not_sampled", None
     record = card.get("fields")
-    raw = record.get(field) if isinstance(record, dict) else None
+    sampled = "quote" if field in CITATION_FIELDS else field
+    raw = record.get(sampled) if isinstance(record, dict) else None
     if not isinstance(raw, dict):
-        if field in card.get("visible_fields", []):
+        if sampled in card.get("visible_fields", []):
             return None, "raw_dom_missing", None
         return None, "not_visible_or_not_sampled", None
     text = raw.get("text")
@@ -176,7 +182,7 @@ def read_visible_field(card, field):
         p = raw.get("paint")
         reason = p.get("reason") if isinstance(p, dict) else None
         return None, "paint_unobserved:" + (reason or "missing_or_unverified_witness"), text
-    if field not in card.get("visible_fields", []) or raw.get("fully_visible") is not True:
+    if sampled not in card.get("visible_fields", []) or raw.get("fully_visible") is not True:
         return None, "not_fully_visible", text
     if not isinstance(text, str):
         return None, "raw_dom_missing", None
@@ -187,13 +193,11 @@ def read_visible_field(card, field):
         if not divider or label.strip() not in KIND_LABELS:
             return None, "unrecognized_label", text
         return KIND_LABELS[label.strip()], None, text
-    if field == "quote":
-        # The visible label includes the chapter and version prefix. Never
-        # pull the expected quote from the API to 'correct' the DOM extraction.
-        parts = re.split(r" · 版\s+\d+　", text, maxsplit=1)
-        if len(parts) != 2:
-            return None, "unrecognized_citation_header", text
-        return parts[1], None, text
+    if field in CITATION_FIELDS:
+        value = citation_parts(text).get(field)
+        if value is None:
+            return None, "unrecognized_citation_field", text
+        return value, None, text
     prefix = FIELD_PREFIX.get(field)
     if prefix:
         if not text.startswith(prefix):
@@ -204,10 +208,12 @@ def read_visible_field(card, field):
 
 def compare_front(api, card):
     diffs, gaps, matched, observed = [], [], [], {}
-    for field in (*FRONT, "kind"):
+    for field in (*FRONT, "kind", "quote_chapter", "quote_version"):
         if field not in api:
             continue
         value, reason, raw = read_visible_field(card, field)
+        if field in ("quote_chapter", "quote_version") and api[field] is None:
+            reason = "citation_source_identity_unbound"
         if reason is not None:
             gaps.append({"field": field, "reason": reason, "raw": raw})
             continue
@@ -251,13 +257,13 @@ def source_observation(loc, target, chapter):
 
 
 def build(capture, view):
-    rep, tr, wire, chapter = (capture[k] for k in ("report", "trace", "wire", "chapter"))
+    rep, tr, chapter = (capture[k] for k in ("report", "trace", "chapter"))
     if rep.get("report_revision") != 1 or rep.get("parent_id") is not None:
         raise ValueError("only the unfollowed first report is comparable")
     if (chapter["id"], chapter["version"]) != (rep["chapter_id"], rep["version"]):
         raise ValueError("capture chapter edition not bound to report")
     browser = viewport(rep, view)
-    observations = trace.exchanges(rep, tr, wire)
+    observations, _ = validate_first_evidence(capture)
     read, originals, grade, ranks, checks = [], [], [], [], defaultdict(list)
     routes = {r: {"read": [], "draft": [], "submitted": [], "proposed_grades": []} for r in LANES}
     seals = defaultdict(list)
@@ -382,6 +388,8 @@ def build(capture, view):
         or not set(front).issubset(rep["first_screen"])
     ):
         raise ValueError("candidate or publication ledger does not close")
+    if set(findings) - {d.get("target_id") or ident for ident, d in decisions.items()}:
+        raise ValueError("publication contains unbound findings")
     rows = []
     for c in originals:
         identity = c["id"]
@@ -406,7 +414,7 @@ def build(capture, view):
                 "visible_fields": ui["visible_fields"],
                 "fully_visible_text": {
                     k: read_visible_field(ui, k)[0]
-                    for k in (*FRONT, "kind")
+                    for k in (*FRONT, "kind", "quote_chapter", "quote_version")
                     if read_visible_field(ui, k)[1] is None
                 },
                 "visible_header_raw": ui.get("fields", {}).get("kind")
@@ -430,6 +438,12 @@ def build(capture, view):
             for r in ranks
             if target in r["entry_order"]
         ]
+        citation = source_fields(chapter, capture.get("catalog"), f, a) if a and f else None
+        expected = {**a, "kind": f["kind"]} if a and f else {}
+        if citation:
+            expected.update({k: v for k, v in citation.items() if k != "source"})
+        elif a and f:
+            expected.update(quote_chapter=None, quote_version=None)
         rows.append(
             {
                 "candidate": c,
@@ -448,7 +462,8 @@ def build(capture, view):
                 if target in rep["first_screen"]
                 else None,
                 "viewport": card,
-                "api_vs_visible": compare_front(({**a, "kind": f["kind"]} if a and f else {}), ui),
+                "citation_source": citation,
+                "api_vs_visible": compare_front(expected, ui),
             }
         )
     compact_visibility = {
@@ -467,6 +482,7 @@ def build(capture, view):
         "routes": routes,
         "read_effect_links": link_effects(read, originals),
         "candidates": rows,
+        "product_observation": control_observation(capture, rows),
         "rank_receipts": ranks,
         "report_assessments": [pick(a, GRADES) for a in rep["assessments"]],
         "browser": {
@@ -603,7 +619,7 @@ def captured_copies(capture, view, ledger):
         # Change the corresponding DOM text too; only this one field was changed.
         field = card.get("fields", {}).get("quote")
         if field and quote in field["text"]:
-            field["text"] = field["text"].replace(quote, card["quote"])
+            field["text"] = field["text"].split("　", 1)[0] + "　" + card["quote"]
         copies.append(
             (
                 "replace_visible_quote",
@@ -802,6 +818,7 @@ def main(argv=None):
         },
         "candidates": len(ledger["candidates"]),
         "route_count": len(ledger["routes"]),
+        "product_observation": ledger["product_observation"],
     }
     a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     save(a.out / "ledger.json", ledger)

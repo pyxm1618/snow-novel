@@ -43,6 +43,7 @@ async function run(){
   const book=saveResp.url().split("/chapters/")[0];
   const catalog=await identity(book), me=await identity(origin+"/api/auth/me");
   assert.equal(catalog.chapters.length,1);
+  assert.equal(catalog.chapters[0].id,chapter.id);assert.equal(catalog.chapters[0].version,chapter.version);
   save(tmp,"identity.tmp",{owner_id:me.id, book_id:catalog.id});
   fs.renameSync(path.join(tmp,"identity.tmp"),path.join(tmp,"identity.json"));
   for(let i=0;i<150 && !fs.existsSync(path.join(tmp,"permit"));i++) await sleep(60);
@@ -68,7 +69,7 @@ async function run(){
   const report=await identity(result), trace=await identity(result+"/trace");
   assert.deepEqual(uiReport,report);
   assert.equal(report.run_id,init.run_id);assert.equal(report.report_revision,1);
-  save(dest,"api-first.json",{chapter,report,trace});
+  save(dest,"api-first.json",{chapter,catalog,report,trace});
   const {collectViewport,provePaint}=require("./m1_route_paint.cjs");
   const view=await panel.evaluate(collectViewport);
   const originalScreen=await page.screenshot({path:path.join(dest,"first-screen.png"),fullPage:false,animations:"disabled"});
@@ -113,7 +114,7 @@ async function run(){
       const id=await candidate.getAttribute("data-finding");
       const f=report.findings.find(x=>x.id===id);
       if(!f || !f.evidence.length || !(await candidate.getByRole("button",{name:"看原文 ↗"}).isVisible()))continue;
-      head=candidate;selected=id;locator=f.checked_support||f.evidence[0];break;
+      head=candidate;selected=id;const front=report.front.find(x=>x.id===id);locator=f.checked_support||f.evidence.find(e=>front&&e.quote.includes(front.quote))||f.evidence[0];break;
     }
     if(!head)throw new Unavailable("No correlated primary card with a visible source control");
     interaction.clicked_id=selected;

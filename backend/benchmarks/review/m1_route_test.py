@@ -19,10 +19,16 @@ from psycopg.conninfo import conninfo_to_dict
 
 from app.editorial import gateway
 from app.editorial.policy import digest
-from benchmarks.review import blind
+from benchmarks.review import blind, m1_trace
+from benchmarks.review.m1_ab import (
+    check_control,
+    citation_parts,
+    fixture_answer,
+    source_fields,
+    validate_first_evidence,
+)
 from benchmarks.review.m1_route_paint import verify_paint_artifacts
-from benchmarks.review.stimuli import BAR, GOALS, SOUND, direct, stimulus
-from benchmarks.review.trace import audit_front, blind_reads, exchanges
+from benchmarks.review.stimuli import BAR, GOALS, SOUND, direct
 
 HERE = Path(__file__).parent
 ROOT = HERE.parents[2]
@@ -80,6 +86,14 @@ def configure_site(folder):
             "transparent-judgment": (
                 "<h4>{text.judgment}</h4>",
                 '<h4 style={item.route === "literary" ? {opacity: 0} : undefined}>{text.judgment}</h4>',
+            ),
+            "reverse-chapter": (
+                "{chapterName(props.catalog, source.chapter_id)} · 版",
+                '{item.route === "literary" && top ? "第2章" : chapterName(props.catalog, source.chapter_id)} · 版',
+            ),
+            "reverse-version": (
+                "{source.version}　{quote}",
+                '{item.route === "literary" && top ? source.version + 1 : source.version}　{quote}',
             ),
             "reverse-judgment": (
                 "<h4>{text.judgment}</h4>",
@@ -141,7 +155,7 @@ def synthetic_permit(identity):
     }
 
 
-def offline_gateway(monkeypatch, wire):
+def offline_gateway(monkeypatch, wire, controlled):
     async def respond(request):
         # MockTransport never opens a socket, even if the product changes its endpoint.
         assert str(request.url) == gateway.ENDPOINT
@@ -150,24 +164,19 @@ def offline_gateway(monkeypatch, wire):
         system = body["messages"][0]["content"]
         schema = json.loads(system.split("\n")[-2])["title"]
         inputs = json.loads(body["messages"][1]["content"])
-        answer = stimulus(schema, inputs, system, False)
-        if schema == "Draft" and os.environ.get("SNOW_M1_OMIT_INSPECTIONS") != "1":
-            # The public stimulus predates chapter-level inspections. In the normal
-            # control the offline responder returns explicit, scoped observations;
-            # the partial control runs that original responder unchanged.
-            checks = {
-                "专名": "两段唯一具名人物为阿梨",
-                "标点": "核对两段短句的逗号和句号",
-                "重复与错漏字": "核对两段动作和咳声的用字",
-                "人物动机": "所读动作是落闩后抽回",
-                "时间与物件": "首段写冬至和门闩",
-                "规则": "两段未陈述需要跨章核查的规则",
-                "伏笔与故事线": "咳声出现时未交代来人身份",
-            }
-            answer["inspections"] = [
-                {"item": k, "status": "checked", "reason": checks[k]}
-                for k in inputs["task"]["inspection_items"]
-            ]
+        answer = fixture_answer(
+            schema, inputs, system, os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
+        )
+        mode = os.environ.get("SNOW_M1_CHECK_CONTROL")
+        inject = (
+            mode
+            and schema == "Checks"
+            and answer["checks"]
+            and answer["checks"][0]["id"].startswith("literary.")
+        )
+        before = answer
+        if inject:
+            answer = check_control(before, mode)
         reply = {
             "id": str(uuid4()),
             "model": body["model"],
@@ -182,6 +191,15 @@ def offline_gateway(monkeypatch, wire):
                 }
             ],
         }
+        if inject:
+            assert not controlled
+            controlled.update(
+                arm=mode,
+                provider_id=reply["id"],
+                request_sha256=digest(raw.encode()),
+                before=before,
+                after=answer,
+            )
         wire.append({"request": raw, "reply": reply})
         return httpx.Response(200, json=reply)
 
@@ -220,7 +238,7 @@ async def pump():
                 await asyncio.sleep(0.1)
 
 
-def observe_view(report, screen):
+def observe_view(report, screen, chapter=None, catalog=None):
     """A faithful sample can contain a product failure; distinguish it from no measurement."""
     cards = screen["cards"]
     api_ids = report["first_screen"]
@@ -263,12 +281,21 @@ def observe_view(report, screen):
             if finding.get("checked_support") and len(source["quote"]) > 42
             else front[identity]["quote"]
         )
+        if catalog:
+            cited = source_fields(chapter, catalog, finding, front[identity])
+            expected.update({k: v for k, v in cited.items() if k != "source"})
         visible = card["visible_fields"]
         for key, value in expected.items():
-            observed = card.get(key)
-            if key not in visible:
+            citation = key in ("quote_chapter", "quote_version") or (key == "quote" and catalog)
+            observed = (
+                citation_parts(card["fields"]["quote"]["text"]).get(key)
+                if citation and card["fields"].get("quote")
+                else card.get(key)
+            )
+            sampled = "quote" if citation else key
+            if sampled not in visible:
                 row(identity, key, value, observed, "not_visible")
-            elif not isinstance(observed, str):
+            elif not isinstance(observed, (str, int)):
                 row(identity, key, value, observed, "unavailable")
             elif observed != value:
                 row(identity, key, value, observed, "mismatch")
@@ -279,42 +306,29 @@ def observe_view(report, screen):
     return rows
 
 
-def seal_first(out, wire, plan, control):
+def seal_first(out, wire, plan, control, controlled):
     """Check the first browser/API/receipt binding before allowing any follow-up."""
     api = blind.read(out / "api-first.json")
     report, trace, chapter = api["report"], api["trace"], api["chapter"]
     ids = {c["provider_id"] for c in trace["calls"]}
     first = [w for w in wire if w["reply"]["id"] in ids]
     assert len(first) == len(wire), "A later call started before the first seal"
-    capture = {**api, "wire": first}
-    seen = exchanges(report, trace, first)
-    hashes = blind_reads(chapter, report, trace, first, [], ROUTES)
-    count = audit_front(
-        chapter, report, trace, first, {("literary", 1): "kept", ("commercial", 1): "kept"}
+    requested_control = os.environ.get("SNOW_M1_CHECK_CONTROL")
+    observed_control = controlled or (
+        {"arm": requested_control, "status": "not_injected"} if requested_control else None
     )
+    capture = {
+        **api,
+        "wire": first,
+        "check_control": observed_control,
+        "fixture_mode": "omit-inspections"
+        if os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
+        else "default",
+    }
     assert [p["text"] for p in chapter["paragraphs"]] == plan.visible
     assert report["settings"]["goal"] == plan.goal
-    partial = os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
-    assert report["report_revision"] == 1 and report["status"] == (
-        "partial" if partial else "complete"
-    )
-    if partial:
-        assert report["gaps"] and all("本片没有提交核查结果" in x for x in report["gaps"])
-    else:
-        # Reuse the existing one-report anonymization and strict wire replay.
-        # Never call the two-build assignment helper on one build.
-        plan.chapter_version = chapter["version"]
-        text = blind.product_text(plan, capture)
-        save(
-            out / "anonymous-single.json",
-            {
-                "status": "offline_single_report_no_panel",
-                "text": text,
-                "human_reviews": 0,
-                "scope": "formatted report, not actual viewport",
-            },
-        )
-
+    seen, hashes = validate_first_evidence(capture)
+    count = len(report["front"])
     # C must not silently become a lookup-augmented run on the B label:
     # one book/one chapter, trace and every supplied text checked against exactly these paragraphs.
     assert not any(report["chapter_id"] != p["chapter_id"] for p in trace["target"])
@@ -322,7 +336,50 @@ def seal_first(out, wire, plan, control):
     assert (screen["run_id"], screen["report_revision"]) == (report["run_id"], 1)
     assert screen["scroll_y"] == screen["panel_scroll"] == 0
     optical = verify_paint_artifacts(out, screen)
-    observations = observe_view(report, screen)
+    # Independently bind raw candidates, checks and final dispositions, without
+    # demanding that all product decisions agree with the expected controls.
+    ledger = m1_trace.build(capture, screen)
+    assert all(
+        r["candidate"]["evidence"]
+        and all(
+            loc["verified_chapter_location"]
+            for loc in (r["candidate"]["evidence"] + r["candidate"]["counter"])
+        )
+        for r in ledger["candidates"]
+    )
+    assert set(report["first_screen"]) == {r["id"] for r in report["front"]}
+    assert all(d["reason"].strip() for d in trace["decisions"])
+    product_observation = ledger["product_observation"]
+    observations = observe_view(report, screen, chapter, api["catalog"])
+    partial = os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
+    replay = "not_applicable: partial input"
+    if report["status"] == "complete" and product_observation["experiment"] == "met":
+        plan.chapter_version = chapter["version"]
+        try:
+            text = blind.product_text(plan, capture)
+        except (RuntimeError, ValueError) as exc:
+            replay = "not_admitted: " + str(exc)
+            # Anonymous output rejection is separate from the bound product observation.
+        else:
+            save(
+                out / "anonymous-single.json",
+                {
+                    "status": "offline_single_report_no_panel",
+                    "text": text,
+                    "human_reviews": 0,
+                    "scope": "formatted report, not actual viewport",
+                },
+            )
+            replay = "existing blind.product_text (including verify_product) passed"
+    expected_status = "partial" if partial or requested_control else "complete"
+    expected_gaps = 4 if requested_control else 7 if partial else 0
+    expectation_met = (
+        product_observation["experiment"] == "met"
+        and report["status"] == expected_status
+        and len(report["gaps"]) == expected_gaps
+        and (expected_status != "complete" or replay.startswith("existing blind.product_text"))
+    )
+
     assert screen.get("browser_fault") == (control and control["fault"])
     binding = blind.read(out / "first-binding.json")
     assert binding == {
@@ -340,6 +397,8 @@ def seal_first(out, wire, plan, control):
     # Only a checked, independently readable first report can authorize the
     # later browser action. Never overwrite this original capture.
     save(out / "capture.json", capture)
+    if observed_control:
+        save(out / "check-control.json", observed_control)
     summary = {
         "scope": "one build, public synthetic two-paragraph chapter, no human/paid model",
         "chapter_hash": plan.edition_sha256,
@@ -350,6 +409,10 @@ def seal_first(out, wire, plan, control):
             "published": count,
             "read_receipt_hashes": hashes,
             "status": report["status"],
+            "expected_status": expected_status,
+            "expected_gaps": expected_gaps,
+            "expectation_met": expectation_met,
+            "product_observation": product_observation,
         },
         "C": {
             "status": "not_applicable",
@@ -369,9 +432,7 @@ def seal_first(out, wire, plan, control):
         "actual_provider_revision": None,
         "paid_cny": 0,
         "author": "Playwright automation; not human evaluation",
-        "product_replay": "not_applicable: partial input"
-        if partial
-        else "existing blind.product_text (including verify_product) passed",
+        "product_replay": replay,
     }
     save(out / "first-summary.json", summary)
     save(
@@ -464,7 +525,8 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
     if control:
         save(out / "browser-control.json", control)
     wire = []
-    offline_gateway(monkeypatch, wire)
+    controlled = {}
+    offline_gateway(monkeypatch, wire, controlled)
     permit = tmp_path / "permit"
     monkeypatch.setenv("SNOW_MODEL_POLICY_FILE", str(permit))
     from app.main import app
@@ -531,7 +593,7 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
                     save(tmp_path / "permit.tmp", {"permits": [synthetic_permit(ident)]})
                     (tmp_path / "permit.tmp").rename(permit)
                 if summary is None and (tmp_path / "first-ready").exists():
-                    summary = seal_first(out, wire, plan, control)
+                    summary = seal_first(out, wire, plan, control, controlled)
                     save(tmp_path / "first-ack.tmp", {"run_id": summary["B"]["report_id"]})
                     (tmp_path / "first-ack.tmp").rename(tmp_path / "first-ack.json")
                 await asyncio.sleep(0.1)

@@ -45,7 +45,7 @@ def test_unmeasured_and_blocked_are_not_tool_passes():
     ledger = gate.new_ledger()
     gate.finish(ledger)
     assert ledger["admission"] == "not_ready"
-    assert ledger["execution_counts"]["not_tested"] == 10
+    assert ledger["execution_counts"]["not_tested"] == 18
     assert ledger["formal_quality"]["status"] == "blocked"
     assert ledger["independent_review"]["status"] == "not_tested"
     assert sum(ledger["execution_counts"].values()) == len(ledger["execution"])
@@ -233,6 +233,7 @@ def make_route_fixture(gate, out, fault=None):
         "report": report,
         "trace": {"test": True},
         "chapter": {"id": "chapter", "version": 2, "paragraphs": [{"text": "门"}]},
+        "catalog": {"chapters": [{"id": "chapter", "version": 2}]},
     }
     cap = {**source, "wire": [{"test": True}]}
     heading = ("建议重看" if fault == "reverse-kind" else "值得留") + " · 题材"
@@ -328,7 +329,15 @@ def make_route_fixture(gate, out, fault=None):
             },
         )
     summary = {
-        "B": {"report_id": "run", "status": "complete", "receipt_count": 1},
+        "B": {
+            "report_id": "run",
+            "status": "complete",
+            "receipt_count": 1,
+            "expected_status": "complete",
+            "expected_gaps": 0,
+            "expectation_met": True,
+            "product_observation": {"arm": None, "experiment": "met"},
+        },
         "C": {"status": "not_applicable", "reason": "single chapter"},
         "D": {
             "browser_fault": fault,
@@ -429,6 +438,7 @@ def make_trace_fixture(gate, route, trace, cap, screen, summary):
         "run_id": "run",
         "report_revision": 1,
         "source": "offline_product_and_browser_observations",
+        "product_observation": summary["B"]["product_observation"],
         "input_sha256": inputs,
         "routes": {k: {} for k in ("literary", "commercial", "free")},
         "read_effect_links": [],
@@ -464,6 +474,7 @@ def make_trace_fixture(gate, route, trace, cap, screen, summary):
     summary_out = {
         "run_id": "run",
         "controls": {"total": 7, "passed": 7, "failed": 0},
+        "product_observation": summary["B"]["product_observation"],
         "viewport_copy_controls": {"total": 8, "passed": 8, "not_observable": 0},
         "observed_api_dom_differences": n,
         "viewport_status": "mismatch" if n else "matched",

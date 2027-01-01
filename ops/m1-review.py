@@ -233,8 +233,15 @@ ROUTE_ARMS = (
     ("route-partial", "trace-partial", "partial", None),
     ("route-kind", "trace-kind", "complete", "reverse-kind"),
     ("route-judgment", "trace-judgment", "complete", "reverse-judgment"),
+    ("route-check-pending", "trace-check-pending", "partial", "pending-verdict"),
+    ("route-check-support", "trace-check-support", "partial", "support-only"),
+    ("route-version", "trace-version", "complete", "reverse-version"),
+    ("route-chapter", "trace-chapter", "complete", "reverse-chapter"),
 )
+CHECK_ARMS = {"pending-verdict", "support-only"}
 SEMANTIC_FIELDS = {
+    "quote_chapter",
+    "quote_version",
     "kind",
     "judgment",
     "quote",
@@ -300,6 +307,8 @@ def checked_first_seal(out, interaction_control=None):
 
 
 def route_data(out, expected_status="complete", fault=None, interaction_control=None):
+    check_arm = fault if fault in CHECK_ARMS else None
+    browser_fault = None if check_arm else fault
     cap, screen, s = (
         read(out, n) for n in ("capture.json", "viewport.json", "route-summary.json")
     )
@@ -319,8 +328,10 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
     # binds every additional optical PNG by identity and SHA-256.
     if str(ROOT / "backend") not in sys.path:
         sys.path.insert(0, str(ROOT / "backend"))
+    from benchmarks.review.m1_ab import catalog_binding
     from benchmarks.review.m1_route_paint import verify_paint_artifacts
 
+    catalog_binding(cap["chapter"], cap["catalog"])
     optical = verify_paint_artifacts(out, screen)
     check(
         s["D"]["optical"] == first_summary["D"]["optical"] == optical,
@@ -337,6 +348,7 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
     check(
         source["report"] == cap["report"]
         and source["chapter"] == cap["chapter"]
+        and source.get("catalog") == cap.get("catalog")
         and source["trace"] == cap["trace"]
         and bool(cap["wire"])
         and raw
@@ -359,13 +371,13 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         "ambiguous viewport card identities",
     )
     check(
-        screen["browser_fault"] == s["D"]["browser_fault"] == fault,
+        screen["browser_fault"] == s["D"]["browser_fault"] == browser_fault,
         "browser arm identity mismatch",
     )
-    if fault is not None:
+    if browser_fault is not None:
         control = read(out, "browser-control.json")
         check(
-            control["fault"] == fault
+            control["fault"] == browser_fault
             and control["scope"] == "temporary frontend copy only"
             and control["original_report_tsx_sha256"]
             == sha(artifact(ROOT, "web/src/Report.tsx"))
@@ -378,6 +390,20 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         check(
             not os.path.lexists(out / "browser-control.json"),
             "a fault copy cannot be admitted as a normal sample",
+        )
+    observed_check = cap.get("check_control")
+    check(
+        (observed_check and observed_check["arm"]) == check_arm,
+        "offline check arm identity mismatch",
+    )
+    if check_arm:
+        check(
+            read(out, "check-control.json") == observed_check,
+            "offline check evidence differs from sealed capture",
+        )
+    else:
+        check(
+            not os.path.lexists(out / "check-control.json"), "unexpected check control"
         )
     # The independently validated first report must be sealed before Node
     # attempts the later interaction. A final failure marker cannot substitute
@@ -393,7 +419,9 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         and first_summary["C"] == s["C"]
         and first_summary["chapter_hash"] == s["chapter_hash"]
         and first_summary["paid_model_calls"] == s["paid_model_calls"] == 0
-        and first_summary["D"]["browser_fault"] == s["D"]["browser_fault"] == fault
+        and first_summary["D"]["browser_fault"]
+        == s["D"]["browser_fault"]
+        == browser_fault
         and first_summary["D"]["new_model_calls"] == s["D"]["new_model_calls"] == 0
         and first_summary["D"]["interaction_status"] == "pending"
         and first_summary["D"]["interaction_control"]
@@ -465,7 +493,7 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         }
     check(
         s["B"]["receipt_count"] > 0
-        and s["B"]["status"] == cap["report"]["status"] == expected_status
+        and s["B"]["status"] == cap["report"]["status"] in ("complete", "partial")
         and s["C"]["status"] == "not_applicable"
         and s["C"]["reason"]
         and s["D"]["new_model_calls"] == 0
@@ -473,24 +501,39 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
         "same-draft or single-answer replay contract incomplete",
     )
     gaps = cap["report"]["gaps"]
+    expected_gaps = 4 if check_arm else 7 if expected_status == "partial" else 0
     check(
         isinstance(gaps, list)
-        and len(gaps) == (7 if expected_status == "partial" else 0),
-        "product report gap count does not match the arm",
+        and s["B"]["expected_status"] == expected_status
+        and s["B"]["expected_gaps"] == expected_gaps,
+        "missing product expectation contract",
     )
-    if expected_status == "complete":
+    product = s["B"]["product_observation"]
+    check(
+        product["arm"] == check_arm
+        and product["experiment"] in ("met", "not_met", "unknown"),
+        "unclassified product observation",
+    )
+    admitted = os.path.lexists(out / "anonymous-single.json")
+    if admitted:
         sample = read(out, "anonymous-single.json")
         check(
-            sample["status"] == "offline_single_report_no_panel"
+            cap["report"]["status"] == "complete"
+            and sample["status"] == "offline_single_report_no_panel"
             and sample["text"]
             and sample["human_reviews"] == 0,
-            "missing complete single anonymous sample",
+            "invalid complete anonymous sample",
         )
-    else:
-        check(
-            not os.path.lexists(out / "anonymous-single.json"),
-            "partial capture cannot yield an admitted anonymous sample",
-        )
+    expectation = (
+        product["experiment"] == "met"
+        and cap["report"]["status"] == expected_status
+        and len(gaps) == expected_gaps
+        and (expected_status != "complete" or admitted)
+    )
+    check(
+        s["B"]["expectation_met"] is expectation,
+        "product expectation disposition mismatch",
+    )
     observations = s["D"]["observations"]
     check(
         isinstance(observations, list)
@@ -507,7 +550,9 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
     # the original report and first viewport.
     return {
         "run_id": run,
-        "product_status": expected_status,
+        "product_status": cap["report"]["status"],
+        "product_observation": product,
+        "product_expectation_met": expectation,
         "receipt_count": s["B"]["receipt_count"],
         "gap_count": len(gaps),
         "challenge_status": interaction.get("challenge_status"),
@@ -529,6 +574,8 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
 
 
 def trace_data(out, route, fault=None, interaction_control=None):
+    check_arm = fault if fault in CHECK_ARMS else None
+    browser_fault = None if check_arm else fault
     s, ledger, controls = (
         read(out, n) for n in ("summary.json", "ledger.json", "controls.json")
     )
@@ -541,7 +588,9 @@ def trace_data(out, route, fault=None, interaction_control=None):
         and ledger["report_revision"] == report["report_revision"] == 1
         and ledger["source"] == "offline_product_and_browser_observations"
         and screen["ui_received_same_first_report"] is True
-        and screen["browser_fault"] == route_summary["D"]["browser_fault"] == fault
+        and screen["browser_fault"]
+        == route_summary["D"]["browser_fault"]
+        == browser_fault
         and route_summary["D"]["interaction_control"] == interaction_control,
         "trace did not bind the route's original report / controlled arm",
     )
@@ -675,8 +724,66 @@ def trace_data(out, route, fault=None, interaction_control=None):
         == sorted(field_diffs, key=lambda r: (r["id"], r["field"])),
         "route and trace disagree on visible semantic fields",
     )
+    product = ledger["product_observation"]
+    check(
+        product
+        == route_summary["B"]["product_observation"]
+        == s["product_observation"],
+        "route and trace disagree on product observation",
+    )
     fault_proof = None
-    if fault == "transparent-judgment":
+    if check_arm:
+        if product["experiment"] == "met":
+            check(
+                product["first_observed_difference"] == "check"
+                and product["proof"]
+                and not field_diffs
+                and not layout,
+                "bounded check control not localized to actual verification",
+            )
+            fault_proof = {
+                "first_difference": "check",
+                "actual": product["actual"],
+                "proof": product["proof"],
+            }
+    elif fault in ("reverse-version", "reverse-chapter"):
+        expected = "quote_version" if fault == "reverse-version" else "quote_chapter"
+        matches = [
+            r
+            for r in field_diffs
+            if r["field"] == expected and findings[r["id"]]["route"] == "literary"
+        ]
+        check(
+            len(matches) == 1 and len(field_diffs) == 1 and not layout,
+            "wrong citation label not isolated to visible source field",
+        )
+        proof = matches[0]
+        check(
+            proof["observed"] == proof["expected"] + 1
+            and "quote" in cards[proof["id"]]["visible_fields"],
+            "actual citation label is not an observed one-unit reversal",
+        )
+        from benchmarks.review.m1_ab import citation_parts, source_fields
+
+        capture = read(route, "capture.json")
+        actual_citation = source_fields(
+            capture["chapter"],
+            capture["catalog"],
+            findings[proof["id"]],
+            front[proof["id"]],
+        )
+        raw_citation = cards[proof["id"]]["fields"]["quote"]["text"]
+        check(
+            citation_parts(raw_citation)[expected] == proof["observed"]
+            and actual_citation[expected] == proof["expected"],
+            "citation difference not bound to the actual catalog/evidence and raw optical text",
+        )
+        fault_proof = {
+            **proof,
+            "first_difference": "viewport",
+            "raw_heading": cards[proof["id"]]["fields"]["quote"]["text"],
+        }
+    elif fault == "transparent-judgment":
         literary = [
             row
             for row in ledger["candidates"]
@@ -766,6 +873,7 @@ def trace_data(out, route, fault=None, interaction_control=None):
         "observed_api_dom_differences": s["observed_api_dom_differences"],
         "measurement_gap_count": s["measurement_gap_count"],
         "fault_proof": fault_proof,
+        "product_observation": product,
         "field_differences": field_diffs,
         "layout_differences": layout,
         "unobserved_copy_controls": unobserved,
@@ -897,6 +1005,11 @@ def execute(name, command, cwd, env, validate, path, ledger, *args):
                     status="failed",
                     reason="later author action failed; sealed first capture retained",
                 )
+            elif not observation.get("product_expectation_met", True):
+                entry.update(
+                    status="partial",
+                    reason="bound product observation differs from expected control; retained for trace",
+                )
             elif interaction_status == "unavailable":
                 entry.update(
                     status="partial",
@@ -925,7 +1038,9 @@ def run_author_arms(out, bench, env, ledger):
     seen_runs, edition = set(), None
     for route, trace, status, fault in ROUTE_ARMS:
         extra = (
-            ["--browser-fault", fault]
+            ["--check-control", fault]
+            if fault in CHECK_ARMS
+            else ["--browser-fault", fault]
             if fault is not None
             else ["--omit-inspections"]
             if status == "partial"
