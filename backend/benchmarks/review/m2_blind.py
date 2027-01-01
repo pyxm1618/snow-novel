@@ -56,7 +56,11 @@ x = json.load(sys.stdin)
 try:
     plan = blind.Plan.model_validate(x["plan"])
     used = set(x["used"])
-    text, usage = blind.independent(plan, x["capture"], x["arm"], x["ticket"], used)
+    if x["arm"] == "candidate":
+        from benchmarks.review.m2_evidence import independent
+    else:
+        independent = blind.independent
+    text, usage = independent(plan, x["capture"], x["arm"], x["ticket"], used)
     json.dump({"text": text, "usage": usage, "used": sorted(used)}, sys.stdout)
 except (RuntimeError, ValueError, TypeError, KeyError, IndexError, ArithmeticError) as err:
     # No private content, provider payload, path or exception arguments in stdout.

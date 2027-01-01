@@ -7,6 +7,7 @@ as evidence for the additional M2 semantic audit. This is not a real author test
 
 import json
 import os
+from copy import deepcopy
 from hashlib import sha256
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,17 +16,22 @@ import httpx
 
 from app.editorial import gateway
 from app.editorial.assessment import SEMANTIC_FIELDS
-from benchmarks.review import blind
+from benchmarks.review import blind, m2_evidence
 from benchmarks.review import m1_route_test as m1
 from benchmarks.review.m1_ab import fixture_answer, unpack, validate_first_evidence
 from benchmarks.review.m1_route_paint import verify_paint_artifacts
-from benchmarks.review.trace import audit_front
+from benchmarks.review.m2_evidence import audit_front
+from benchmarks.review.stimuli import BAR, SOUND
 
 
 def candidate_reply(schema, inputs, system, control):
     result = fixture_answer(
         schema, inputs, system, os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
     )
+    if schema == "Draft" and control == "augment-evidence":
+        for item in result["candidates"]:
+            if item["evidence"][0]["quote"] == BAR:
+                item["effect"] = "门外有人轻轻咳了一声，落闩后的停手让戒备和期待同时可见"
     if schema == "Checks":
         for item, check in zip(inputs["candidates"], result["checks"], strict=True):
             fields = [
@@ -43,6 +49,22 @@ def candidate_reply(schema, inputs, system, control):
                 if control == "hold-fact" and item["id"].startswith("literary."):
                     claim.update(relation="unresolved", sources=[])
                 fields[0]["claims"].append(claim)
+            if control == "augment-evidence" and item["id"].startswith("literary."):
+                fields[1]["claims"].append(
+                    {
+                        "assertion": SOUND.rstrip("。"),
+                        "fact": {
+                            "subject": "门外人",
+                            "predicate": "发出",
+                            "object": "咳声",
+                            "time": "冬至",
+                            "channel": "objective",
+                            "positive": True,
+                        },
+                        "relation": "supported",
+                        "sources": [{"ref": "p2", "quote": SOUND, "start": 0}],
+                    }
+                )
             check["semantic"] = {"fields": fields, "advice_consistent": True}
     if (
         schema == "Grading"
@@ -117,13 +139,38 @@ def seal_first(out, wire, plan, control, _):
     capture = {**api, "wire": list(wire)}
     seen, hashes = validate_first_evidence(capture)
     arm = os.environ.get("SNOW_M2_ROUTE_CONTROL", "normal")
-    for row in capture["wire"]:
-        schema, inputs, system, answer = unpack(row)
-        assert answer == candidate_reply(schema, inputs, system, arm)
     screen = blind.read(out / "viewport.json")
     optical = verify_paint_artifacts(out, screen)
     assert screen["run_id"] == report["run_id"] and screen["report_revision"] == 1
     assert screen["scroll_y"] == screen["panel_scroll"] == 0
+    binding = blind.read(out / "first-binding.json")
+    assert (
+        binding["run_id"] == report["run_id"]
+        and binding["chapter_version"] == chapter["version"]
+        and binding["original_reads_equal"]
+        and binding["report_revision"] == 1
+    )
+    m1.save(out / "capture.json", capture)
+    m1.save(
+        out / "raw-first-seal.json",
+        {
+            **binding,
+            "artifacts": {
+                name: sha256((out / name).read_bytes()).hexdigest()
+                for name in (
+                    "capture.json",
+                    "api-first.json",
+                    "viewport.json",
+                    "first-screen.png",
+                    "first-binding.json",
+                )
+            },
+            "scope": "identity-bound raw first evidence, not expected behaviour or anonymous admission",
+        },
+    )
+    for row in capture["wire"]:
+        schema, inputs, system, answer = unpack(row)
+        assert answer == candidate_reply(schema, inputs, system, arm)
     observations = m1.observe_view(report, screen, chapter, api["catalog"])
     expected = {
         ("literary", 1): "pending" if arm == "hold-fact" else "kept",
@@ -132,30 +179,76 @@ def seal_first(out, wire, plan, control, _):
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
     preserved = audit_front(chapter, report, trace, wire, expected)
+    if arm == "augment-evidence":
+        lit = next(f for f in report["findings"] if f["route"] == "literary")
+        assert len(lit["evidence"]) == 2 and lit["evidence"][1]["quote"] == SOUND
     scored = [a for a in report["assessments"] if a["route"] == "commercial"]
     assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
     literary = [a for a in report["assessments"] if a["route"] == "literary"]
     assert len(literary) == 2 and all(
         a["score"] == (None if arm == "hold-fact" else 7) for a in literary
     )
-    binding = blind.read(out / "first-binding.json")
-    assert (
-        binding["run_id"] == report["run_id"]
-        and binding["chapter_version"] == chapter["version"]
-        and binding["original_reads_equal"]
-        and binding["report_revision"] == 1
-    )
     # Candidate protocol is checked by the exact current implementation, not
     # by the old build. Full anonymous intake remains conditional on real input.
     replay = "not_applicable: controlled partial or withheld grade"
-    if report["status"] == "complete" and arm == "normal":
+    if report["status"] == "complete" and arm in {"normal", "augment-evidence"}:
         plan.chapter_version = chapter["version"]
-        text = blind.product_text(plan, capture)
+        text = m2_evidence.product_text(plan, capture)
+        if arm == "augment-evidence":
+            checks = {}
+            for fault in (
+                "extra",
+                "wrong_paragraph",
+                "outside",
+                "wrong_version",
+                "original_rewrite",
+                "fact_source_change",
+                "missing_check_seal",
+            ):
+                changed = deepcopy(capture)
+                finding = next(f for f in changed["report"]["findings"] if f["route"] == "literary")
+                evidence = finding["evidence"]
+                if fault == "extra":
+                    evidence.append(deepcopy(evidence[1]))
+                elif fault == "wrong_paragraph":
+                    evidence[1]["paragraph_id"] = evidence[0]["paragraph_id"]
+                elif fault == "outside":
+                    evidence[1]["start"] += 1
+                    evidence[1]["end"] += 1
+                elif fault == "wrong_version":
+                    evidence[1]["version"] += 1
+                elif fault == "original_rewrite":
+                    evidence[0] = deepcopy(evidence[1])
+                elif fault == "fact_source_change":
+                    changed["trace"]["reports"][0]["basis"][finding["id"]]["facts"][-1][
+                        "source"
+                    ] = 0
+                else:
+                    changed["trace"]["seals"] = [
+                        r
+                        for r in changed["trace"]["seals"]
+                        if not (r["stage"] == "checked" and r["route"] == "literary")
+                    ]
+                changed["trace"]["reports"][0]["findings"] = deepcopy(changed["report"]["findings"])
+                try:
+                    audit_front(
+                        chapter, changed["report"], changed["trace"], changed["wire"], expected
+                    )
+                except RuntimeError, ValueError, KeyError, IndexError:
+                    checks[fault] = "rejected"
+                else:
+                    raise AssertionError(f"Invalid evidence accepted: {fault}")
+                try:
+                    m2_evidence.product_text(plan, changed)
+                except RuntimeError, ValueError, KeyError, IndexError:
+                    pass
+                else:
+                    raise AssertionError(f"Invalid anonymous evidence accepted: {fault}")
+            m1.save(out / "augmented-negative-controls.json", checks)
         m1.save(
             out / "anonymous-single.json", {"text": text, "scope": "formatted synthetic API report"}
         )
-        replay = "current-build blind.product_text verified"
-    m1.save(out / "capture.json", capture)
+        replay = "current-build M2 source audit and full product replay verified"
     summary = {
         "scope": "M2 explicit offline protocol controls, never editorial quality",
         "arm": arm,
@@ -200,5 +293,22 @@ def seal_first(out, wire, plan, control, _):
 
 async def test_m2_candidate_author_route(tmp_path, monkeypatch):
     monkeypatch.setattr(m1, "offline_gateway", offline_gateway)
-    monkeypatch.setattr(m1, "seal_first", seal_first)
+
+    def record_failure(out, *args):
+        try:
+            return seal_first(out, *args)
+        except Exception as exc:
+            if (out / "raw-first-seal.json").is_file():
+                m1.save(
+                    out / "first-validation-failure.json",
+                    {
+                        "status": "failed",
+                        "anonymous_admission": False,
+                        "raw_first_sealed": True,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            raise
+
+    monkeypatch.setattr(m1, "seal_first", record_failure)
     await m1.test_m1_public_author_route(tmp_path, monkeypatch)
