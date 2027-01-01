@@ -142,3 +142,43 @@ it("旧版维持原短引，长核验原文按码点缩略且保留全文", () =
   expect(detail).toContain(quote);
   expect(history).toContain(quote);
 });
+
+it("单个待核主张不隐藏其他已核取舍，分值与依据同源显示", () => {
+  const pending = {
+    ...finding,
+    id: "p",
+    status: "pending",
+    judgment: "另外待核",
+  };
+  const run = reviewSchema.parse({
+    ...report,
+    first_screen: ["p", "f"],
+    findings: [pending, finding],
+    assessments: [
+      {
+        id: "commercial.score.0",
+        route: "commercial",
+        dimension: "连载吸引力",
+        score: 7,
+        reason: "时间线清楚",
+        finding_ids: ["f"],
+      },
+      {
+        id: "commercial.score.1",
+        route: "commercial",
+        dimension: "其他标准",
+        score: null,
+        reason: "缺证",
+        finding_ids: ["p"],
+      },
+    ],
+  });
+  const html = renderToStaticMarkup(
+    <Report {...actions} review={run} busy={false} send={() => {}} />,
+  );
+  expect(html).toContain("仅展示其他已核结论");
+  expect(html).toContain("签收时间明确");
+  expect(html).toContain("连载吸引力 · 7/10");
+  expect(html).toContain("其他标准 · 不评分");
+  expect(html).toContain("缺证");
+});

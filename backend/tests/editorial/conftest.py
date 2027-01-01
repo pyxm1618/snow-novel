@@ -252,6 +252,16 @@ class OfflineEditor:
                 "first": ids[:2],
                 "disputes": [],
                 "placements": [{"id": s, "reason": "先核实听觉反差"} for s in ids],
+                "score_reviews": [
+                    {
+                        "grade_id": grade["id"],
+                        "opinion_id": item["id"],
+                        "verdict": "compatible",
+                        "reason": "受控合成答复：同一标准数值与理由一致",
+                    }
+                    for item in payload["entries"]
+                    for grade in item.get("grades", [])
+                ],
             }
         if name == "Ruling":
             change = self.ruling == "modify"

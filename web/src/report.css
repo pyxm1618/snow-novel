@@ -171,3 +171,13 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 0 26px;
 }
+
+.scoreOverview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 5px 0 3px;
+  font-size: 13px;
+  font-weight: 400;
+  color: #51685e;
+}

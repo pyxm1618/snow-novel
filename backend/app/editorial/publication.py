@@ -1,7 +1,8 @@
 """S3/S4. A model may select checked IDs, never rewrite an approved judgment."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Literal
 
 from pydantic import Field
 
@@ -21,7 +22,11 @@ COMPARE = """意见已经逐条核实，现在只决定已核 ID 的去向，不
 相同事实肯否相反、同一行为被当作守诺又当成无依据变节、评分理由与意见方向相反，列入 disputes，给具体 ID 和原因。
 同一事实下有条件的审美或商业分歧可以并列，不作为事实冲突。
 比较哪处直接改变本次核心目标或容易造成重要误改，其次才是场景、润色与校对。按优先级选一至三项放在 first，
-优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。"""
+优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。
+独立核对每条 entries.grades：以当前稿、同一标准、十分制为范围，不把引用、假设、其他维度或旧稿分值当成本项结论。
+核查数值是否与理由主张及这个已核意见相容，理由明示数值上限或无分条件时不得认可相反的数字；纯审美不要求唯一正确分数。
+每个 grade 与关联 opinion ID 分别返回 score_reviews，compatible 表示未发现矛盾而非真人校准通过；contradicted 或 insufficient 只暂停该分，
+不要把评分矛盾自动当成原有意见的事实错误。多个关联意见需逐个核。没有 grades 的条目不返回 score_reviews。"""
 
 
 class Dispute(Contract):
@@ -34,10 +39,18 @@ class Placement(Contract):
     reason: Short
 
 
+class ScoreReview(Contract):
+    grade_id: Short
+    opinion_id: Short
+    verdict: Literal["compatible", "contradicted", "insufficient"]
+    reason: Short
+
+
 class Selection(Contract):
     disputes: list[Dispute]
     placements: list[Placement]
     first: list[Short] = Field(max_length=3)
+    score_reviews: list[ScoreReview] = Field(default_factory=list)
 
 
 @dataclass
@@ -45,6 +58,7 @@ class Ranking:
     first: list[str]
     choices: dict[str, str]
     disputes: list[Dispute]
+    held_scores: dict[str, str] = field(default_factory=dict)
 
 
 def conflicting_facts(opinions):
@@ -145,7 +159,21 @@ def reconcile_selection(answer, group, *, final=True, opinions=None):
         for identity, reason in reasons.items():
             if issue := reason_issue([opinions[identity]], reason, "排序理由"):
                 reasons[identity] = issue
-    return Ranking(first, reasons, [*answer.disputes, *conflicts])
+    expected = {(g["id"], p["id"]) for p in group for g in p.get("grades", [])}
+    seen = {}
+    for check in answer.score_reviews:
+        pair = (check.grade_id, check.opinion_id)
+        if pair not in expected or pair in seen:
+            raise ModelFailure("评分复核重复或引用了未提交的标准与意见")
+        seen[pair] = check
+    held_scores = {}
+    for grade_id, opinion_id in sorted(expected):
+        check = seen.get((grade_id, opinion_id))
+        if not check:
+            held_scores[grade_id] = "评分与理由尚未完成逐项复核，暂停评分"
+        elif check.verdict != "compatible":
+            held_scores[grade_id] = "评分与理由未能相互支持，暂停评分：" + check.reason
+    return Ranking(first, reasons, [*answer.disputes, *conflicts], held_scores)
 
 
 async def rank(session, route, opinions, nominated=(), scores=()):
@@ -159,13 +187,28 @@ async def rank(session, route, opinions, nominated=(), scores=()):
         packet = op.packet()
         packet["nominated"] = op.finding.id in nominated
         packet["grades"] = [
-            {"score": s.score, "reason": s.reason, "dimension": s.dimension}
+            {
+                "id": s.id,
+                "score": s.score,
+                "reason": s.reason,
+                "dimension": s.dimension,
+                "criterion_id": s.criterion_id,
+                "standard": next(
+                    (
+                        entry
+                        for entry in session.state["settings"].get("standards", [])
+                        if entry["id"] == s.criterion_id
+                    ),
+                    None,
+                ),
+            }
             for s in scores
             if s.score is not None and op.finding.id in s.finding_ids
         ]
         packets.append(packet)
     chosen = {}
     disputes = []
+    held_scores = {}
     level = 0
     while packets:
         chunks = list(groups(packets, session.rate.input_limit * 2 // 3))
@@ -188,6 +231,7 @@ async def rank(session, route, opinions, nominated=(), scores=()):
             )
             chosen.update(result.choices)
             disputes.extend(result.disputes)
+            held_scores.update(result.held_scores)
             await session.record(
                 "seal",
                 f"{route}.priority.{level}.{i}",
@@ -201,12 +245,12 @@ async def rank(session, route, opinions, nominated=(), scores=()):
             by_id = {p["id"]: p for p in chunk}
             advanced.extend(by_id[identity] for identity in result.first)
         if len(chunks) == 1:
-            return Ranking([p["id"] for p in advanced], chosen, disputes)
+            return Ranking([p["id"] for p in advanced], chosen, disputes, held_scores)
         if len(advanced) >= len(packets):
             raise ModelBlocked("无法在当前窗口内比较完整候选，请扩大已核窗口")
         packets = advanced
         level += 1
-    return Ranking([], chosen, disputes)
+    return Ranking([], chosen, disputes, held_scores)
 
 
 async def shortlist(session, lane):
@@ -507,6 +551,10 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
     joint = "revision_joint" if correction else "joint"
     ranked = await rank(session, joint, items, nominated, scores)
     suspend(items, ranked.disputes, scores)
+    for grade in scores:
+        if grade.score is not None and grade.id in ranked.held_scores:
+            grade.score = None
+            grade.reason = ranked.held_scores[grade.id]
     pending = [
         op.finding.id
         for op in items
@@ -595,6 +643,7 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
             "first": ranked.first,
             "nominations": sorted(nominees),
             "pending": pending,
+            "score_holds": ranked.held_scores,
             "report_hash": digest(report),
         },
     )
