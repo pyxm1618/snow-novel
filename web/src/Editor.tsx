@@ -251,6 +251,14 @@ export function Manuscript({
       .run();
     setWarning("");
   }
+  function editHistory(action: "undo" | "redo") {
+    if (!editor) return;
+    // History is an explicit focus intent now, not on a future animation frame.
+    // A delayed focus can otherwise steal the author's subsequent find input.
+    editor.view.focus();
+    const chain = editor.chain();
+    (action === "undo" ? chain.undo() : chain.redo()).scrollIntoView().run();
+  }
   const id = session.cloud.id;
   const volumeId = catalog.chapters.find((c) => c.id === id)?.volume_id;
   const volume = catalog.volumes.find((v) => v.id === volumeId);
@@ -345,14 +353,14 @@ export function Manuscript({
           <button
             title="撤销"
             aria-label="撤销"
-            onClick={() => editor?.chain().focus().undo().run()}
+            onClick={() => editHistory("undo")}
           >
             <Undo2 />
           </button>
           <button
             title="重做"
             aria-label="重做"
-            onClick={() => editor?.chain().focus().redo().run()}
+            onClick={() => editHistory("redo")}
           >
             <Redo2 />
           </button>
