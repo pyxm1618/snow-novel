@@ -181,3 +181,31 @@
   font-weight: 400;
   color: #51685e;
 }
+
+/* Keep verified judgments above the fold without losing diagnostic records. */
+.reviewPanel .gapDisclosure {
+  border-top: 0;
+  padding: 0;
+  background: #f9f0de;
+  color: var(--rust);
+}
+.reviewPanel .gapDisclosure > summary {
+  padding: 7px 10px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.reviewPanel .gapDisclosure > summary .gapScorePreview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 3px;
+}
+.reviewPanel .gapDisclosure[open] > summary .gapScorePreview {
+  display: block;
+  overflow: visible;
+}
+.reviewPanel .gapDisclosure .gapRecords {
+  background: #f6f6f1;
+  padding: 0 10px 6px;
+}

@@ -70,10 +70,12 @@ export function reviewMessages({ gaps, assessments }: ReportContent) {
 
 export function ReviewGaps({
   messages,
+  compact,
 }: {
   messages: ReturnType<typeof reviewMessages>;
+  compact?: { count: number; scoreWarnings: string[] };
 }) {
-  return (
+  const records = (
     <>
       {messages.originals.length > 0 && (
         <>
@@ -102,6 +104,24 @@ export function ReviewGaps({
         </details>
       )}
     </>
+  );
+  if (!compact) return records;
+  return (
+    <details className="gapDisclosure">
+      <summary>
+        <span>
+          待核与限制记录 · {compact.count} 条
+          {messages.originals.length > 0 && " · 含拦截记录"}
+          {" · 查看完整记录"}
+        </span>
+        {compact.scoreWarnings.length > 0 && (
+          <span className="gapScorePreview">
+            {compact.scoreWarnings.join("；")}
+          </span>
+        )}
+      </summary>
+      <div className="gapRecords">{records}</div>
+    </details>
   );
 }
 

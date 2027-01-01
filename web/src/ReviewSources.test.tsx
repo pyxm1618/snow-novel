@@ -182,3 +182,63 @@ it("单个待核主张不隐藏其他已核取舍，分值与依据同源显示"
   expect(html).toContain("其他标准 · 不评分");
   expect(html).toContain("缺证");
 });
+
+it("有可发布主判断时聚合多条限制，保留局部完成、未评分原因与每条原记录", () => {
+  const gaps = ["本处依据尚不足", "作者原话：尚不确定", "不同范围仍待核"];
+  const run = reviewSchema.parse({
+    ...report,
+    status: "partial",
+    gaps,
+    assessments: [
+      {
+        id: "commercial.score.0",
+        route: "commercial",
+        dimension: "时间",
+        score: null,
+        reason: "尚缺本次引文",
+        finding_ids: [],
+      },
+    ],
+  });
+  const html = renderToStaticMarkup(
+    <Report {...actions} review={run} busy={false} send={() => {}} />,
+  );
+  expect(html).toContain('class="gapDisclosure"');
+  expect(html).not.toContain('<details open="" class="gapDisclosure"');
+  expect(html).toContain("待核与限制记录 · 3 条");
+  expect(html).toContain("本次仅完成部分审读");
+  expect(html).toContain("时间 暂无有效评分。尚缺本次引文");
+  expect(html.indexOf('class="gapDisclosure"')).toBeLessThan(
+    html.indexOf('data-finding="f"'),
+  );
+  for (const gap of gaps) expect(html).toContain(gap);
+  expect(run.gaps).toEqual(gaps);
+  expect(run.findings[0].evidence).toEqual([original]);
+});
+
+it("没有有效主判断、复核未完成或仅单条记录时不把必要诊断折起", () => {
+  const gaps = ["本处依据尚不足", "不同范围仍待核"];
+  const cases = [
+    { ...report, gaps: [gaps[0]] },
+    { ...report, gaps, first_screen: [], front: [] },
+    {
+      ...report,
+      gaps,
+      findings: [{ ...finding, status: "pending" }],
+      status: "partial",
+    },
+    { ...report, gaps, kind: "verify", verification: "incomplete" },
+  ];
+  for (const response of cases) {
+    const html = renderToStaticMarkup(
+      <Report
+        {...actions}
+        review={reviewSchema.parse(response)}
+        busy={false}
+        send={() => {}}
+      />,
+    );
+    expect(html).not.toContain('class="gapDisclosure"');
+    for (const gap of response.gaps) expect(html).toContain(gap);
+  }
+});

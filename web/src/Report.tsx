@@ -426,7 +426,27 @@ export function Report(props: Props) {
       {r.status === "partial" && (
         <Notice>本次仅完成部分审读，以下结果限于已核查的内容。</Notice>
       )}
-      <ReviewGaps messages={messages} />
+      <ReviewGaps
+        messages={messages}
+        compact={
+          !incomplete && publishable.length > 0 && r.gaps.length > 1
+            ? {
+                count: r.gaps.length,
+                scoreWarnings: r.assessments.flatMap((a) =>
+                  a.score === null
+                    ? [
+                        a.dimension +
+                          " 暂无有效评分。" +
+                          (messages.reasons.get(a.id) ?? a.reason),
+                      ]
+                    : assessmentValue(a) !== a.score + "/10"
+                      ? [a.dimension + " 依据待核，暂停评分。"]
+                      : [],
+                ),
+              }
+            : undefined
+        }
+      />
       {incomplete && (
         <Notice>独立复核未完成，不能据此改判。请查看审读范围与遗漏。</Notice>
       )}
