@@ -19,6 +19,7 @@ import httpx
 from app.editorial import gateway
 from app.editorial.assessment import SEMANTIC_FIELDS, Checks
 from app.editorial.evidence_projection import checked_projection
+from app.editorial.placement_proof import HOLD_REASON
 from app.editorial.policy import digest
 from app.editorial.publication import GRADE_FACT_CONFLICT, GRADE_INSUFFICIENT
 from benchmarks.review import blind, m2_evidence
@@ -42,7 +43,73 @@ MIXED = {
 }
 
 
+# Explicit judgments on the fixed public fixture only. These are controlled
+# responses, not a semantic verifier for arbitrary model output or real prose.
+PLACEMENT_REASON = "直接改变门前的期待"
+PLACEMENT_BASES = {
+    "literary": ("priority_reason", "这次犹豫决定下一声咳嗽听来像威胁还是回应", BAR),
+    "commercial": ("effect", "给出有人却不点明是谁，读者会等阿梨的反应", SOUND),
+}
+
+
+def synthetic_placement_reply(inputs, control):
+    """Answer the actual independent-stage request; never skip it or invent a source."""
+    reviews = []
+    for row in inputs["placements"]:
+        entry = row["entry"]
+        reason = row["reason"]
+        review = {
+            "id": row["id"],
+            "reason_hash": row["reason_hash"],
+            "coverage": "incomplete",
+            "verdict": "pending",
+            "segments": [],
+        }
+        choice = PLACEMENT_BASES.get(entry["route"])
+        if (
+            choice is not None
+            and entry["id"] == row["id"]
+            and row["reason_hash"] == digest(reason)
+            and reason == PLACEMENT_REASON
+            and row["destination"] == "first"
+        ):
+            field, value, quote = choice
+            sources = [source for source in entry["reason_sources"] if source["quote"] == quote]
+            if entry[field] == value and len(sources) == 1:
+                source = sources[0]
+                review.update(
+                    coverage="complete",
+                    verdict="supported",
+                    segments=[
+                        {
+                            "start": 0,
+                            "end": len(reason),
+                            "text": reason,
+                            "role": "evaluation",
+                            "field": field,
+                            "relation": "equivalent",
+                            "sources": [
+                                {
+                                    "source_id": source["source_id"],
+                                    # Explicit negative independent witness: same actual
+                                    # source and claim but deliberately wrong offset.
+                                    "start": int(
+                                        control == "hold-placement"
+                                        and entry["route"] == "commercial"
+                                    ),
+                                    "quote": quote,
+                                }
+                            ],
+                        }
+                    ],
+                )
+        reviews.append(review)
+    return {"reviews": reviews}
+
+
 def candidate_reply(schema, inputs, system, control):
+    if schema == "PlacementAudit":
+        return synthetic_placement_reply(inputs, control)
     result = fixture_answer(
         schema, inputs, system, os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
     )
@@ -243,6 +310,71 @@ def offline_gateway(monkeypatch, wire, _):
     monkeypatch.setattr(gateway, "api_key", lambda: "offline-placeholder-not-a-key")
 
 
+def verify_placement_capture(capture, arm):
+    """Correlate the independent request with the actual preceding Selection and seal."""
+    trace, wire, report = (capture[k] for k in ("trace", "wire", "report"))
+    calls = {call["provider_id"]: call for call in trace["calls"]}
+    independent = []
+    for index, item in enumerate(wire):
+        schema, inputs, _, answer = unpack(item)
+        if schema != "PlacementAudit":
+            continue
+        assert index > 0
+        selection_schema, selection_inputs, _, selection = unpack(wire[index - 1])
+        assert selection_schema == "Selection"
+        call = calls[item["reply"]["id"]]
+        previous = calls[wire[index - 1]["reply"]["id"]]
+        assert call["stage"] == "placement_check" and call["status"] == "received"
+        assert previous["stage"] == "priority" and previous["route"] == call["route"]
+        assert previous["key"].split(".")[-2:] == call["key"].split(".")[-2:]
+        (seal,) = [s for s in trace["seals"] if s.get("receipt") == previous["id"]]
+        assert seal["placement_audit_receipt"] == call["id"]
+        assert seal["placement_audit_hash"] == call["answer_hash"]
+        entries = {entry["id"]: entry for entry in selection_inputs["entries"]}
+        reasons = {row["id"]: row["reason"] for row in selection["placements"]}
+        reviews = {row["id"]: row for row in answer["reviews"]}
+        admissions = seal["placement_admissions"]
+        projection = trace["reports"][0]["placement_projection"]
+        assert len(reviews) == len(answer["reviews"]) == len(inputs["placements"])
+        assert reviews.keys() == {row["id"] for row in inputs["placements"]}
+        for row in inputs["placements"]:
+            identity = row["id"]
+            entry = entries[identity]
+            assert row["entry"] == entry and row["reason"] == reasons[identity] == PLACEMENT_REASON
+            assert row["reason_hash"] == reviews[identity]["reason_hash"] == digest(row["reason"])
+            assert row["destination"] == ("first" if identity in selection["first"] else "details")
+            proof = admissions[identity]
+            public = projection[identity]
+            assert public["destination"] == (
+                "first" if identity in report["first_screen"] else "details"
+            )
+            if arm == "hold-placement" and entry["route"] == "commercial":
+                assert proof["status"] != "bound" and public["status"] != "bound"
+                assert public["public_reason"] == HOLD_REASON
+            else:
+                field, value, _ = PLACEMENT_BASES[entry["route"]]
+                assert proof["status"] == public["status"] == "bound"
+                assert proof["basis"] == [{"kind": "field", "field": field}]
+                assert public["public_reason"] == entry[field] == value
+        independent.append(
+            {
+                "selection_receipt": previous["id"],
+                "placement_receipt": call["id"],
+                "placement_answer_hash": call["answer_hash"],
+                "input_hash": call["input_hash"],
+                "input_tokens": call["input_tokens"],
+                "output_tokens": call["output_tokens"],
+                "admissions": admissions,
+            }
+        )
+    # The fixed public fixture asks a fresh editorial reason for every actual
+    # ranked opinion. A change that silently avoids the independent stage is
+    # not a passing M2 capture.
+    assert len(independent) == 1
+    assert len(independent[0]["admissions"]) == len(report["first_screen"])
+    return independent
+
+
 def seal_first(out, wire, plan, control, _):
     api = blind.read(out / "api-first.json")
     report, trace, chapter = (api[k] for k in ("report", "trace", "chapter"))
@@ -281,6 +413,8 @@ def seal_first(out, wire, plan, control, _):
     for row in capture["wire"]:
         schema, inputs, system, answer = unpack(row)
         assert answer == candidate_reply(schema, inputs, system, arm)
+    placement = verify_placement_capture(capture, arm)
+    m1.save(out / "placement-check.json", placement)
     observations = m1.observe_view(report, screen, chapter, api["catalog"])
     expected = {
         ("literary", 1): "pending" if arm == "hold-fact" or arm in MIXED else "kept",
@@ -418,12 +552,16 @@ def seal_first(out, wire, plan, control, _):
     # Candidate protocol is checked by the exact current implementation, not
     # by the old build. Full anonymous intake remains conditional on real input.
     replay = "not_applicable: controlled partial or withheld grade"
-    if arm in {"hold-grade-fact", "hold-grade-quote"}:
+    if arm in {"hold-grade", "hold-grade-fact", "hold-grade-quote", "hold-placement"}:
         assert report["status"] == "partial" and len(report["first_screen"]) == 2
-        problem = GRADE_FACT_CONFLICT if arm == "hold-grade-fact" else GRADE_INSUFFICIENT
-        marker = "门外始终无人发声" if arm == "hold-grade-fact" else "月光照在铜钥匙上"
-        assert scored[0]["reason"] == problem
-        assert marker not in str(report) and marker not in str(trace)
+        if arm in {"hold-grade-fact", "hold-grade-quote"}:
+            problem = GRADE_FACT_CONFLICT if arm == "hold-grade-fact" else GRADE_INSUFFICIENT
+            marker = "门外始终无人发声" if arm == "hold-grade-fact" else "月光照在铜钥匙上"
+            assert scored[0]["reason"] == problem
+            assert marker not in str(report) and marker not in str(trace)
+        if arm == "hold-placement":
+            assert all(g["score"] == 7 for g in report["assessments"])
+            assert any("排序理由" in gap for gap in report["gaps"])
         plan.chapter_version = chapter["version"]
         req, catalog, scope = product_replay.held_task(plan, capture, chapter)
         session = ReadReplay(plan, capture, req, catalog)
@@ -445,7 +583,7 @@ def seal_first(out, wire, plan, control, _):
                 },
             )
         else:
-            raise AssertionError("A held grade entered the quality sample")
+            raise AssertionError("A held report entered the quality sample")
     if report["status"] == "complete" and arm in {
         "normal",
         "augment-evidence",
@@ -540,6 +678,7 @@ def seal_first(out, wire, plan, control, _):
         "human_reviews": 0,
         "actual_provider_revision": None,
         "product_replay": replay,
+        "placement_check_receipts": [row["placement_receipt"] for row in placement],
     }
     m1.save(out / "first-summary.json", summary)
     m1.save(
