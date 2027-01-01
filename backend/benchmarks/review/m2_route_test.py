@@ -28,7 +28,7 @@ def candidate_reply(schema, inputs, system, control):
     result = fixture_answer(
         schema, inputs, system, os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
     )
-    if schema == "Draft" and control == "augment-evidence":
+    if schema == "Draft" and control in {"augment-evidence", "augment-multi-source"}:
         for item in result["candidates"]:
             if item["evidence"][0]["quote"] == BAR:
                 item["effect"] = "门外有人轻轻咳了一声，落闩后的停手让戒备和期待同时可见"
@@ -49,7 +49,9 @@ def candidate_reply(schema, inputs, system, control):
                 if control == "hold-fact" and item["id"].startswith("literary."):
                     claim.update(relation="unresolved", sources=[])
                 fields[0]["claims"].append(claim)
-            if control == "augment-evidence" and item["id"].startswith("literary."):
+            if control in {"augment-evidence", "augment-multi-source"} and item["id"].startswith(
+                "literary."
+            ):
                 fields[1]["claims"].append(
                     {
                         "assertion": SOUND.rstrip("。"),
@@ -65,6 +67,12 @@ def candidate_reply(schema, inputs, system, control):
                         "sources": [{"ref": "p2", "quote": SOUND, "start": 0}],
                     }
                 )
+                if control == "augment-multi-source":
+                    # Two distinct valid witnesses. The product stores both
+                    # in finding.evidence but binds the fact to the first.
+                    fields[1]["claims"][-1]["sources"].append(
+                        {"ref": "p2", "quote": SOUND[4:-1], "start": 4}
+                    )
             check["semantic"] = {"fields": fields, "advice_consistent": True}
     if (
         schema == "Grading"
@@ -179,9 +187,13 @@ def seal_first(out, wire, plan, control, _):
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
     preserved = audit_front(chapter, report, trace, wire, expected)
-    if arm == "augment-evidence":
+    if arm in {"augment-evidence", "augment-multi-source"}:
         lit = next(f for f in report["findings"] if f["route"] == "literary")
-        assert len(lit["evidence"]) == 2 and lit["evidence"][1]["quote"] == SOUND
+        assert len(lit["evidence"]) == (3 if arm == "augment-multi-source" else 2)
+        assert lit["evidence"][1]["quote"] == SOUND
+        if arm == "augment-multi-source":
+            assert lit["evidence"][2]["quote"] == SOUND[4:-1]
+            assert trace["reports"][0]["basis"][lit["id"]]["facts"][-1]["source"] == 1
     scored = [a for a in report["assessments"] if a["route"] == "commercial"]
     assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
     literary = [a for a in report["assessments"] if a["route"] == "literary"]
@@ -191,10 +203,14 @@ def seal_first(out, wire, plan, control, _):
     # Candidate protocol is checked by the exact current implementation, not
     # by the old build. Full anonymous intake remains conditional on real input.
     replay = "not_applicable: controlled partial or withheld grade"
-    if report["status"] == "complete" and arm in {"normal", "augment-evidence"}:
+    if report["status"] == "complete" and arm in {
+        "normal",
+        "augment-evidence",
+        "augment-multi-source",
+    }:
         plan.chapter_version = chapter["version"]
         text = m2_evidence.product_text(plan, capture)
-        if arm == "augment-evidence":
+        if arm in {"augment-evidence", "augment-multi-source"}:
             checks = {}
             for fault in (
                 "extra",
@@ -204,12 +220,16 @@ def seal_first(out, wire, plan, control, _):
                 "original_rewrite",
                 "fact_source_change",
                 "missing_check_seal",
+                "unwitnessed_valid_source",
             ):
                 changed = deepcopy(capture)
                 finding = next(f for f in changed["report"]["findings"] if f["route"] == "literary")
                 evidence = finding["evidence"]
                 if fault == "extra":
                     evidence.append(deepcopy(evidence[1]))
+                elif fault == "unwitnessed_valid_source":
+                    forged = {**evidence[1], "quote": SOUND[:4], "end": 4}
+                    evidence.append(forged)
                 elif fault == "wrong_paragraph":
                     evidence[1]["paragraph_id"] = evidence[0]["paragraph_id"]
                 elif fault == "outside":
