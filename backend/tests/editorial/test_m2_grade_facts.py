@@ -222,6 +222,7 @@ def test_grade_ledger_retains_facts_across_reconciled_chunks():
             "id": identity,
             "impact": "core",
             "kind": "keep",
+            "priority_reason": "取舍依据",
             "grades": [grade],
             "facts": [],
             "reason_sources": [row],

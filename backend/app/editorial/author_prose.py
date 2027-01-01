@@ -83,7 +83,7 @@ UNCERTAIN = re.compile(
 )
 
 
-def insertion_requested(lead, *, swap=False, fragment=False, include_ambiguous=True):
+def insertion_requested(lead, *, swap=False, fragment=False, quoted_object=False, include_ambiguous=True):
     """Find the governing instruction, keeping a reported or hypothetical use separate."""
     sentence = BOUNDARY.split(QUOTED.sub("“”", lead).rstrip(":。\r\n"))[-1]
     clause = sentence.rsplit(",", 1)[-1]
@@ -107,12 +107,32 @@ def insertion_requested(lead, *, swap=False, fragment=False, include_ambiguous=T
         # wording is still the directive's object without a terminal mark.
         # Reuse the existing action/target scope; a bare term or evaluation
         # without that manuscript-directed action is not an insertion.
-        return bool(verb and PROSE_TARGET.search(clause) and action_prefix(clause[: verb.start()])[1])
+        return bool(verb and (quoted_object or PROSE_TARGET.search(clause)) and action_prefix(clause[: verb.start()])[1])
     if not verb and include_ambiguous and clause.endswith("写"):
         # The object is the whole following sentence. The editor may qualify
         # the writing instruction without changing its object.
         verb = STANCE.search(clause)
     return bool(verb and action_prefix(clause[: verb.start()])[1])
+
+
+def explicit_quoted_supply(text, sources=()):
+    """An unbound quoted object of a positive supply action is not a term review.
+
+    The object is established by the actual quotation, not by a hand-picked
+    word for the destination or by an optional sentence-ending character.
+    Its existing action and negation rules are the same as the main guard.
+    """
+    for match in QUOTED.finditer(text):
+        words = match[0][1:-1].strip()
+        if not words or any(words in source for source in sources):
+            continue
+        tail = text[match.end():].lstrip(" \t　")
+        if (not tail or tail.startswith(SENTENCE_END)) and insertion_requested(
+            compact(text[:match.start()]), fragment=True, quoted_object=True,
+            include_ambiguous=False,
+        ):
+            return True
+    return False
 
 
 def unsafe_statement(text, sources, *, include_ambiguous=True):
@@ -139,7 +159,8 @@ def unsafe_statement(text, sources, *, include_ambiguous=True):
                 words
                 and (not tail or tail.startswith(SENTENCE_END))
                 and not any(words in source for source in sources)
-                and insertion_requested(compact(text[: passage.start()]), fragment=True, include_ambiguous=include_ambiguous)
+                and insertion_requested(compact(text[: passage.start()]), fragment=True,
+                                            quoted_object=not passage["bare"], include_ambiguous=include_ambiguous)
             ):
                 return True
             continue
@@ -529,3 +550,5 @@ def check_report(report):
         ):
             raise ModelFailure("评分理由与分值不一致，未发布本次报告")
     check_verdict_prose(report.get("verdict"), report.get("verdict_source_projection", {}))
+    from .placement_proof import check_public_placements
+    check_public_placements(report)

@@ -89,6 +89,8 @@ async def test_disposition_of_independent_keep_and_revisit_candidates(manuscript
                     cost="压缩可能削弱焦急感。",
                     impact="local" if case == "local" else "core",
                 )
+            if case == "copied":
+                second["priority_reason"] = reply["candidates"][0]["priority_reason"]
             reply["candidates"].append(second)
         if name == "Checks" and case != "merged":
             reply["checks"][1]["premises"] = []

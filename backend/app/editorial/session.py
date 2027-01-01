@@ -52,7 +52,7 @@ def private_intake(stage, schema):
     return (stage in {"read", "prefix"} and schema.__name__ == "ReadIntake") or (
         stage == "discover" and schema.__name__ == "ReadDiscovery"
     ) or (stage in {"cut", "revealed"} and schema.__name__ == "AtCut") or (
-        schema.__name__ == "Checks"
+        schema.__name__ in {"Checks", "PlacementAudit"}
     )
 
 def admit_answer(stage, schema, payload, answer):
@@ -90,10 +90,11 @@ def admit_answer(stage, schema, payload, answer):
         # identity context. Unknown IDs receive no excerpt exemption and
         # reconcile_selection still checks the entire exact identity set.
         entries = {entry["id"]: entry for entry in payload.get("entries", [])}
-        for row in scan.get("placements", []):
-            actual = entries.get(row["id"], {})
-            if unsafe_prose(row, evidence_literals(actual.get("reason_sources", []))):
-                raise ModelFailure(UNSAFE)
+        # A new free placement explanation is private until its actual
+        # already-verified basis or conditional independent audit is bound.
+        # Do not confuse raw collection with admission (including unsafe
+        # unbound supply that would evade a surface-language guard).
+        validated.establish_placement_intake(payload.get("entries", []))
         for row in scan.get("disputes", []):
             bound = [source for identity in row["ids"] for source in
                      entries.get(identity, {}).get("reason_sources", [])] if (

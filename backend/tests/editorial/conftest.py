@@ -126,11 +126,19 @@ def candidate_stimulus(schema, inputs, system, inject):
     """Keep the original M1 public response fixture untouched."""
     from benchmarks.review.stimuli import stimulus
 
+    if schema == "PlacementAudit":
+        return {"reviews": [{"id": row["id"], "reason_hash": row["reason_hash"],
+                              "coverage": "incomplete", "verdict": "pending", "segments": []}
+                             for row in inputs["placements"]]}
     reply = stimulus(schema, inputs, system, inject)
     if schema == "Checks":
         for item, check in zip(inputs["candidates"], reply["checks"], strict=True):
             check["semantic"] = synthetic_field_review(item)
     if schema == "Selection":
+        # Candidate fixture uses previously independently checked content.
+        entries = {item["id"]: item for item in inputs["entries"]}
+        for row in reply["placements"]:
+            row["reason"] = entries[row["id"]]["priority_reason"]
         # These samples predate score review. Explicitly supply the new
         # protocol's normal control per actual grade/finding pair; this is
         # an offline contract fixture, not a measured model judgment.
@@ -304,7 +312,7 @@ class OfflineEditor:
             return {
                 "first": ids[:2],
                 "disputes": [],
-                "placements": [{"id": s, "reason": "先核实听觉反差"} for s in ids],
+                "placements": [{"id": item["id"], "reason": item["priority_reason"]} for item in payload["entries"]],
                 "score_reviews": [
                     {
                         "grade_id": grade["id"],
@@ -318,6 +326,12 @@ class OfflineEditor:
                     for grade in item.get("grades", [])
                 ],
             }
+        if name == "PlacementAudit":
+            # Unbound new reasons held unless a test supplies genuinely
+            # explicit independent source-bound approval of its meaning.
+            return {"reviews": [{"id": row["id"], "reason_hash": row["reason_hash"],
+                                  "coverage": "incomplete", "verdict": "pending", "segments": []}
+                                 for row in payload["placements"]]}
         if name == "Ruling":
             change = self.ruling == "modify"
             replacement = test_candidate() if change else None

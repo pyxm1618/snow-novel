@@ -328,8 +328,9 @@ def test_structured_placement_does_not_exempt_reason(reason, safe):
     from app.editorial.policy import ModelFailure
     from app.editorial.publication import Selection, reconcile_selection
     from app.editorial.session import admit_answer
-    entries = [{"id": "a", "kind": "keep", "impact": "core", "reason_sources": []},
-               {"id": "b", "kind": "keep", "impact": "scene", "reason_sources": []}]
+    entries = [{"id": "a", "kind": "keep", "impact": "core", "reason_sources": [], "priority_reason": "取舍清晰"},
+               {"id": "b", "kind": "keep", "impact": "scene", "reason_sources": [],
+                "priority_reason": reason if safe else "本项原已核评价"}]
     reply = {"placements": [{"id": "a", "reason": "取舍清晰", "arrangement": "first"},
                             {"id": "b", "reason": reason, "arrangement": "details"}],
              "first": ["a"], "disputes": [], "score_reviews": []}
@@ -338,8 +339,11 @@ def test_structured_placement_does_not_exempt_reason(reason, safe):
         ranking = reconcile_selection(admitted, entries)
         assert ranking.first == ["a"] and ranking.choices["b"] == reason
     else:
-        with pytest.raises(ModelFailure):
-            admit_answer("priority", Selection, {"entries": entries}, reply)
+        admitted = admit_answer("priority", Selection, {"entries": entries}, reply)
+        assert admitted.placement_admissions["b"]["status"] != "bound"
+        ranking = reconcile_selection(admitted, entries)
+        assert "b" in ranking.held_reasons and reason not in ranking.choices["b"]
+        assert ranking.first == ["a"]
 
 
 @pytest.mark.parametrize("arm", ["phonetics", "layout", "different-object", "mixed-prose", "mixed-platform", "false-destination"])
@@ -377,7 +381,12 @@ async def test_real_selection_placement_and_final_report(manuscript, provider, m
         assert seal["placement"]["placements"][0]["arrangement"] == "first"
     else:
         report = await begin(manuscript)
-        assert report["status"] == "failed" and not report["first_screen"]
+        if arm == "false-destination":
+            assert report["status"] == "failed" and not report["first_screen"]
+        else:
+            assert report["status"] == "partial" and report["first_screen"]
+            assert all(a["score"] == 7 for a in report["assessments"])
+            assert any("排序理由" in gap for gap in report["gaps"])
         assert rationale not in str(report)
 
 
@@ -400,18 +409,34 @@ def test_explicit_manuscript_insertion_uses_object_not_terminal_punctuation(word
     from app.editorial.session import admit_answer
     sources = [source] if source else []
     assert unsafe_prose(words, sources) is not safe
-    entry = {"id": "x", "reason_sources": [{"quote": item} for item in sources]}
+    entry = {"id": "x", "kind": "keep", "priority_reason": words if safe else "原已核评价",
+             "reason_sources": [{"quote": item, "source_id": f"source.{i}"} for i, item in enumerate(sources)]}
     reply = {"placements": [{"id": "x", "reason": words, "arrangement": "first"}],
              "first": ["x"], "disputes": [], "score_reviews": []}
     ending = {**test_candidate(), "id": "x", "status": "verified", "reason": words,
               "evidence": [{"quote": item} for item in sources], "counter": []}
-    review = {"findings": [ending], "assessments": [], "front": []}
+    from app.editorial.placement_proof import project_public_placement
+    # Current assembly requires the actual verified placement projection.
+    # For a positive source-bound control the previous *verified* field is
+    # the legitimate editorial text; never grant that provenance to a newly
+    # supplied unsafe reason.
+    if safe:
+        ending["priority_reason"] = words
+    else:
+        ending["reason"] = ending["priority_reason"]
+    review = {"findings": [ending], "assessments": [], "front": [], "first_screen": ["x"]}
+    proof = project_public_placement(
+        {"id": "x", "status": "bound", "basis": [{"kind": "field", "field": "priority_reason"}]},
+        ending, review["first_screen"]
+    )
+    review["placement_projection"] = {"x": proof}
     if safe:
         admit_answer("priority", Selection, {"entries": [entry]}, reply)
         check_report(review)
     else:
-        with pytest.raises(ModelFailure):
-            admit_answer("priority", Selection, {"entries": [entry]}, reply)
+        admitted = admit_answer("priority", Selection, {"entries": [entry]}, reply)
+        assert admitted.placement_admissions["x"]["status"] != "bound"
+        ending["reason"] = words
         with pytest.raises(ModelFailure):
             check_report(review)
 

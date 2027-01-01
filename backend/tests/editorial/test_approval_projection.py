@@ -173,8 +173,12 @@ async def test_approval_is_not_a_raw_receipt(manuscript, provider, monkeypatch, 
         return
     assert len(trace["reports"]) == 1, (report["status"], report["error"], [(c["key"], c["status"]) for c in trace["calls"]])
     assert any(f["route"] == "literary" and f["status"] == "verified" for f in report["findings"]) or arm == "dispute"
-    if arm in {"supported", "approved-echo", "grade-valid-claim", "placement"}:
+    if arm in {"supported", "approved-echo", "grade-valid-claim"}:
         assert report["status"] == "complete" and len(report["first_screen"]) == 2
+    if arm == "placement":
+        assert report["status"] == "partial" and len(report["first_screen"]) == 2
+        assert all(grade["score"] == 7 for grade in report["assessments"])
+        assert any("排序理由" in gap for gap in report["gaps"])
     if arm == "approved-echo":
         commercial = next(f for f in report["findings"] if f["route"] == "commercial")
         assert commercial["reason"] == commercial["effect"]

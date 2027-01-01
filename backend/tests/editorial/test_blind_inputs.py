@@ -161,7 +161,7 @@ async def test_a_partial_selection_grade_needs_the_correct_anchors_for_each_find
         )
 
 
-@pytest.mark.parametrize("previous_template", ["editorial-4", "editorial-6", "editorial-7", "editorial-8", "editorial-9", "editorial-10", "editorial-11", "editorial-12", "editorial-13", "editorial-14", "editorial-15", "editorial-16", "editorial-17", "editorial-18", "editorial-19"])
+@pytest.mark.parametrize("previous_template", ["editorial-4", "editorial-6", "editorial-7", "editorial-8", "editorial-9", "editorial-10", "editorial-11", "editorial-12", "editorial-13", "editorial-14", "editorial-15", "editorial-16", "editorial-17", "editorial-18", "editorial-19", "editorial-20"])
 async def test_previous_template_queue_and_resume_are_fenced_but_history_remains_readable(
     manuscript, provider, monkeypatch, previous_template
 ):

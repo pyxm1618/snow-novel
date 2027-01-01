@@ -2,9 +2,9 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, PrivateAttr, StringConstraints, ValidationError, field_validator
 
 from .assessment import ObservedFact, ReviewLane
 from .author_prose import CONFLICT, opposite_direction, unsafe_prose
@@ -14,6 +14,10 @@ from .evidence_projection import grade_submission, selection_projection, verifie
 from .first_read import Short
 from .grade_quotes import EditorialSpanProof, reason_spans
 from .models import Artifact
+from .placement_proof import (
+    AUDIT as PLACEMENT_AUDIT, HOLD_REASON, PlacementAudit, apply_audit, destination,
+    prepare_audit, project_public_placement, render_basis,
+)
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .reading import CITATION_CONTEXT_RADIUS
 from .session import groups
@@ -25,7 +29,7 @@ COMPARE = """意见已经逐条核实，现在只决定已核 ID 的去向，不
 相同事实肯否相反、同一行为被当作守诺又当成无依据变节、评分理由与意见方向相反，列入 disputes，给具体 ID 和原因。
 同一事实下有条件的审美或商业分歧可以并列，不作为事实冲突。
 比较哪处直接改变本次核心目标或容易造成重要误改，其次才是场景、润色与校对。按优先级选一至三项放在 first，
-优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。排序对象就是本次 entries 中的已核意见 ID，而不是手稿段落。placements 可独立声明 arrangement（first 或 details，必须与 first 清单对应）；reason 只写支持这一编排的完整编辑判断，不再用自由叙述写“把某物放在某处”作冒号引述前言。服务端按实际选中状态形成首屏或详情的编排标识；理由内容仍逐字接受证据、替写与平台数据守门，结构标签不能免除任何检查。既有普通独立理由仍可使用。
+优先保住最值得留和最该重看之处。不强求两侧。对每个 ID 给一个取舍理由，说明为何在首屏或详情。排序对象就是本次 entries 中的已核意见 ID，而不是手稿段落。placements 可独立声明 arrangement（first 或 details，必须与 first 清单对应）；reason 尽量原样引用本 ID 已独立核实的评价字段（judgment/effect/condition/alternative/direction/cost/priority_reason）或实际原文，完整保留取舍含义；服务端按实际去向形成编排标识。确需自由表达时，保留完整理由并明确实际编辑对象，额外独立语义核对全文后才能使用；未核理由留待核，不以它决定排序。不得供应正文、引入新断言或平台预测；结构标签不能免核。
 独立核对每条 entries.grades：以当前稿、同一标准、十分制为范围，不把引用、假设、其他维度或旧稿分值当成本项结论。
 核查数值是否与理由主张及这个已核意见相容，理由明示数值上限或无分条件时不得认可相反的数字；纯审美不要求唯一正确分数。
 每个 grade 与关联 opinion ID 分别返回 score_reviews，compatible 表示未发现矛盾而非真人校准通过；contradicted 或 insufficient 只暂停该分，
@@ -40,7 +44,14 @@ class Dispute(Contract):
 
 class Placement(Contract):
     id: Short
-    reason: Short
+    reason: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
+
+    @field_validator("reason")
+    @classmethod
+    def substantive(cls, value):
+        if not value.strip():
+            raise ValueError("排序理由为空")
+        return value
     arrangement: Literal["first", "details"] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
@@ -97,6 +108,23 @@ class Selection(Contract):
     placements: list[Placement]
     first: list[Short] = Field(max_length=3)
     score_reviews: list[ScoreReview] = Field(default_factory=list)
+    _placement_admissions: dict = PrivateAttr(default_factory=dict)
+
+    @property
+    def placement_admissions(self):
+        """Private stage disposition; parsed JSON is not approval."""
+        return self._placement_admissions
+
+    def establish_placement_intake(self, packets):
+        ids = {p["id"] for p in packets}
+        returned = [p.id for p in self.placements]
+        if (set(returned) != ids or len(returned) != len(ids) or not set(self.first) <= ids
+                or len(set(self.first)) != len(self.first)
+                or any(p.arrangement is not None and p.arrangement != destination(p.id, self.first)
+                       for p in self.placements)):
+            raise ModelFailure("排序遗漏、重复或引用了未提交的意见")
+        self._placement_admissions, private = prepare_audit(self, packets)
+        return self._placement_admissions, private
 
 
 @dataclass
@@ -105,6 +133,8 @@ class Ranking:
     choices: dict[str, str]
     disputes: list[Dispute]
     held_scores: dict[str, str] = field(default_factory=dict)
+    held_reasons: dict[str, dict] = field(default_factory=dict)
+    placement_proofs: dict[str, dict] = field(default_factory=dict)
 
 
 def fact_identity(fact):
@@ -423,7 +453,7 @@ def valid_grade_audit(check, grade, packet):
     return grade_audit_issue(check, grade, packet, ledger) is None
 
 
-def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts=None):
+def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts=None, placement_admissions=None):
     ids = {p["id"] for p in group}
     first = answer.first
     reasons = {choice.id: choice.reason for choice in answer.placements}
@@ -441,6 +471,17 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
         )
     ):
         raise ModelFailure("排序遗漏、重复或引用了未提交的意见")
+    if placement_admissions is None:
+        placement_admissions, _ = answer.establish_placement_intake(group)
+    if set(placement_admissions) != ids:
+        raise ModelFailure("排序理由的独立核对身份未完整对账")
+    bound_reasons = {
+        p["id"]: render_basis(placement_admissions[p["id"]], p) for p in group
+    }
+    held_reasons = {
+        p["id"]: placement_admissions[p["id"]]
+        for p in group if not bound_reasons[p["id"]]
+    }
     # A placement cannot reverse the candidate it nominates, even if no
     # dispute was declared. Let the usual suspension logic pause its grades.
     conflicts = [
@@ -450,10 +491,35 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
     ]
     held = disputed | {d.ids[0] for d in conflicts}
     eligible = [p for p in group if p["id"] not in held]
-    first = [identity for identity in first if identity not in held]
+    eligible_first = [identity for identity in first if identity not in held]
+    # Failure to prove a fresh rationale must not erase the old hard
+    # contract: a proposed first screen that deliberately hides every core
+    # finding is invalid, not permission for the fallback to accept it.
+    if (eligible_first and any(p["impact"] == "core" for p in eligible)
+            and not any(p["impact"] == "core" and p["id"] in eligible_first for p in eligible)):
+        raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
+    first = [identity for identity in eligible_first if identity not in held_reasons]
+    # A held rationale cannot determine placement. Preserve valid siblings,
+    # fill only the missing already-requested slots from checked facts/impact/
+    # nomination in stable input order, not the unsafe free reason.
+    missing_slots = min(3, len(answer.first)) - len(first)
+    if missing_slots > 0 and held_reasons:
+        by_impact = {"core": 0, "scene": 1, "local": 2}
+        candidates = sorted(
+            (p for p in eligible if p["id"] not in first),
+            key=lambda p: (by_impact.get(p["impact"], 3), not p.get("nominated", False)),
+        )
+        first.extend(p["id"] for p in candidates[:missing_slots])
+    # Compare actual verified reasoning, never unverified free prose. An
+    # exact already verified field can distinguish the two directions.
+    reasons = {identity: value or "" for identity, value in bound_reasons.items()}
     if final and answer.first and (item := retained_nomination(eligible, first, reasons)):
         first.append(item["id"])
-        reasons[item["id"]] = "保留已核实的核心提名。" + item["priority_reason"]
+        reasons[item["id"]] = item["priority_reason"]
+        placement_admissions[item["id"]] = {
+            **placement_admissions[item["id"]], "origin": "server_retained_nomination",
+            "status": "bound", "basis": [{"kind": "field", "field": "priority_reason"}],
+        }
     if eligible and not answer.first:
         raise ModelFailure("存在有效意见但没有选出主判断")
     if (
@@ -462,17 +528,11 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
         and not any(p["impact"] == "core" and p["id"] in first for p in eligible)
     ):
         raise ModelFailure("影响核心取舍的意见全部被降到详情，首屏待核")
-    # A new factual error in the placement does not disprove the checked
-    # opinion. Keep the original response in the receipt, not as its rationale.
-    if opinions:
-        for identity, reason in reasons.items():
-            if issue := reason_issue([opinions[identity]], reason, "排序理由"):
-                reasons[identity] = issue
-            else:
-                position = "首屏优先依据" if identity in first else "详情保留依据"
-                reasons[identity] = verified_explanation(
-                    reason, [opinions[identity].finding], position
-                )
+    # Public content remains the actual previously checked evaluation. The
+    # destination is independently typed, rather than a free-form prefix.
+    for p in group:
+        identity = p["id"]
+        reasons[identity] = render_basis(placement_admissions[identity], p) or HOLD_REASON
     expected = {(g["id"], p["id"]): (g, p) for p in group for g in p.get("grades", [])}
     seen = {}
     for check in answer.score_reviews:
@@ -505,7 +565,7 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
     disputes = [
         Dispute(ids=d.ids, reason="所列意见的事实或取舍存在待核分歧") for d in answer.disputes
     ]
-    return Ranking(first, reasons, [*disputes, *conflicts], held_scores)
+    return Ranking(first, reasons, [*disputes, *conflicts], held_scores, held_reasons, placement_admissions)
 
 
 async def rank(session, route, opinions, nominated=(), scores=()):
@@ -517,6 +577,7 @@ async def rank(session, route, opinions, nominated=(), scores=()):
     packets = []
     for op in available:
         packet = op.packet()
+        packet["alternative"] = op.finding.alternative
         packet["nominated"] = op.finding.id in nominated
         packet["reason_sources"] = [
             {
@@ -557,6 +618,8 @@ async def rank(session, route, opinions, nominated=(), scores=()):
     chosen = {}
     disputes = []
     held_scores = {}
+    held_reasons = {}
+    placement_proofs = {}
     level = 0
     while packets:
         chunks = list(groups(packets, session.rate.input_limit * 2 // 3))
@@ -574,13 +637,24 @@ async def rank(session, route, opinions, nominated=(), scores=()):
                 },
                 Selection,
             )
+            admissions, private = response.establish_placement_intake(chunk)
+            audit_receipt = None
+            if private:
+                audit, audit_receipt = await session.invoke(
+                    route, "placement_check", f"{level}.{i}", PLACEMENT_AUDIT,
+                    {"placements": private}, PlacementAudit,
+                )
+                apply_audit(response, chunk, admissions, audit)
             result = reconcile_selection(
                 response,
                 chunk,
                 final=len(chunks) == 1,
                 opinions=by_identity,
                 grade_facts=grade_facts,
+                placement_admissions=admissions,
             )
+            held_reasons.update(result.held_reasons)
+            placement_proofs.update(result.placement_proofs)
             chosen.update(result.choices)
             disputes.extend(result.disputes)
             held_scores.update(result.held_scores)
@@ -593,12 +667,15 @@ async def rank(session, route, opinions, nominated=(), scores=()):
                     "receipt": receipt["id"],
                     "raw_answer_hash": receipt["answer_hash"],
                     "placement": selection_projection(response),
+                    "placement_admissions": admissions,
+                    "placement_audit_receipt": audit_receipt["id"] if audit_receipt else None,
+                    "placement_audit_hash": audit_receipt["answer_hash"] if audit_receipt else None,
                 },
             )
             by_id = {p["id"]: p for p in chunk}
             advanced.extend(by_id[identity] for identity in result.first)
         if len(chunks) == 1:
-            return Ranking([p["id"] for p in advanced], chosen, disputes, held_scores)
+            return Ranking([p["id"] for p in advanced], chosen, disputes, held_scores, held_reasons, placement_proofs)
         if len(advanced) >= len(packets):
             raise ModelBlocked("无法在当前窗口内比较完整候选，请扩大已核窗口")
         packets = advanced
@@ -616,6 +693,8 @@ async def shortlist(session, lane):
     if len(packed([op.packet() for op in eligible])) <= session.rate.input_limit // 2:
         return eligible
     result = await rank(session, lane.route, eligible)
+    if result.held_reasons:
+        lane.gaps.append(f"{lane.route} 有 {len(result.held_reasons)} 项排序理由未获独立核对")
     suspend(lane.opinions, result.disputes, [])
     return [
         op for op in eligible if op.finding.id in result.first and op.finding.status == "verified"
@@ -905,6 +984,8 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
     joint = "revision_joint" if correction else "joint"
     ranked = await rank(session, joint, items, nominated, scores)
     suspend(items, ranked.disputes, scores)
+    if ranked.held_reasons:
+        gaps.append(f"有 {len(ranked.held_reasons)} 项排序理由未获独立核对，未用其新理由决定去向")
     for grade in scores:
         if grade.score is not None and grade.id in ranked.held_scores:
             grade.score = None
@@ -934,6 +1015,18 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
         raise ModelFailure("首屏包含未核判断")
     if not verified:
         gaps.append("没有足够依据形成定论")
+    placement_projection = {}
+    for op in items:
+        if op.finding.status != "verified":
+            continue
+        proof = ranked.placement_proofs.get(op.finding.id)
+        projected = project_public_placement(
+            proof or {}, op.finding.model_dump(mode="json"), ranked.first
+        )
+        if projected is None:
+            raise ModelFailure("正式编排理由无法从已核意见与实际去向重建")
+        placement_projection[op.finding.id] = projected
+        ranked.choices[op.finding.id] = projected["public_reason"]
     decisions = [*failures, *[disposition(op, ranked) for op in items]]
     decisions.extend(
         {
@@ -958,6 +1051,7 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
         "first_screen": ranked.first,
         "lane_gaps": lane_gaps,
         "reading_origin": str(session.run_id),
+        "placement_projection": placement_projection,
         "gaps": list(dict.fromkeys(gaps)),
         "findings": [op.finding.model_dump(mode="json") for op in items],
         "assessments": [s.model_dump(mode="json") for s in scores],
