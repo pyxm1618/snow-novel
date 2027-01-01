@@ -315,6 +315,17 @@ def route_data(out, expected_status="complete", fault=None, interaction_control=
             f.read(8) == b"\x89PNG\r\n\x1a\n" and p.stat().st_size > 64,
             "missing actual PNG viewport",
         )
+    # The original six sealed artifacts remain mandatory. The viewport itself
+    # binds every additional optical PNG by identity and SHA-256.
+    if str(ROOT / "backend") not in sys.path:
+        sys.path.insert(0, str(ROOT / "backend"))
+    from benchmarks.review.m1_route_paint import verify_paint_artifacts
+
+    optical = verify_paint_artifacts(out, screen)
+    check(
+        s["D"]["optical"] == first_summary["D"]["optical"] == optical,
+        "missing or changed text-mask optical witness",
+    )
     run = cap["report"]["run_id"]
     check(
         run
@@ -665,7 +676,45 @@ def trace_data(out, route, fault=None, interaction_control=None):
         "route and trace disagree on visible semantic fields",
     )
     fault_proof = None
-    if fault is not None:
+    if fault == "transparent-judgment":
+        literary = [
+            row
+            for row in ledger["candidates"]
+            if row.get("published_finding")
+            and row["published_finding"]["route"] == "literary"
+        ]
+        check(
+            len(literary) == 1
+            and not field_diffs
+            and not layout
+            and s["viewport_status"] == "partial"
+            and gaps,
+            "transparent judgment was treated as an observed mismatch or complete",
+        )
+        row = literary[0]
+        ident = row["published_finding"]["id"]
+        raw = cards[ident]["fields"]["judgment"]
+        check(
+            "judgment" not in cards[ident]["visible_fields"]
+            and raw["fully_visible"] is False
+            and raw["paint"]["status"] == "not_visible"
+            and raw["paint"]["reason"] == "computed_hidden_or_zero_effective_opacity"
+            and raw["text"] == front[ident]["judgment"]
+            and "judgment" not in row["api_vs_visible"]["matched_fields"]
+            and any(
+                g["field"] == "judgment"
+                for g in row["api_vs_visible"]["measurement_gaps"]
+            ),
+            "transparent text was incorrectly credited as read",
+        )
+        fault_proof = {
+            "id": ident,
+            "field": "judgment",
+            "raw_heading": raw["text"],
+            "measurement": "unobserved",
+            "reason": raw["paint"]["reason"],
+        }
+    elif fault is not None:
         expected = "kind" if fault == "reverse-kind" else "judgment"
         # Require the *actual* rendered heading, API identity and trace to bind to
         # the literary keep card. A synthetic copy-control pass is not sufficient.

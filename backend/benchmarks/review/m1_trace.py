@@ -13,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from benchmarks.review import trace
+from benchmarks.review.m1_route_paint import METHOD, demonstrated, verify_paint_artifacts
 from benchmarks.review.m1_trace_controls import run_controls
 from benchmarks.review.replay import same
 
@@ -129,7 +130,19 @@ def viewport(report, evidence):
         visible = card.get("visible_fields")
         if not isinstance(visible, list) or len(set(visible)) != len(visible):
             raise ValueError("invalid DOM visibility record")
-    return result
+    method = evidence.get("paint_witness") or {}
+    # Old geometry-only captures cannot now stand in for actual optical proof.
+    return {
+        ident: {
+            **card,
+            "_requires_paint": True,
+            "_paint_restored": method.get("method") == METHOD
+            and method.get("dom_restored") is True
+            and isinstance(method.get("original_sha256"), str)
+            and method.get("original_sha256") == method.get("restored_sha256"),
+        }
+        for ident, card in result.items()
+    }
 
 
 def layout_differences(api_ids, dom_ids):
@@ -159,6 +172,10 @@ def read_visible_field(card, field):
             return None, "raw_dom_missing", None
         return None, "not_visible_or_not_sampled", None
     text = raw.get("text")
+    if card.get("_requires_paint") and not demonstrated(raw, card.get("_paint_restored")):
+        p = raw.get("paint")
+        reason = p.get("reason") if isinstance(p, dict) else None
+        return None, "paint_unobserved:" + (reason or "missing_or_unverified_witness"), text
     if field not in card.get("visible_fields", []) or raw.get("fully_visible") is not True:
         return None, "not_fully_visible", text
     if not isinstance(text, str):
@@ -732,6 +749,8 @@ def main(argv=None):
         return 2
     capture, view = (q.read_bytes() for q in (a.capture, a.viewport))
     capture_doc, view_doc = json.loads(capture), json.loads(view)
+    if view_doc.get("paint_witness"):
+        verify_paint_artifacts(a.viewport.parent, view_doc)
     ledger = build(capture_doc, view_doc)
     ledger["input_sha256"] = {
         "capture": hashlib.sha256(capture).hexdigest(),

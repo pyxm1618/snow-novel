@@ -239,17 +239,65 @@ def make_route_fixture(gate, out, fault=None):
     judgment = (
         "删除抽回半寸的动作" if fault == "reverse-judgment" else report["front"][0]["judgment"]
     )
+    # Explicit unit-only optical metadata, not a browser claim.
+    from benchmarks.review.m1_route_paint import METHOD, verify_paint_artifacts
+
     fields = {
-        k: {"text": v, "fully_visible": True}
+        k: {
+            "text": v,
+            "fully_visible": True,
+            "geometry_visible": True,
+            "paint": {
+                "status": "observed",
+                "reason": "unit_projection",
+                "styles": [
+                    {
+                        "display": "block",
+                        "visibility": "visible",
+                        "ancestor_display_hidden": False,
+                        "ancestor_visibility_visible": True,
+                        "effective_opacity": 1,
+                        "text_fill_alpha": 1,
+                    }
+                ],
+                "texts": [{"geometry_visible": True, "boxes": [[0, 0, 1, 1]], "style": 0}],
+                "witness": {
+                    "path": f"paint-witness/0-{k}.png",
+                    "changed_pixels_by_grapheme": [1],
+                    "restored_pixel_changes_by_grapheme": [0],
+                },
+            },
+        }
         for k, v in (("kind", heading), ("judgment", judgment))
     }
+    (out / "paint-witness").mkdir()
+    # Unit fixture tests binding/consumption only; it never supplies the real route.
+    for name in (
+        "first-screen.png",
+        "paint-witness/restored.png",
+        "paint-witness/0-kind.png",
+        "paint-witness/0-judgment.png",
+    ):
+        (out / name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"test" * 20)
+    for f in fields.values():
+        w = f["paint"]["witness"]
+        w["sha256"] = gate.sha(out / w["path"])
     screen = {
         "run_id": "run",
         "report_revision": 1,
         "ui_received_same_first_report": True,
         "mode": "browser",
-        "width": 800,
-        "height": 600,
+        "width": 1440,
+        "height": 900,
+        "dpr": 1,
+        "paint_witness": {
+            "method": METHOD,
+            "dom_restored": True,
+            "original_path": "first-screen.png",
+            "original_sha256": gate.sha(out / "first-screen.png"),
+            "restored_path": "paint-witness/restored.png",
+            "restored_sha256": gate.sha(out / "paint-witness/restored.png"),
+        },
         "scroll_y": 0,
         "panel_scroll": 0,
         "browser_fault": fault,
@@ -286,6 +334,7 @@ def make_route_fixture(gate, out, fault=None):
             "browser_fault": fault,
             "new_model_calls": 0,
             "observations": diffs,
+            "optical": verify_paint_artifacts(out, screen),
             "interaction_status": "unavailable",
             "interaction_stage": "source_control",
             "interaction_control": None,
@@ -627,3 +676,18 @@ def test_failed_later_action_nonzero_keeps_only_independently_sealed_first_repor
     )
     assert step["status"] == "failed" and not step.get("traceable_first_capture")
     assert "route" not in rejected["observations"]
+
+
+def test_route_gate_checks_each_bound_optical_witness_png(tmp_path):
+    gate = module()
+    out = tmp_path / "route"
+    make_route_fixture(gate, out)
+    assert gate.route_data(out)["interaction"]["status"] == "unavailable"
+    mask = out / "paint-witness/0-judgment.png"
+    original = mask.read_bytes()
+    mask.write_bytes(original + b"altered")
+    with pytest.raises(ValueError, match="Optical witness bytes differ"):
+        gate.route_data(out)
+    mask.unlink()
+    with pytest.raises(ValueError, match="Missing or linked optical witness"):
+        gate.route_data(out)

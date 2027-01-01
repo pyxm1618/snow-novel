@@ -69,49 +69,13 @@ async function run(){
   assert.deepEqual(uiReport,report);
   assert.equal(report.run_id,init.run_id);assert.equal(report.report_revision,1);
   save(dest,"api-first.json",{chapter,report,trace});
-  const view=await panel.evaluate(panel=>{
-    const panelBox=panel.getBoundingClientRect();
-    const geometry=el=>{
-      if(!el) return null;
-      const r=el.getBoundingClientRect(), hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
-      const clip={left:Math.max(0,panelBox.left), right:Math.min(innerWidth,panelBox.right),
-        top:Math.max(0,panelBox.top), bottom:Math.min(innerHeight,panelBox.bottom)};
-      const dims=r.height>0 && r.width>0; const intersects=dims && r.bottom>clip.top && r.top<clip.bottom && r.right>clip.left && r.left<clip.right;
-      const fully_visible=intersects && r.top>=clip.top-0.5 && r.bottom<=clip.bottom+0.5 && r.left>=clip.left-0.5 && r.right<=clip.right+0.5
-          && el.scrollHeight<=el.clientHeight+1 && el.scrollWidth<=el.clientWidth+1 && !!hit && el.contains(hit);
-      return {text:el.innerText,intersects,fully_visible,rect:[r.x,r.y,r.width,r.height]};
-    };
-    const cards=[...panel.querySelectorAll(".report > .critique")].map(c=>{
-      const para=[...c.querySelectorAll(":scope > p")];
-      const line=label=>para.find(p=>p.querySelector("span")?.innerText===label);
-      const elems={kind:c.querySelector("h3"),judgment:c.querySelector("h4"),effect:para[0],condition:line("条件"),
-        priority_reason:line("优先"),cost:line("取舍"),quote:c.querySelector(".citation small")};
-      const fields=Object.fromEntries(Object.entries(elems).map(([k,v])=>[k,geometry(v)]));
-      const get=k=>fields[k]?.text??"";
-      const qt= get("quote"); const split=qt.indexOf("　");
-      // The display direction is a human-visible heading, not a CSS category.
-      // An unrecognized label is evidence of unavailable semantics, never
-      // inferred from style or the API.
-      const kindLabel=(get("kind").split("·",1)[0] || "").trim() || null;
-      const kinds={"值得留":"keep","再看看":"revisit","建议重看":"revisit",
-        "存疑":"question","文字校对":"proofread","设定冲突":"conflict","计划偏差":"plan"};
-      const visibleKind=fields.kind?.fully_visible===true;
-      const direction=visibleKind && kindLabel && Object.hasOwn(kinds,kindLabel) ? kinds[kindLabel] : null;
-      const cssKind=c.classList.contains("keep")===c.classList.contains("revisit") ? null :
-        c.classList.contains("keep") ? "keep":"revisit";
-      return {id:c.getAttribute("data-finding"),card:geometry(c),judgment:get("judgment"),effect:get("effect"),
-        condition:get("condition").replace(/^条件\s*/,""),priority_reason:get("priority_reason").replace(/^优先\s*/,""),
-        cost:get("cost").replace(/^取舍\s*/,""),quote:split<0?null:qt.slice(split+1),kind:direction,
-        kind_label:kindLabel,css_kind:cssKind,kind_label_status:!visibleKind?"not_visible":direction?"known":"unknown",
-        visible_fields:Object.keys(fields).filter(k=>fields[k]?.fully_visible),fields};
-    });
-    return {mode:"browser",width:innerWidth,height:innerHeight,scroll_y:scrollY,panel_scroll:panel.scrollTop,
-      dpr:devicePixelRatio,cards};
-  });
+  const {collectViewport,provePaint}=require("./m1_route_paint.cjs");
+  const view=await panel.evaluate(collectViewport);
+  const originalScreen=await page.screenshot({path:path.join(dest,"first-screen.png"),fullPage:false,animations:"disabled"});
+  await provePaint(page,panel,view,originalScreen,dest);
   const controlPath=path.join(tmp,"browser-control.json");
   const control=fs.existsSync(controlPath)?JSON.parse(fs.readFileSync(controlPath,"utf8")):null;
   save(dest,"viewport.json",{...view,browser_fault:control?.fault??null,run_id:report.run_id,report_revision:report.report_revision,ui_received_same_first_report:true,browser:browser.version()});
-  await page.screenshot({path:path.join(dest,"first-screen.png"),fullPage:false});
   const beforeJump=await identity(result), beforeTrace=await identity(result+"/trace");
   assert.deepEqual(beforeJump, report); assert.deepEqual(beforeTrace, trace);
   // The actual prior UI/API content was confirmed and is now immutable.

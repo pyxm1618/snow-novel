@@ -8,6 +8,36 @@ from benchmarks.review import m1_trace as t
 from benchmarks.review import m1_trace_controls as ctl
 
 
+def paint_projection(text, opacity=1):
+    # Unit projection only, not a fabricated real screenshot.
+    return {
+        "text": text,
+        "fully_visible": opacity > 0,
+        "geometry_visible": True,
+        "paint": {
+            "status": "observed" if opacity > 0 else "not_visible",
+            "reason": "unit_projection"
+            if opacity > 0
+            else "computed_hidden_or_zero_effective_opacity",
+            "styles": [
+                {
+                    "display": "block",
+                    "visibility": "visible",
+                    "ancestor_display_hidden": False,
+                    "ancestor_visibility_visible": True,
+                    "effective_opacity": opacity,
+                    "text_fill_alpha": 1,
+                }
+            ],
+            "texts": [{"geometry_visible": True, "boxes": [[0, 0, 1, 1]], "style": 0}],
+            "witness": {
+                "changed_pixels_by_grapheme": [1 if opacity > 0 else 0],
+                "restored_pixel_changes_by_grapheme": [0],
+            },
+        },
+    }
+
+
 def test_control_suite_uses_observed_deltas_not_scenario_labels():
     base, mutations = ctl.control_copies()
     pristine = copy.deepcopy(base)
@@ -62,13 +92,19 @@ def test_viewport_wrong_run_raises_and_hidden_text_is_not_an_observed_difference
         t.viewport(r, v)
     v.update(
         run_id="a",
+        paint_witness={
+            "method": "text-mask-raster-v1",
+            "dom_restored": True,
+            "original_sha256": "unit",
+            "restored_sha256": "unit",
+        },
         cards=[
             {
                 "id": "one",
                 "visible_fields": ["judgment"],
                 "judgment": "visible",
                 "cost": "folded",
-                "fields": {"judgment": {"text": "visible", "fully_visible": True}},
+                "fields": {"judgment": paint_projection("visible")},
             }
         ],
     )
@@ -189,3 +225,65 @@ def test_no_original_artifact_is_measurement_gap_not_zero(tmp_path):
     assert r["viewport_status"] == "unavailable"
     assert r["observed_api_dom_differences"] is None
     assert r["missing_artifacts"] == ["capture", "viewport"]
+
+
+def test_actual_browser_path_requires_raster_evidence_even_when_geometry_and_raw_text_agree():
+    r = {"run_id": "run", "report_revision": 1, "first_screen": ["card"]}
+    v = {
+        "mode": "browser",
+        "run_id": "run",
+        "report_revision": 1,
+        "width": 1440,
+        "height": 900,
+        "scroll_y": 0,
+        "panel_scroll": 0,
+        "cards": [
+            {
+                "id": "card",
+                "visible_fields": ["judgment"],
+                "fields": {"judgment": {"text": "same", "fully_visible": True}},
+            }
+        ],
+    }
+    card = t.viewport(r, v)["card"]
+    assert t.compare_front({"judgment": "same"}, card)["matched_fields"] == []
+    v["paint_witness"] = {
+        "method": "text-mask-raster-v1",
+        "dom_restored": True,
+        "original_sha256": "unit",
+        "restored_sha256": "unit",
+    }
+    v["cards"][0]["fields"]["judgment"] = paint_projection("same", opacity=0)
+    # Even an old/incorrect derived fully_visible marker cannot override optical evidence.
+    v["cards"][0]["fields"]["judgment"]["fully_visible"] = True
+    actual = t.compare_front({"judgment": "same"}, t.viewport(r, v)["card"])
+    assert actual["matched_fields"] == [] and actual["differences"] == []
+    assert actual["measurement_gaps"][0]["reason"].startswith("paint_unobserved:")
+    v["cards"][0]["fields"]["judgment"] = paint_projection("same")
+    assert t.compare_front({"judgment": "same"}, t.viewport(r, v)["card"])["matched_fields"] == [
+        "judgment"
+    ]
+
+
+def test_optical_witness_rejects_ancestor_hidden_fill_and_zero_contribution():
+    from benchmarks.review.m1_route_paint import demonstrated
+
+    original = paint_projection("示例")
+    assert demonstrated(original, True)
+    assert not demonstrated(original, False)
+    for key, value in (
+        ("effective_opacity", 0),
+        ("ancestor_display_hidden", True),
+        ("ancestor_visibility_visible", False),
+        ("text_fill_alpha", 0),
+    ):
+        altered = copy.deepcopy(original)
+        altered["paint"]["styles"][0][key] = value
+        assert not demonstrated(altered, True)
+    for key, value in (
+        ("changed_pixels_by_grapheme", [0]),
+        ("restored_pixel_changes_by_grapheme", [1]),
+    ):
+        altered = copy.deepcopy(original)
+        altered["paint"]["witness"][key] = value
+        assert not demonstrated(altered, True)

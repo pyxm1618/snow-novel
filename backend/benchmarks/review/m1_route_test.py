@@ -20,6 +20,7 @@ from psycopg.conninfo import conninfo_to_dict
 from app.editorial import gateway
 from app.editorial.policy import digest
 from benchmarks.review import blind
+from benchmarks.review.m1_route_paint import verify_paint_artifacts
 from benchmarks.review.stimuli import BAR, GOALS, SOUND, direct, stimulus
 from benchmarks.review.trace import audit_front, blind_reads, exchanges
 
@@ -75,6 +76,10 @@ def configure_site(folder):
             "reverse-kind": (
                 "? kinds[item.kind]",
                 '? (item.route === "literary" && item.kind === "keep" ? "建议重看" : kinds[item.kind])',
+            ),
+            "transparent-judgment": (
+                "<h4>{text.judgment}</h4>",
+                '<h4 style={item.route === "literary" ? {opacity: 0} : undefined}>{text.judgment}</h4>',
             ),
             "reverse-judgment": (
                 "<h4>{text.judgment}</h4>",
@@ -316,6 +321,7 @@ def seal_first(out, wire, plan, control):
     screen = blind.read(out / "viewport.json")
     assert (screen["run_id"], screen["report_revision"]) == (report["run_id"], 1)
     assert screen["scroll_y"] == screen["panel_scroll"] == 0
+    optical = verify_paint_artifacts(out, screen)
     observations = observe_view(report, screen)
     assert screen.get("browser_fault") == (control and control["fault"])
     binding = blind.read(out / "first-binding.json")
@@ -354,6 +360,7 @@ def seal_first(out, wire, plan, control):
             "new_model_calls": 0,
             "browser_fault": control and control["fault"],
             "observations": observations,
+            "optical": optical,
             "interaction_status": "pending",
             "interaction_control": binding["interaction_control"],
             "evidence": ["viewport.json", "first-screen.png", "first-binding.json"],
@@ -390,6 +397,11 @@ def finalize_interaction(out, summary, browser_rc):
         for name, value in seal["artifacts"].items()
     )
     assert summary == blind.read(out / "first-summary.json")
+    if "optical" in summary["D"]:
+        assert (
+            verify_paint_artifacts(out, blind.read(out / "viewport.json"))
+            == summary["D"]["optical"]
+        )
     path = out / "interaction.json"
     if not path.exists():
         assert browser_rc != 0, "Browser returned success without an interaction record"
