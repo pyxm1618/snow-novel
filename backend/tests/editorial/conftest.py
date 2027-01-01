@@ -130,6 +130,20 @@ def candidate_stimulus(schema, inputs, system, inject):
     if schema == "Checks":
         for item, check in zip(inputs["candidates"], reply["checks"], strict=True):
             check["semantic"] = synthetic_field_review(item)
+    if schema == "Selection":
+        # These samples predate score review. Explicitly supply the new
+        # protocol's normal control per actual grade/finding pair; this is
+        # an offline contract fixture, not a measured model judgment.
+        reply["score_reviews"] = [
+            {
+                "grade_id": grade["id"],
+                "opinion_id": item["id"],
+                "verdict": "compatible",
+                "reason": "受控合成答复：同一标准数值与理由一致",
+            }
+            for item in inputs["entries"]
+            for grade in item.get("grades", [])
+        ]
     return reply
 
 
