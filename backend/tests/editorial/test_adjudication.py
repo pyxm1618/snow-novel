@@ -256,7 +256,10 @@ async def test_explicit_lack_of_evidence_is_kept_for_the_right_route(manuscript,
     def missing(name, payload, system):
         answer = original(name, payload, system)
         if name == "Draft" and "商业网文编辑。" in system:
-            answer.update(candidates=[], gaps=["连载吸引力缺少栏目定位"])
+            answer.update(candidates=[], gaps=["连载吸引力缺少栏目定位"],
+                          gap_requests=[{"purpose": "platform_context",
+                                         "criterion_ids": [s["id"] for s in payload["task"]["standards"]],
+                                         "sources": []}])
         return answer
 
     provider.answer = missing

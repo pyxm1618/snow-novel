@@ -6,7 +6,7 @@ from pydantic import Field
 
 from .contracts import Assessment, CheckItem, Contract
 from .first_read import Short
-from .policy import ModelFailure
+from .policy import ModelFailure, digest
 from .standards import standard_id
 
 CHAPTER_ITEMS = ("专名", "标点", "重复与错漏字", "人物动机", "时间与物件", "规则", "伏笔与故事线")
@@ -67,7 +67,14 @@ def retain_inspections(lane, expected, inspections, key):
     for name in expected:
         check = received.get(name)
         status = check.status if check else "missing"
-        reason = check.reason if check else "本片没有提交核查结果"
+        # Inspection metadata is a reported check state, not independent
+        # proof of a free explanation; actual confirmed findings carry evidence.
+        reason = {
+            "checked": "已提交此项检查结果（意见另行逐项核验）",
+            "insufficient": "本片该项核查材料不足",
+            "inapplicable": "本片该项报告不适用",
+            "missing": "本片没有提交核查结果",
+        }[status]
         if status in {"missing", "insufficient"}:
             lane.gaps.append(f"完章检查 · {name} · {part} · {reason}")
         lane.inspections.append(
@@ -139,7 +146,6 @@ class Alignment(Contract):
 async def align_goal(session, score, opinions, replacements):
     """Earlier approval under the old goal is not evidence under the new one."""
     score.finding_ids = []
-    reasons = []
     for op in opinions:
         if op.finding.route != score.route or op.finding.status != "verified":
             continue
@@ -169,10 +175,13 @@ async def align_goal(session, score, opinions, replacements):
                     "stage": "goal_alignment",
                     "route": op.finding.route,
                     "receipt": receipt["id"],
-                    **alignment.model_dump(mode="json"),
+                    "raw_answer_hash": receipt["answer_hash"],
+                    "finding_id": alignment.finding_id,
+                    "criterion_id": alignment.criterion_id,
+                    "supported": alignment.supported,
+                    "reason_hash": digest(alignment.reason),
                 },
             )
-            reasons.append(alignment.reason)
             eligible = set(op.criterion_ids) - {score.criterion_id}
             if alignment.supported:
                 eligible.add(score.criterion_id)
@@ -181,4 +190,4 @@ async def align_goal(session, score, opinions, replacements):
             score.finding_ids.append(op.finding.id)
     if not score.finding_ids:
         score.score = None
-        score.reason = "新目标缺少已核实的本路依据" + ("。" + "。".join(reasons) if reasons else "")
+        score.reason = "新目标缺少已核实的本路同一标准依据，暂不评分"

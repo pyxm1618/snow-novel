@@ -4,6 +4,7 @@ No model is given a database handle or retrieval tools. Only the answer, never t
 provider's reasoning field or request headers, can become a step checkpoint.
 """
 
+import base64
 import json
 import re
 import time
@@ -13,6 +14,7 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from .intake import same_json
 from .policy import (
     ENDPOINT,
     REVIEW_TEMPLATE,
@@ -89,7 +91,7 @@ def minimum_prompt_tokens(raw: bytes, rate: Rate):
     return max(2, (content_size + rate.max_bytes_per_token - 1) // rate.max_bytes_per_token)
 
 
-def parse_receipt(raw: bytes, rate: Rate, reserved: int, minimum: int = 2):
+def parse_receipt(raw: bytes, rate: Rate, reserved: int, minimum: int = 2, *, capture=None):
     try:
         receipt = Response.model_validate(json.loads(raw, object_pairs_hook=strict_object))
     except ValueError, ValidationError, RecursionError:
@@ -129,6 +131,20 @@ def parse_receipt(raw: bytes, rate: Rate, reserved: int, minimum: int = 2):
                 answer = obj
         except ValueError, RecursionError:
             answer = None
+    answer_hash = None
+    if isinstance(content, str):
+        try:
+            content_bytes = content.encode("utf-8")
+            answer_hash = digest(content)
+        except UnicodeError:
+            answer = None
+        else:
+            if capture is not None:
+                capture.update(
+                    content_b64=base64.b64encode(content_bytes).decode("ascii"),
+                    wire_sha256=digest(content_bytes),
+                    answer_hash=answer_hash,
+                )
     meta = {
         "provider_id": receipt.id,
         "model": receipt.model,
@@ -139,14 +155,14 @@ def parse_receipt(raw: bytes, rate: Rate, reserved: int, minimum: int = 2):
         "cache_miss_tokens": miss,
         "reasoning_tokens": reasoning if type(reasoning) is int and reasoning >= 0 else None,
         "stop": stop if stop in {"stop", "length", "content_filter", "tool_calls"} else "unknown",
-        "answer_hash": digest(content) if isinstance(content, str) else None,
+        "answer_hash": answer_hash,
         "cost_upper_cny": str(rate.price(u.prompt_tokens, u.completion_tokens)),
         "status": "received" if answer else "invalid",
     }
     return meta, answer
 
 
-async def send(raw: bytes, key: str, rate: Rate):
+async def send(raw: bytes, key: str, rate: Rate, *, capture=None):
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(180, connect=10),
@@ -165,7 +181,9 @@ async def send(raw: bytes, key: str, rate: Rate):
         raise UnknownUsage from None
     if response.status_code != 200:
         raise UnknownUsage
-    return parse_receipt(response.content, rate, len(raw) + 1024, minimum_prompt_tokens(raw, rate))
+    return parse_receipt(
+        response.content, rate, len(raw) + 1024, minimum_prompt_tokens(raw, rate), capture=capture
+    )
 
 
 async def charge(ctx, scope_id, key, tokens, amount, token_limit, money_limit=None):
@@ -198,6 +216,24 @@ async def account(ctx, run_id, permit, max_tokens, tokens, cost):
     )
 
 
+def restore_original(saved, receipt, cached):
+    """Resume from the private original JSON bytes, never normalized content."""
+    try:
+        raw = base64.b64decode(saved["content_b64"], validate=True)
+        content = raw.decode("utf-8")
+        if (
+            digest(raw) != saved["wire_sha256"] or saved["wire_sha256"] != receipt["raw_wire_sha256"]
+            or digest(content) != saved["answer_hash"] or saved["answer_hash"] != receipt["answer_hash"]
+        ):
+            raise ValueError("receipt mismatch")
+        answer = json.loads(content, object_pairs_hook=strict_object)
+        if not isinstance(answer, dict) or not answer or not same_json(answer, cached):
+            raise ValueError("stored answer differs")
+        return answer
+    except (KeyError, TypeError, ValueError, UnicodeError, RecursionError):
+        raise ModelFailure("原始答卷回执与私有副本不一致，禁止自动重发") from None
+
+
 async def ask(
     job,
     *,
@@ -224,6 +260,7 @@ async def ask(
         or not isinstance(run_id, UUID)
     ):
         raise ModelFailure("无效的运行标识、调用键或预算")
+    editorial = purpose in {"review", "verify", "reader"}
     permit, rate = authorize(job.owner_id, job.book_id, purpose, allow_model, allow_pro)
     pinned = settings_ref(permit, rate)
     if policy_ref is not None and policy_ref != pinned:
@@ -272,6 +309,11 @@ async def ask(
                 raise ExternalUncertain("上次调用费用待核")
             cached = await latest(ctx, run_id, "answer", key)
             if cached and old.payload["status"] == "received":
+                if editorial:
+                    original = await latest(ctx, run_id, "answer_wire", key)
+                    if not original:
+                        raise ModelFailure("原始答卷私有回执缺失，禁止自动重发")
+                    return restore_original(original.payload, old.payload, cached.payload)
                 return cached.payload
             raise ModelFailure("已收到的答卷无效，禁止自动重发")
         await account(ctx, run_id, permit, max_tokens, token_cap, cost_cap)
@@ -284,13 +326,18 @@ async def ask(
         secret = api_key()
         await job.mark_external(ctx)
     started = time.monotonic()
+    original = {} if editorial else None
     try:
-        meta, answer = await send(raw, secret, rate)
+        meta, answer = await send(raw, secret, rate, capture=original)
     except UnknownUsage:
         raise ExternalUncertain("未收到可核对的用量回执，禁止自动重发") from None
     if answer is not None and response_schema is not None:
         try:
-            answer = response_schema.model_validate(answer).model_dump(mode="json")
+            validated = response_schema.model_validate(answer)
+            # Editorial receipt stores the actual parsed JSON; validation
+            # and typed projections are separate from original evidence.
+            if not editorial:
+                answer = validated.model_dump(mode="json")
         except ValidationError:
             meta["candidate_count"] = (
                 len(answer["candidates"]) if isinstance(answer.get("candidates"), list) else None
@@ -303,6 +350,8 @@ async def ask(
         "elapsed_ms": round((time.monotonic() - started) * 1000),
         "finished_at": now(),
     }
+    if original:
+        final["raw_wire_sha256"] = original["wire_sha256"]
     actual = meta["input_tokens"] + meta["output_tokens"]
     async with job.context(publish=True, check_versions=False) as ctx:
         identity = digest(meta["provider_id"])
@@ -335,6 +384,8 @@ async def ask(
                 },
             )
         await append(ctx, run_id, "call", final, key, 2)
+        if original:
+            await append(ctx, run_id, "answer_wire", original, key)
         if answer:
             await append(ctx, run_id, "answer", answer, key)
         elif stage in {"draft", "cross_draft"}:

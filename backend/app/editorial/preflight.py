@@ -3,11 +3,12 @@
 from decimal import Decimal
 
 from .anchors import adjoining_text
-from .assessment import CHECK, QUERY, SCORE, Checks, Draft, Grading, ProbeList, draft_instruction
+from .assessment import CHECK, QUERY, SCORE, Checks, Draft, Grading, draft_instruction
 from .discovery import form_checks, local_checks, needs_forms, standards
-from .first_read import Contrast, Impression, Read, read_instruction
+from .first_read import Contrast, Impression, ReadIntake, read_instruction
 from .gateway import serialize
 from .policy import ModelBlocked, authorize, settings_ref
+from .read_guard import READ_AUDIT, ReadDiscovery
 from .reading import tail, windows
 from .rubric import dimensions
 from .runs import purpose_for
@@ -23,7 +24,7 @@ def fixed_requests(session, scope, batches, routes):
     for route in routes:
         previous = []
         system = instruction(
-            read_instruction(session, route), Impression if route == "reader" else Read
+            read_instruction(session, route), Impression if route == "reader" else ReadIntake
         )
         for part in [*prefix, *batches]:
             yield (
@@ -52,19 +53,30 @@ def fixed_requests(session, scope, batches, routes):
             task["neutral_review"] = neutral_questions(
                 session.state["focus"], scope, session.request
             )
-        discovery = instruction(QUERY, ProbeList)
+        discovery = instruction(READ_AUDIT + "\n" + QUERY, ReadDiscovery)
         draft = instruction(draft_instruction(session, route), Draft)
         verify = instruction(CHECK, Checks)
+        previous = prefix[-1] if prefix else []
         for part in batches:
             observations = {"reread_turns": []}
             if needs_forms(session, route):
                 observations["form_checks"] = local_checks(checks, part)
             known = {"task": task, "observations": observations}
-            yield "校对与扩展查证", discovery, known
+            yield "校对与扩展查证", discovery, {
+                **known,
+                "core": [r.visible() for r in part],
+                "carry": [r.visible() for r in tail(previous)],
+                "read_receipt": "00000000-0000-0000-0000-000000000000",
+                "read_units": [],
+            }
+            previous = part
             edges, boundaries = adjoining_text(scope, part)
             review = {
                 **known,
-                "observations": {**observations, "boundaries": boundaries, "requested": []},
+                "observations": {
+                    **observations, "boundaries": boundaries, "requested": [],
+                    "first_read_role": "source_bound_hypotheses_not_verified_findings",
+                },
                 "core": [r.visible() for r in part],
                 "sources": [r.visible() for r in edges],
                 "gaps": scope.gaps,

@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from app.platform import Job, Stale
 
 from . import gateway
-from .author_prose import UNSAFE, unsafe_prose
+from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract, ReviewRequest
 from .policy import ModelBlocked, ModelFailure, Rate, digest, packed
 from .runs import change, lookup, purpose_for
@@ -40,6 +40,82 @@ def bound_semantic_echoes(answer, payload):
                 if claim["assertion"] in text:
                     claim["assertion"] = ""
     return answer
+
+
+
+def private_intake(stage, schema):
+    """Only the collected read and its independent intake are untrusted raw.
+
+    They are never returned as author-visible prose. The per-unit projector
+    consumes them before draft, score, candidate or publication are eligible.
+    """
+    return (stage in {"read", "prefix"} and schema.__name__ == "ReadIntake") or (
+        stage == "discover" and schema.__name__ == "ReadDiscovery"
+    ) or (stage in {"cut", "revealed"} and schema.__name__ == "AtCut") or (
+        schema.__name__ == "Checks"
+    )
+
+def admit_answer(stage, schema, payload, answer):
+    """One actual execution/replay contract; private receipt is not admission."""
+    validated = schema.model_validate(answer)
+    deferred = {"candidates", "gap_requests"}
+    if stage == "verdict":
+        if validated.decision == "modify":
+            deferred.update({"replacement", "additional_replacements"})
+        # adjudicate resolves actual cited original text before scanning
+        # these fields. It must never use an unbound locator for exemption.
+        deferred.update({"reason", "common", "difference"})
+    if schema.__name__ == "Grading":
+        # Validate the outer response now; score() admits each reason with
+        # its actual eligible linked opinions, without erasing other lanes.
+        deferred.add("assessments")
+    if schema.__name__ in {"Regrade", "Earlier", "Opportunity"}:
+        # The score/proof service checks the reason against its own actual
+        # eligible source span, not the rest of the passage or a model's claim.
+        deferred.add("reason")
+        if schema.__name__ == "Regrade":
+            deferred.update({"editorial_mentions", "reason_points"})
+    scan = validated.model_dump(exclude=deferred)
+    if private_intake(stage, schema):
+        return validated
+    if schema.__name__ == "Selection":
+        # Each scoring-review rationale and audit is private and assessed
+        # locally at the matching grade/opinion boundary. A bad grade review
+        # cannot erase another review or an independently sound opinion.
+        for row in scan.get("score_reviews", []):
+            row.pop("audit", None)
+            row.pop("reason", None)
+        # The ranking request is assembled exclusively from actual verified
+        # finding evidence. Scan each placement/dispute in its own linked
+        # identity context. Unknown IDs receive no excerpt exemption and
+        # reconcile_selection still checks the entire exact identity set.
+        entries = {entry["id"]: entry for entry in payload.get("entries", [])}
+        for row in scan.get("placements", []):
+            actual = entries.get(row["id"], {})
+            if unsafe_prose(row, evidence_literals(actual.get("reason_sources", []))):
+                raise ModelFailure(UNSAFE)
+        for row in scan.get("disputes", []):
+            bound = [source for identity in row["ids"] for source in
+                     entries.get(identity, {}).get("reason_sources", [])] if (
+                         len(set(row["ids"])) == len(row["ids"]) and set(row["ids"]) <= entries.keys()
+                     ) else []
+            if unsafe_prose(row, evidence_literals(bound)):
+                raise ModelFailure(UNSAFE)
+        scan.pop("placements", None)
+        scan.pop("disputes", None)
+    if schema.__name__ == "Grounding":
+        # The grounding service checks the exact submitted claim/quote pair
+        # and safety locally, before accepting any evidence relationship.
+        for row in scan.get("links", []):
+            row.pop("reason", None)
+    if schema.__name__ == "Alignment":
+        actual = payload["finding"]
+        if unsafe_prose(scan, tuple(actual["quotes"]) + tuple(actual["counter"])):
+            raise ModelFailure(UNSAFE)
+        return validated
+    if unsafe_prose(scan):
+        raise ModelFailure(UNSAFE)
+    return validated
 
 
 def instruction(prompt, schema):
@@ -135,7 +211,7 @@ class Session:
         if digest(wire) != receipt["input_hash"]:
             raise ModelFailure("实际发送原文无法与模型回执核对")
         try:
-            validated = schema.model_validate(answer)
+            validated = admit_answer(stage, schema, payload, answer)
         except ValidationError:
             count = (
                 len(answer["candidates"]) if isinstance(answer.get("candidates"), list) else None
@@ -152,17 +228,6 @@ class Session:
                 },
             )
             raise ModelFailure("模型答卷未通过结构核验，已保留失败记录") from None
-        # Initial and revised candidates need their server-bound citations to
-        # distinguish existing text from new prose. Both go through bind()
-        # before use. Check every other field before it can reach the trace.
-        deferred = {"candidates"}
-        if stage == "verdict" and validated.decision == "modify":
-            deferred.update({"replacement", "additional_replacements"})
-        scan = validated.model_dump(exclude=deferred)
-        if schema.__name__ == "Checks":
-            scan = bound_semantic_echoes(scan, payload)
-        if unsafe_prose(scan):
-            raise ModelFailure(UNSAFE)
         return validated, receipt
 
 

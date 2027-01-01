@@ -1,11 +1,20 @@
 """S1. Blind, ordered reads and clean prefix rereads. No draft or rubric input."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
-from pydantic import Field, StringConstraints
+from pydantic import (
+    ConfigDict,
+    Field,
+    JsonValue,
+    SkipValidation,
+    StringConstraints,
+    field_serializer,
+    field_validator,
+)
 
 from .contracts import Contract, Simulation
+from .intake import original_json
 from .policy import ModelFailure, digest
 from .reading import (
     Locator,
@@ -47,6 +56,31 @@ class Probe(Contract):
     terms: list[Short] = Field(min_length=1, max_length=8)
 
 
+LookupPurpose = Literal[
+    "source_check", "chronology", "identity", "perspective", "counterexample",
+    "promise_delivery", "causality", "comparison",
+]
+
+
+class ReadProbe(Probe):
+    purpose: LookupPurpose = "source_check"
+
+
+@dataclass(frozen=True, slots=True)
+class LookupHint:
+    """Private search input. Only the source projector may expose its result."""
+
+    id: str
+    origin: Literal["read", "discover", "lookup"]
+    probe: Probe
+    source_unit: str | None = None
+    source_hash: str | None = None
+
+    @property
+    def purpose(self) -> LookupPurpose:
+        return self.probe.purpose if isinstance(self.probe, ReadProbe) else "source_check"
+
+
 class Scene(Contract):
     first: str
     last: str
@@ -70,11 +104,37 @@ class Effect(Contract):
 
 class Read(Contract):
     note: Short
+    note_sources: list[Locator] = Field(default_factory=list, max_length=8)
     effects: list[Effect] = Field(max_length=16)
-    queries: list[Probe] = Field(max_length=12)
+    queries: list[ReadProbe] = Field(max_length=12)
     turns: list[Locator] = Field(max_length=3)
     seam: str = Field(max_length=300)
     scenes: list[Scene] = Field(max_length=100)
+
+
+class ReadIntake(Contract):
+    """Required outer object; individual observations are original JSON.
+
+    The wire still advertises the expected typed units. All internal units
+    must be admitted independently before use, never by mere collection.
+    """
+    model_config = ConfigDict(title="Read")
+    note: SkipValidation[Short]
+    note_sources: list[SkipValidation[Locator]] = Field(default_factory=list, max_length=8, strict=True)
+    effects: list[SkipValidation[Effect]] = Field(max_length=16, strict=True)
+    queries: list[SkipValidation[ReadProbe]] = Field(max_length=12, strict=True)
+    turns: list[SkipValidation[Locator]] = Field(max_length=3, strict=True)
+    seam: SkipValidation[Annotated[str, StringConstraints(max_length=300)]]
+    scenes: list[SkipValidation[Scene]] = Field(max_length=100, strict=True)
+
+    @field_validator("note", "note_sources", "effects", "queries", "turns", "seam", "scenes")
+    @classmethod
+    def raw_values(cls, value):
+        return original_json(value)
+
+    @field_serializer("note", "note_sources", "effects", "queries", "turns", "seam", "scenes")
+    def private_values(self, value) -> JsonValue:
+        return value
 
 
 class Impression(Contract):
@@ -89,18 +149,31 @@ class Contrast(Contract):
 
 
 class AtCut(Contract):
-    known: Short
-    uncertain: Short
-    sources: list[Locator] = Field(max_length=6)
+    """Private cutoff observation; source projection is performed separately."""
+    known: SkipValidation[Short]
+    uncertain: SkipValidation[Short]
+    sources: list[SkipValidation[Locator]] = Field(max_length=6, strict=True)
+    uncertainty_kind: SkipValidation[LookupPurpose] = "source_check"
+    uncertainty_sources: list[SkipValidation[Locator]] = Field(default_factory=list, max_length=6, strict=True)
+
+    @field_validator("known", "uncertain", "sources", "uncertainty_kind", "uncertainty_sources")
+    @classmethod
+    def raw_values(cls, value):
+        return original_json(value)
+
+    @field_serializer("known", "uncertain", "sources", "uncertainty_kind", "uncertainty_sources")
+    def private_values(self, value) -> JsonValue:
+        return value
 
 
 @dataclass
 class ReadPass:
     route: str
     batches: list[list[Span]]
-    notes: list[Read | Impression]
+    notes: list[ReadIntake | Read | Impression]
     gaps: list[str]
     turns: dict[int, list[dict]]
+    intake: dict[int, dict] = field(default_factory=dict)
 
 
 def routes_for(session: Session):
@@ -140,6 +213,8 @@ def validate_read(answer, core, carry):
     for effect in answer.effects:
         citation(effect.source, core)
     if isinstance(answer, Read):
+        for locator in answer.note_sources:
+            citation(locator, core)
         ordered = {s.ref: i for i, s in enumerate(core)}
         for scene in answer.scenes:
             if (
@@ -168,7 +243,7 @@ def read_instruction(session, route):
     return prompt + (
         "只读 core，carry 只作前后衔接。effects 引用本片原句。核对接缝，在 seam 记下变化，无接缝填空字符串。"
         if route == "reader"
-        else BLIND
+        else BLIND + "\n初读仅提交尚未独立核对的观察，按要求逐项提供合法对象；每项 effect 和 note_sources 绑定本片原句；note 没有材料时 note_sources 可空。禁止供应拟采用的新正文、推测无证平台数据。notes 中只带本路前一片已经定位的原文，不是已核实结论。"
     )
 
 
@@ -181,6 +256,7 @@ async def read_route(session, scope, batches, route):
     notes = []
     retained = []
     confirmed = []
+    intake = {}
     for phase, parts in [("prefix", lead), ("read", batches)]:
         for index, core in enumerate(parts):
             carry = tail(previous)
@@ -195,9 +271,10 @@ async def read_route(session, scope, batches, route):
                 index,
                 prompt,
                 payload,
-                Impression if route == "reader" else Read,
+                Impression if route == "reader" else ReadIntake,
             )
-            validate_read(answer, core, carry)
+            if not isinstance(answer, ReadIntake):
+                validate_read(answer, core, carry)
             sealed = {
                 "stage": phase,
                 "route": route,
@@ -208,13 +285,63 @@ async def read_route(session, scope, batches, route):
                 "core_ranges": [s.anchor() for s in core],
                 "carry_ranges": [s.anchor() for s in carry],
                 "prev_receipt": prev_receipt,
-                "status": "verified",
-                "note": answer.model_dump(mode="json"),
             }
+            if isinstance(answer, ReadIntake):
+                from .read_guard import prepare_read
+
+                units, bodies, shapes, sources, valid_turns = prepare_read(answer, core, carry)
+                invalid = shapes | sources
+                # Raw text remains in the private answer receipt. The public
+                # initial-read seal proves delivery/identity, not semantics.
+                sealed.update(
+                    status="collected",
+                    raw_digest=receipt["raw_wire_sha256"],
+                    raw_answer_hash=receipt["answer_hash"],
+                    shape_holds=sorted(shapes),
+                    source_holds=sorted(sources),
+                    units=[
+                        {k: u[k] for k in ("id", "kind", "content_hash")} for u in units
+                    ],
+                )
+                if phase == "prefix" and invalid:
+                    gaps.append("前文初读有未核定位，仅保留原文衔接")
+                if phase == "read":
+                    intake[index] = {
+                        "receipt": receipt["id"],
+                        "core_ranges": sealed["core_ranges"],
+                        "carry_ranges": sealed["carry_ranges"],
+                        "carry": carry,
+                        "source_holds": invalid,
+                        "turns": valid_turns,
+                    }
+                # The next blind read can carry literal original references,
+                # never an unaudited free-text model statement.
+                retained = [
+                    *retained[-1:],
+                    {
+                        "original": [
+                            citation(Locator.model_validate(bodies[key]["source"]), core).model_dump(mode="json")
+                            for key in bodies if key.startswith("effects.") and key not in invalid
+                        ],
+                        "last": core[-1].ref,
+                    },
+                ]
+            else:
+                # A reader simulation is a subjective sample, not verified
+                # world knowledge. The receipt is private and next blind read
+                # carries only actually witnessed source text.
+                original = [
+                    citation(e.source, core).model_dump(mode="json") for e in answer.effects
+                ]
+                sealed.update(
+                    status="simulated_impression", subjective_only=True,
+                    raw_digest=receipt["raw_wire_sha256"], raw_answer_hash=receipt["answer_hash"],
+                    evidence=original,
+                )
+                retained = [*retained[-1:], {"original": original, "last": core[-1].ref}]
             await session.record("seal", f"{route}.{phase}.{index}", sealed)
             prev_receipt = receipt["id"]
             previous = core
-            retained = [*retained[-1:], {"note": answer.note, "last": core[-1].ref}]
             if phase == "read":
                 confirmed.append(core)
                 notes.append(answer)
@@ -233,14 +360,16 @@ async def read_route(session, scope, batches, route):
             "gaps": gaps,
         },
     )
-    return ReadPass(route, batches, notes, gaps, {})
+    return ReadPass(route, batches, notes, gaps, {}, intake)
 
 
 async def revisit_turns(session, scope: Scope, reading: ReadPass):
     """One fresh prefix per nominated turning point. Candidate text goes only to step two."""
+    from .evidence_projection import project_cut
+
     seen = set()
-    for index, observation in enumerate(reading.notes):
-        for turn in observation.turns:
+    for index in range(len(reading.notes)):
+        for _, turn in reading.intake[index]["turns"]:
             if len(seen) >= 8:
                 reading.gaps.append("额外截点超过单轮上限，剩余转折未回读")
                 return
@@ -258,13 +387,14 @@ async def revisit_turns(session, scope: Scope, reading: ReadPass):
                     reading.route,
                     "cut",
                     f"{len(seen)}.{i}",
-                    "到此能确定什么，还有什么疑问？只能引用本次 core 内的原文。",
+                    "到此能确定什么，还有什么疑问？sources 只绑定本次 core 的逐字原文；"
+                    "不能确定的疑问选择 uncertainty_kind 并可附 uncertainty_sources。"
+                    "自由判断仅私有留存，对外只封存实际原文和不确定属性。",
                     contents,
                     AtCut,
                 )
-                for loc in answer.sources:
-                    citation(loc, batch)
-                earlier = answer.model_dump(mode="json")
+                earlier, cut_gaps = project_cut(answer, batch)
+                reading.gaps.extend(cut_gaps)
                 await session.record(
                     "seal",
                     f"{reading.route}.cut.{len(seen)}.{i}",
@@ -274,30 +404,39 @@ async def revisit_turns(session, scope: Scope, reading: ReadPass):
                         "input_ref": receipt["input_hash"],
                         "receipt": receipt["id"],
                         "ranges": [s.anchor() for s in batch],
+                        "raw_answer_hash": receipt["answer_hash"],
+                        "raw_wire_sha256": receipt["raw_wire_sha256"],
                         "note": earlier,
+                        "gaps": cut_gaps,
                     },
                 )
             update, call = await session.invoke(
                 reading.route,
                 "revealed",
                 len(seen),
-                "只看新增句，说明它改变了谁的认识，有哪些仍不能确定。引用只来自新增句。",
+                "只看新增句，说明它改变了谁的认识，有哪些仍不能确定。"
+                "sources/uncertainty_sources 只引用新增句，指明不确定类型；"
+                "自由判断仅留私有收件，后续只使用可定位原文与不确定属性。",
                 {"before": earlier, "added": new.visible()},
                 AtCut,
             )
-            for loc in update.sources:
-                citation(loc, [new])
+            projected, reveal_gaps = project_cut(update, [new])
+            reading.gaps.extend(reveal_gaps)
             comparison = {
                 "cut_id": f"turn.{len(seen)}",
                 "before": earlier,
                 "added": new.visible(),
-                "after": update.model_dump(mode="json"),
+                "after": projected,
             }
             reading.turns.setdefault(index, []).append(comparison)
             await session.record(
                 "seal",
                 f"{reading.route}.revealed.{len(seen)}",
-                {"stage": "after_cut", "route": reading.route, "receipt": call["id"], **comparison},
+                {
+                    "stage": "after_cut", "route": reading.route, "receipt": call["id"],
+                    "raw_answer_hash": call["answer_hash"], "raw_wire_sha256": call["raw_wire_sha256"],
+                    "gaps": reveal_gaps, **comparison,
+                },
             )
     if session.request.end:
         last = reading.batches[-1][-1]
@@ -323,7 +462,14 @@ async def simulate(session, reading: ReadPass):
             "comparison",
             0,
             "对照已封存的模拟感受与创作意图，简述一致或落差。不得倒改首次感受或预测真实行为。",
-            {"sealed": frozen, "intention": goal},
+            {
+                "sealed": frozen, "sealed_role": "simulated_subjective_impression_not_verified_facts",
+                "sources": [
+                    {"ref": e.source.ref, "start": proof.start, "sep": "", "text": proof.quote}
+                    for e, proof in zip(last.effects, source, strict=True)
+                ],
+                "intention": goal,
+            },
             Contrast,
         )
         comparison = result.comparison

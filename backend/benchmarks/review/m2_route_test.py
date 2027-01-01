@@ -5,8 +5,10 @@ Reuses the M1 synthetic manuscript and initial draft, not its old check answers
 as evidence for the additional M2 semantic audit. This is not a real author test.
 """
 
+import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from hashlib import sha256
 from types import SimpleNamespace
@@ -16,12 +18,17 @@ import httpx
 
 from app.editorial import gateway
 from app.editorial.assessment import SEMANTIC_FIELDS, Checks
+from app.editorial.evidence_projection import checked_projection
 from app.editorial.policy import digest
+from app.editorial.publication import GRADE_FACT_CONFLICT, GRADE_INSUFFICIENT
 from benchmarks.review import blind, m2_evidence
 from benchmarks.review import m1_route_test as m1
+from benchmarks.review import replay as product_replay
 from benchmarks.review.m1_ab import fixture_answer, unpack, validate_first_evidence
 from benchmarks.review.m1_route_paint import verify_paint_artifacts
-from benchmarks.review.m2_evidence import audit_front
+from benchmarks.review.m2_evidence import EvidenceAudit, audit_front
+from benchmarks.review.m2_read_controls import synthetic_read_checks
+from benchmarks.review.m2_read_replay import ReadReplay
 from benchmarks.review.stimuli import BAR, SOUND
 
 # These arms alter only the explicitly synthetic provider response. The
@@ -39,6 +46,8 @@ def candidate_reply(schema, inputs, system, control):
     result = fixture_answer(
         schema, inputs, system, os.environ.get("SNOW_M1_OMIT_INSPECTIONS") == "1"
     )
+    if schema == "ProbeList" and "read_units" in inputs:
+        result["read_checks"] = synthetic_read_checks(inputs)
     if schema == "Draft" and control in {"augment-evidence", "augment-multi-source"}:
         for item in result["candidates"]:
             if item["evidence"][0]["quote"] == BAR:
@@ -130,10 +139,30 @@ def candidate_reply(schema, inputs, system, control):
     ):
         for assessment in result["assessments"]:
             assessment["reason"] = "本项的分数不应超过四分。"
+    if (
+        schema == "Grading"
+        and control == "hold-grade-fact"
+        and inputs["verified"][0]["id"].startswith("commercial.")
+    ):
+        for grade in result["assessments"]:
+            grade["reason"] = "门外始终无人发声，这段寂静把读者的期待留到了下一段。"
+    if (
+        schema == "Grading"
+        and control == "hold-grade-quote"
+        and inputs["verified"][0]["id"].startswith("commercial.")
+    ):
+        for grade in result["assessments"]:
+            grade["reason"] = "原稿写的是“月光照在铜钥匙上”，这个细节让等待显得漫长。"
     if schema == "Selection":
         result["score_reviews"] = [
             {
                 "grade_id": grade["id"],
+                "audit": {
+                    "text": grade["reason"],
+                    "score": grade["score"],
+                    "coverage": "complete",
+                    "claims": [],
+                },
                 "opinion_id": item["id"],
                 "verdict": "contradicted"
                 if control == "hold-grade" and item["id"].startswith("commercial.")
@@ -145,6 +174,30 @@ def candidate_reply(schema, inputs, system, control):
             for item in inputs["entries"]
             for grade in item["grades"]
         ]
+        if control == "hold-grade-fact":
+            packets = {p["id"]: p for p in inputs["entries"]}
+            for review in result["score_reviews"]:
+                if not review["grade_id"].startswith("commercial."):
+                    continue
+                source = packets[review["opinion_id"]]["reason_sources"][0]
+                fact = {
+                    "subject": "门外的人",
+                    "predicate": "咳嗽",
+                    "object": "一声",
+                    "time": "门闩抽回当刻",
+                    "channel": "objective",
+                }
+                review["audit"]["claims"] = [
+                    {
+                        "assertion": "门外始终无人发声",
+                        "fact": {**fact, "positive": polarity},
+                        "relation": "supported",
+                        "sources": [
+                            {"source_id": source["source_id"], "start": 0, "quote": source["quote"]}
+                        ],
+                    }
+                    for polarity in (True, False)
+                ]
     return result
 
 
@@ -298,6 +351,7 @@ def seal_first(out, wire, plan, control, _):
         # Rebind the mutated provider answer and seal so the source audit
         # fails the semantic prerequisite, not just a stale hash.
         checks = {}
+        source_audit = EvidenceAudit(chapter, report, trace, capture["wire"])
         literary = next(f for f in report["findings"] if f["route"] == "literary")
         for fault in (
             "no_semantic",
@@ -331,8 +385,17 @@ def seal_first(out, wire, plan, control, _):
             content = json.dumps(answer, ensure_ascii=False)
             row["reply"]["choices"][0]["message"]["content"] = content
             call["answer_hash"] = digest(content)
+            call["raw_wire_sha256"] = digest(content.encode())
             sealed = next(s for s in changed["trace"]["seals"] if s.get("receipt") == call["id"])
-            sealed["checks"] = Checks.model_validate(answer).model_dump(mode="json")["checks"]
+            inputs = json.loads(json.loads(row["request"])["messages"][1]["content"])
+            visible = [
+                *source_audit.spans(inputs["core"], core=True),
+                *source_audit.spans(inputs["sources"]),
+            ]
+            sealed["raw_answer_hash"] = call["answer_hash"]
+            sealed["checks"] = checked_projection(
+                Checks.model_validate(answer), inputs["candidates"], visible
+            )
             try:
                 audit_front(chapter, changed["report"], changed["trace"], changed["wire"], expected)
             except RuntimeError as exc:
@@ -345,7 +408,9 @@ def seal_first(out, wire, plan, control, _):
                 raise AssertionError(f"Missing verified semantic prerequisite accepted: {fault}")
         m1.save(out / "verified-semantic-negative-controls.json", checks)
     scored = [a for a in report["assessments"] if a["route"] == "commercial"]
-    assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
+    assert len(scored) == 1 and scored[0]["score"] == (
+        None if arm in {"hold-grade", "hold-grade-fact", "hold-grade-quote"} else 7
+    )
     literary = [a for a in report["assessments"] if a["route"] == "literary"]
     assert len(literary) == 2 and all(
         a["score"] == (None if arm == "hold-fact" or arm in MIXED else 7) for a in literary
@@ -353,6 +418,34 @@ def seal_first(out, wire, plan, control, _):
     # Candidate protocol is checked by the exact current implementation, not
     # by the old build. Full anonymous intake remains conditional on real input.
     replay = "not_applicable: controlled partial or withheld grade"
+    if arm in {"hold-grade-fact", "hold-grade-quote"}:
+        assert report["status"] == "partial" and len(report["first_screen"]) == 2
+        problem = GRADE_FACT_CONFLICT if arm == "hold-grade-fact" else GRADE_INSUFFICIENT
+        marker = "门外始终无人发声" if arm == "hold-grade-fact" else "月光照在铜钥匙上"
+        assert scored[0]["reason"] == problem
+        assert marker not in str(report) and marker not in str(trace)
+        plan.chapter_version = chapter["version"]
+        req, catalog, scope = product_replay.held_task(plan, capture, chapter)
+        session = ReadReplay(plan, capture, req, catalog)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            expected = executor.submit(asyncio.run, session.rebuild_report(trace, scope)).result()
+        assert not session.projections, "Unconsumed read projection"
+        product_replay.same(trace["reports"], [expected], "held published report")
+        try:
+            m2_evidence.product_text(plan, capture)
+        except RuntimeError as exc:
+            replay = "held report exact replay; anonymous admission rejected"
+            m1.save(
+                out / "held-replay.json",
+                {
+                    "identical_report": True,
+                    "anonymous_admission": "rejected",
+                    "reason": str(exc),
+                    "scores": expected["assessments"],
+                },
+            )
+        else:
+            raise AssertionError("A held grade entered the quality sample")
     if report["status"] == "complete" and arm in {
         "normal",
         "augment-evidence",

@@ -4,9 +4,10 @@ from typing import Literal
 
 from pydantic import Field, StrictBool
 
+from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract
 from .first_read import Short
-from .policy import ModelFailure
+from .policy import ModelFailure, digest
 from .reading import Locator, ScopeError, citation, reconcile, tail, windows
 
 
@@ -150,13 +151,20 @@ async def check_prefix(session, scope, opinion):
             Earlier,
         )
         evidence = [citation(loc, [*batch, *previous]) for loc in check.evidence]
+        if unsafe_prose(check.reason, evidence_literals(evidence)):
+            raise ModelFailure(UNSAFE)
         if check.status == "earlier" and not evidence:
             raise ModelFailure("较早获知的判断没有可核实的原文")
         checked.append(
             {
                 "receipt": call["id"],
                 "ranges": [s.anchor() for s in batch],
-                **check.model_dump(mode="json"),
+                "raw_answer_hash": call["answer_hash"],
+                "status": check.status,
+                "checked_aliases": check.checked_aliases,
+                "checked_reports": check.checked_reports,
+                "evidence": [e.model_dump(mode="json") for e in evidence],
+                "reason_hash": digest(check.reason),
             }
         )
         if check.status == "earlier":
@@ -215,6 +223,8 @@ async def check_whole(session, reading, opinion, incomplete):
             Opportunity,
         )
         evidence = [citation(loc, rows) for loc in verdict.evidence]
+        if unsafe_prose(verdict.reason, evidence_literals(evidence)):
+            raise ModelFailure(UNSAFE)
         status = verdict.status
         if not evidence or (scene["opportunity"] == "none") != (status == "none"):
             status = "unknown"
@@ -228,7 +238,8 @@ async def check_whole(session, reading, opinion, incomplete):
                 "receipt": call["id"],
                 "status": status,
                 "evidence": [e.model_dump(mode="json") for e in evidence],
-                "reason": verdict.reason,
+                "raw_answer_hash": call["answer_hash"],
+                "reason_hash": digest(verdict.reason),
             }
         )
     if len(reviewed) != len(all_rows) or len({x["id"] for x in reviewed}) != len(all_rows):

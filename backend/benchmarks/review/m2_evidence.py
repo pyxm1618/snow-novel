@@ -16,15 +16,19 @@ from app.editorial.assessment import (
     Checks,
     Draft,
     ReviewLane,
+    admit_checks,
     bind,
     retain_checked,
 )
 from app.editorial.contracts import ReviewRequest
+from app.editorial.evidence_projection import checked_projection
+from app.editorial.policy import digest
 from app.editorial.proofs import check_prefix, cut_inputs
 from app.editorial.reading import assemble
 from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review import blind
+from benchmarks.review.m2_read_replay import verify_product
 from benchmarks.review.trace import audit_front as m1_audit_front
 from benchmarks.review.trace import check_original, exchanges
 
@@ -53,6 +57,9 @@ class EvidenceAudit:
         self.drafts = {}
         self.checks = {}
         self.exchanges = exchanges(report, trace, wire)
+        for call, item in zip(trace["calls"], wire, strict=True):
+            content = item["reply"]["choices"][0]["message"]["content"]
+            require(call["raw_wire_sha256"] == digest(content.encode()), "Unbound raw reply bytes")
         self.systems = {
             item["reply"]["id"]: json.loads(item["request"])["messages"][0]["content"]
             for item in wire
@@ -62,9 +69,14 @@ class EvidenceAudit:
                 for n, row in enumerate(answer["candidates"], 1):
                     identity = f"{call['route']}.{call['id']}.{n}"
                     require(identity not in self.drafts, "Duplicate draft identity")
-                    self.drafts[identity] = (call, inputs, row, Draft.model_validate(answer).gaps)
+                    draft = Draft.model_validate(answer)
+                    self.drafts[identity] = (call, inputs, row, [*draft.gaps, *draft.gap_requests])
             elif call["stage"] in {"check", "cut_check"}:
-                checks = Checks.model_validate(answer).model_dump(mode="json")["checks"]
+                audit = Checks.model_validate(answer)
+                visible = [*self.spans(inputs["core"], core=True), *self.spans(inputs["sources"])]
+                accepted, ledger = admit_checks(audit, inputs["candidates"], visible)
+                checks = [check.model_dump(mode="json") for check in accepted.values()]
+                proof = checked_projection(audit, inputs["candidates"], visible)
                 seals = [
                     s
                     for s in trace["seals"]
@@ -74,13 +86,15 @@ class EvidenceAudit:
                 require(
                     len(seals) == 1
                     and seals[0]["route"] == call["route"]
-                    and seals[0]["checks"] == checks,
+                    and seals[0]["checks"] == proof
+                    and seals[0]["raw_answer_hash"] == call["answer_hash"],
                     "Semantic receipt/seal mismatch",
                 )
                 packets = {p["id"]: p for p in inputs["candidates"]}
                 require(
                     len(packets) == len(inputs["candidates"]) == len(checks)
-                    and set(packets) == {c["id"] for c in checks},
+                    and set(packets) == {c["id"] for c in checks}
+                    and not any(row["disposition"] == "held" for row in ledger),
                     "Semantic candidate identity mismatch",
                 )
                 for check in checks:
@@ -295,11 +309,14 @@ def product_text(plan, capture):
     # blind.product_text invokes full product replay first, then verifies the
     # source/finding and exact answer fields. Replace only this scoped callback.
     original = blind.check_original
+    prior_replay = blind.verify_product
     blind.check_original = audit.verify
+    blind.verify_product = verify_product
     try:
         text = _BASE_PRODUCT_TEXT(plan, capture)
     finally:
         blind.check_original = original
+        blind.verify_product = prior_replay
     for finding in report["findings"]:
         audit.verify(finding)
     return text

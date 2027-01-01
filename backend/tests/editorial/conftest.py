@@ -137,6 +137,8 @@ def candidate_stimulus(schema, inputs, system, inject):
         reply["score_reviews"] = [
             {
                 "grade_id": grade["id"],
+                        "audit": {"text": grade["reason"], "score": grade["score"],
+                                  "coverage": "complete", "claims": []},
                 "opinion_id": item["id"],
                 "verdict": "compatible",
                 "reason": "受控合成答复：同一标准数值与理由一致",
@@ -197,7 +199,13 @@ class OfflineEditor:
                 }
             return {**result, "question": "什么时候有回应"}
         if name == "AtCut":
-            return {"known": "核对可见内容", "uncertain": "结尾仍不确定", "sources": []}
+            rows = payload.get("core") or [payload["added"]]
+            row = next((item for item in rows if item["text"].strip()), rows[0])
+            quote = row["text"][: min(280, len(row["text"]))]
+            return {
+                "known": quote, "uncertain": "结尾仍不确定",
+                "sources": [{"ref": row["ref"], "quote": quote, "start": row["start"]}],
+            }
         if name == "Contrast":
             return {"comparison": "等待与目标一致"}
         if name == "ProbeList":
@@ -300,6 +308,8 @@ class OfflineEditor:
                 "score_reviews": [
                     {
                         "grade_id": grade["id"],
+                        "audit": {"text": grade["reason"], "score": grade["score"],
+                                  "coverage": "complete", "claims": []},
                         "opinion_id": item["id"],
                         "verdict": "compatible",
                         "reason": "受控合成答复：同一标准数值与理由一致",
@@ -376,6 +386,13 @@ class OfflineEditor:
         if self.hook:
             await self.hook()
         answer = self.answer(name, payload, system)
+        if name == "ProbeList" and "read_units" in payload and "queries" in answer:
+            # Only the controlled fixture supplies a synthetic approval;
+            # production never fabricates missing independent checks.
+            from benchmarks.review.m2_read_controls import synthetic_read_checks
+
+            if "read_checks" not in answer:
+                answer["read_checks"] = synthetic_read_checks(payload)
         if self.malformed_at == len(self.calls):
             answer = {"malformed": True}
         return httpx.Response(

@@ -17,12 +17,23 @@ from .assessment import (
     bind,
     check_candidates,
 )
-from .author_prose import check_ruling, check_ruling_score, checked_score
+from .author_prose import (
+    UNSAFE,
+    check_ruling,
+    check_ruling_score,
+    checked_score,
+    evidence_literals,
+    grade_reason_sources,
+    unsafe_prose,
+    verified_reason_sources,
+)
 from .contracts import Contract, Evidence, Finding, Verdict
 from .discovery import find_sources, standards
 from .editions import differences
 from .events import reason_issue
+from .evidence_projection import grade_submission, verified_explanation
 from .first_read import Read, ReadPass, Short
+from .grade_quotes import GradeEditorialRoles, prepare_grade_reason
 from .grounding import in_scope, restrict_to_cut, verify_ruling
 from .policy import ModelBlocked, ModelFailure, digest, packed
 from .proofs import check_prefix, check_whole
@@ -36,7 +47,7 @@ from .publication import (
 )
 from .reading import Locator, ScopeError, citation, reconcile
 from .rubric import align_goal, expected_route_scores
-from .runs import EMPTY_REPORT, target_of
+from .runs import EMPTY_REPORT, PROTOCOL_RESELECT, adjudication_protocol_matches, target_of
 from .store import latest, records
 from .verification import additional_text, known_evidence
 
@@ -67,7 +78,7 @@ class Ruling(Contract):
     decision: Literal["uphold", "modify", "withdraw", "disagree", "unknown"]
 
 
-class Regrade(Contract):
+class Regrade(GradeEditorialRoles):
     reason: Short
     score: int | None = Field(strict=True, ge=1, le=10)
 
@@ -91,6 +102,8 @@ async def parent(session):
         edition = session.state["parent_revision"]
         if not prior or prior.payload["report_revision"] != edition:
             raise ModelFailure("原意见已收到较新的裁定，本次结果不得覆盖")
+        if not adjudication_protocol_matches(prior.payload, session.state["kind"]):
+            raise ModelBlocked(PROTOCOL_RESELECT)
         report = await latest(ctx, run_id, "report")
         return prior.payload, report.payload if report else EMPTY_REPORT
 
@@ -153,6 +166,7 @@ async def sealed_reading(session, scope, route, origin):
         raise ModelFailure("原版缺少顺读来源，无法核对所有适用机会")
     async with session.job.context() as ctx:
         prior = await records(ctx, UUID(origin), "seal")
+        projections = await records(ctx, UUID(origin), "read_projection")
     route_seals = [s for s in prior if s.get("route") == route]
     completed = next((s for s in route_seals if s["stage"] == "read_sealed"), None)
     parts = sorted((s for s in route_seals if s["stage"] == "read"), key=lambda s: s["index"])
@@ -173,9 +187,34 @@ async def sealed_reading(session, scope, route, origin):
                 raise ModelFailure("原审材料与当前授权稿版不一致")
             rows.append(source)
         batches.append(rows)
-        notes.append(Read.model_validate(part["note"]))
+        if part.get("status") == "collected":
+            verified = [
+                entry for entry in projections
+                if entry["route"] == route and entry["index"] == index
+                and entry["read_receipt"] == part["receipt"]
+            ]
+            seals = [
+                entry for entry in route_seals
+                if entry["stage"] == "read_reviewed" and entry["index"] == index
+            ]
+            if len(verified) != 1 or len(seals) != 1:
+                raise ModelFailure("原版初读观察独立核对缺失，旧版保留")
+            projection = verified[0]
+            note = Read.model_validate(projection["note"])
+            if (
+                digest(note.model_dump(mode="json")) != projection["projection_hash"]
+                or {k: v for k, v in projection.items() if k != "note"} != seals[0]
+            ):
+                raise ModelFailure("原版初读观察投影与核对封存不一致，旧版保留")
+            notes.append(note)
+        else:
+            notes.append(Read.model_validate(part["note"]))
     reconcile(scope.target, batches)
-    return ReadPass(route, batches, notes, completed["gaps"], {})
+    gaps = [*completed["gaps"]]
+    for entry in route_seals:
+        if entry["stage"] == "read_reviewed":
+            gaps.extend(entry["gaps"])
+    return ReadPass(route, batches, notes, gaps, {})
 
 
 def prior_cuts(report, findings, route):
@@ -272,11 +311,27 @@ async def regrade(session, assessment, opinions, task):
         },
         Regrade,
     )
+    prepared = prepare_grade_reason(grade.reason, grade.editorial_mentions, grade.reason_points)
     assessment.score, assessment.reason = checked_score(
-        grade.score, grade.reason, {op.finding.kind for op in linked}, assessment.dimension
+        grade.score, prepared.safety_text if prepared else grade.reason,
+        {op.finding.kind for op in linked}, assessment.dimension
     )
-    if issue := reason_issue(linked, assessment.reason, "复评理由"):
+    sources = verified_reason_sources([op.finding for op in linked])
+    if unsafe_prose(grade.reason, sources) or (prepared and unsafe_prose(prepared.safety_text, sources)):
+        assessment.score, assessment.reason = None, "复评理由含未经绑定的代写或无依据预测，已暂停本项评分"
+    elif issue := reason_issue(linked, assessment.reason, "复评理由"):
         assessment.score, assessment.reason = None, issue
+    elif assessment.score is not None:
+        if prepared is None:
+            assessment.score, assessment.reason = None, "复评理由的引述或编辑用语结构无法确认，已暂停本项评分"
+        else:
+            assessment.reason = prepared.text
+    if assessment.score is None and (
+        grade.score is None or assessment.reason == grade.reason
+        or (prepared and assessment.reason == prepared.safety_text)
+        or assessment.reason.startswith("评分理由表明不能定分")
+    ):
+        assessment.reason = "本次复评未形成可确认分数，需核对相应标准及原文依据"
     await session.record(
         "seal",
         "ruling.rescore." + assessment.id,
@@ -284,7 +339,8 @@ async def regrade(session, assessment, opinions, task):
             "stage": "rescore",
             "route": assessment.route,
             "receipt": receipt["id"],
-            "assessment": assessment.model_dump(mode="json"),
+            "raw_answer_hash": receipt["answer_hash"],
+            "assessment": grade_submission(assessment),
         },
     )
 
@@ -320,7 +376,9 @@ async def revise(session, report, ruling, replacements, task, target, *, amend, 
     for op in survivors:
         if op.finding.id in confirmed:
             op.finding.status = "verified"
-            op.finding.reason = ruling.reason
+            op.finding.reason = verified_explanation(
+                ruling.reason, [op.finding], "独立复核支持原判断"
+            )
     opinions = [*survivors, *replacements]
     scores = expected_route_scores(session, report["assessments"])
     held = []
@@ -380,7 +438,7 @@ async def revise(session, report, ruling, replacements, task, target, *, amend, 
             {
                 "id": identity,
                 "status": "withdrawn",
-                "reason": ruling.reason,
+                "reason": "独立裁定已核准撤回此项或改用经核验意见",
                 "target_id": replacements[0].finding.id if len(replacements) == 1 else None,
                 "current_ids": [op.finding.id for op in replacements],
             },
@@ -477,6 +535,10 @@ async def adjudicate(session, scope, independent=None):
         if not temporal:
             raise
         raise ModelFailure("裁定引文越出原判断的封存截止，后文仅可回看，原判保留") from None
+    if unsafe_prose(
+        [ruling.reason, ruling.common, ruling.difference], evidence_literals(support)
+    ):
+        raise ModelFailure(UNSAFE)
     supported = official_change(
         ruling, action, support, findings, bool(independent), lookup["omitted"]
     )
@@ -560,6 +622,26 @@ async def adjudicate(session, scope, independent=None):
         for item in result["findings"]
         if item["id"] in before or item["id"] not in {olditem["id"] for olditem in old["findings"]}
     ]
+    if decision == "modify":
+        approved = [op.finding for op in replacements if op.finding.status == "verified"]
+    elif decision in {"uphold", "disagree"}:
+        approved = [Finding.model_validate(f) for f in subjects if f["status"] == "verified"]
+    else:
+        approved = []
+    labels = {
+        "modify": "原判断已改由本次经核意见替代",
+        "withdraw": "已核验撤回原意见",
+        "uphold": "本次原文核验支持维持",
+        "disagree": "本次保留有据异读，不替作者作取舍",
+        "unknown": "未核实足以改变原判断的依据，争议保留",
+    }
+    public_reason = verified_explanation(ruling.reason, approved, labels[decision])
+    common = verified_explanation(ruling.common, approved, "共识限于已核意见和本次有效原文")
+    alternatives = list(dict.fromkeys(f.alternative for f in approved))
+    difference = ruling.difference if ruling.difference in alternatives else (
+        "保留原有不同读法：" + "；".join(alternatives) if alternatives
+        else "尚无足够独立依据确认新增分歧"
+    )
     verdict = Verdict(
         score_changes=score_changes,
         previous_ids=before,
@@ -567,15 +649,31 @@ async def adjudicate(session, scope, independent=None):
         parent_revision=session.state["parent_revision"],
         target_id=target["id"],
         decision=decision,
-        reason=reason,
-        common=ruling.common,
-        difference=ruling.difference,
+        reason=public_reason,
+        common=common,
+        difference=difference,
         independence=label,
         previous_score=previous,
         new_score=updated,
         evidence=support,
     )
     result["verdict"] = verdict.model_dump(mode="json")
+    # The final report guard receives only service-assembled source bindings.
+    # Old/new grade explanations must not borrow one another's evidence.
+    old_grades = {g["id"]: g for g in old["assessments"]}
+    current_grades = {g["id"]: g for g in result["assessments"]}
+    result["verdict_source_projection"] = {
+        "rationale": list(verified_reason_sources(approved)),
+        "score_changes": {
+            change["id"]: {
+                "previous": list(grade_reason_sources(old_grades[change["id"]], old))
+                if change["id"] in old_grades else [],
+                "new": list(grade_reason_sources(current_grades[change["id"]], result))
+                if change["id"] in current_grades else [],
+            }
+            for change in score_changes
+        },
+    }
     if session.state.get("widened"):
         result["gaps"] = [*result["gaps"], "本轮扩大了查证范围，单列结果，不覆盖原范围报告"]
     if decision == "unknown":
@@ -587,6 +685,7 @@ async def adjudicate(session, scope, independent=None):
             "stage": "adjudicated",
             "route": "ruling",
             "receipt": receipt["id"],
+            "raw_answer_hash": receipt["answer_hash"],
             "old": digest(old),
             "new": digest(result),
             "independent": bool(independent),
@@ -634,7 +733,13 @@ def checked_changes(rows, previous_ids, current_ids, resolved, changes, partial)
                 "previous_id": old,
                 "current_id": new,
                 "status": status,
-                "reason": item.reason if status == item.status else "当前证据不足以确认变化",
+                "reason": {
+                    "new": "当前已有核意见与上版核对为新项",
+                    "persists": "已核意见的对象与当前范围仍相连",
+                    "resolved": "本次有实际原文支持变化，原意见不再延续",
+                    "recurred": "当前已核意见与原已解决项重新对应",
+                    "unverified": "当前证据不足以确认变化",
+                }[status],
                 "evidence": evidence,
             }
         )
@@ -668,7 +773,8 @@ async def compare_editions(session, scope, current):
                 resolved[f["id"]] = f
         node = old.payload
         prior = earlier.payload
-    _, prior = await parent(session)
+    previous_state, prior = await parent(session)
+    legacy = previous_state.get("template") != session.state.get("template")
     immediate = {f["id"] for f in prior["findings"]}
     fresh = {f["id"] for f in current["findings"]}
     if not immediate and not fresh:
@@ -686,8 +792,15 @@ async def compare_editions(session, scope, current):
             0,
             DIFF,
             {
-                "previous": prior["findings"],
-                "formerly_resolved": list(resolved.values()),
+                "previous": [
+                    {**f, "reason": "旧协议解释仅供历史查阅"} if legacy else f
+                    for f in prior["findings"]
+                ],
+                # Ancestor provenance may differ even with same immediate
+                # policy. The old prose reason is not necessary for matching.
+                "formerly_resolved": [
+                    {**f, "reason": "历史解释仅供查阅"} for f in resolved.values()
+                ],
                 "current": current["findings"],
                 "present_text": [s.visible() for s in rows],
                 "gaps": current["gaps"],

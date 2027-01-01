@@ -161,7 +161,7 @@ async def test_a_partial_selection_grade_needs_the_correct_anchors_for_each_find
         )
 
 
-@pytest.mark.parametrize("previous_template", ["editorial-4", "editorial-6"])
+@pytest.mark.parametrize("previous_template", ["editorial-4", "editorial-6", "editorial-7", "editorial-8", "editorial-9", "editorial-10", "editorial-11", "editorial-12", "editorial-13", "editorial-14", "editorial-15", "editorial-16", "editorial-17", "editorial-18"])
 async def test_previous_template_queue_and_resume_are_fenced_but_history_remains_readable(
     manuscript, provider, monkeypatch, previous_template
 ):
@@ -184,10 +184,23 @@ async def test_previous_template_queue_and_resume_are_fenced_but_history_remains
     assert (await client.get(previous + "/history")).json()[0]["findings"] == history_source[
         "findings"
     ]
-    renewed = await trigger(
-        manuscript, history_source, "verify", target_id=history_source["first_screen"][0]
+    rejected = await client.post(
+        previous + "/verify",
+        json=command(report_revision=history_source["report_revision"],
+                     target_id=history_source["first_screen"][0]),
     )
+    assert rejected.status_code == 409 and len(provider.calls) == count
+    assert rejected.headers["X-Review-Reselect"] == "required"
+    fresh = await trigger(manuscript, history_source, "rereview")
+    assert fresh["status"] == "complete" and fresh["run_id"] != history_source["run_id"]
+    fresh_trace = (await client.get(route_for(manuscript, fresh) + "/trace")).json()
+    assert {call["template"] for call in fresh_trace["calls"]} == {gateway.REVIEW_TEMPLATE}
+    assert len(provider.calls) - count == len(fresh_trace["calls"]) > 0
+    count = len(provider.calls)
+    renewed = await trigger(manuscript, fresh, "verify", target_id=fresh["first_screen"][0])
     assert renewed["verification"] == "complete"
     trace = (await client.get(route_for(manuscript, renewed) + "/trace")).json()
     assert {call["template"] for call in trace["calls"]} == {gateway.REVIEW_TEMPLATE}
     assert len(provider.calls) - count == len(trace["calls"]) > 0
+    history = (await client.get(previous + "/history")).json()
+    assert len(history) == 1 and history[0]["findings"] == history_source["findings"]

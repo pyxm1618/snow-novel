@@ -83,7 +83,7 @@ UNCERTAIN = re.compile(
 )
 
 
-def insertion_requested(lead, *, swap=False, fragment=False):
+def insertion_requested(lead, *, swap=False, fragment=False, include_ambiguous=True):
     """Find the governing instruction, keeping a reported or hypothetical use separate."""
     sentence = BOUNDARY.split(QUOTED.sub("“”", lead).rstrip(":。\r\n"))[-1]
     clause = sentence.rsplit(",", 1)[-1]
@@ -104,14 +104,14 @@ def insertion_requested(lead, *, swap=False, fragment=False):
     if fragment:
         return False
     verb = REPLACEMENT.search(clause + "“”") or INSERTION.search(clause)
-    if not verb and clause.endswith("写"):
+    if not verb and include_ambiguous and clause.endswith("写"):
         # The object is the whole following sentence. The editor may qualify
         # the writing instruction without changing its object.
         verb = STANCE.search(clause)
     return bool(verb and action_prefix(clause[: verb.start()])[1])
 
 
-def unsafe_statement(text, sources):
+def unsafe_statement(text, sources, *, include_ambiguous=True):
     """Exclude only verbatim bound sentences before checking explicit offers."""
 
     # In “用 A 替换 B” only A is supplied by the editor. B is the object,
@@ -135,7 +135,7 @@ def unsafe_statement(text, sources):
                 words
                 and (not tail or tail.startswith(SENTENCE_END))
                 and not any(words in source for source in sources)
-                and insertion_requested(compact(text[: passage.start()]), fragment=True)
+                and insertion_requested(compact(text[: passage.start()]), fragment=True, include_ambiguous=include_ambiguous)
             ):
                 return True
             continue
@@ -147,11 +147,11 @@ def unsafe_statement(text, sources):
             continue
         # The quotation can precede its governing verb. A complete
         # sentence is an offer regardless of how the target is named.
-        if swap and insertion_requested(compact(text[: passage.start()]), swap=True):
+        if swap and insertion_requested(compact(text[: passage.start()]), swap=True, include_ambiguous=include_ambiguous):
             return True
         if not passage["bare"] and tail and tail[0] not in "。!！;,；，\r\n":
             continue
-        if insertion_requested(compact(text[: passage.start()])):
+        if insertion_requested(compact(text[: passage.start()]), include_ambiguous=include_ambiguous):
             return True
     pieces.append(text[start:])
     return offers_prose_or_predicts_results(compact("".join(pieces)))
@@ -190,17 +190,88 @@ def offers_prose_or_predicts_results(text):
     return False
 
 
-def unsafe_prose(value, sources=()):
-    """Check model prose, never the author's literal evidence or its saved context."""
+def unsafe_prose(value, sources=(), *, include_ambiguous=True):
+    """Check model prose, excluding original evidence/context.
+
+    The default is unchanged. The private observation gate separately asks
+    whether the existing explicit offer/data guards fire without the ambiguous
+    final-writing-verb fallback; that narrower result is never a publish permit.
+    """
     if isinstance(value, str):
-        return unsafe_statement(value, sources)
+        return unsafe_statement(value, sources, include_ambiguous=include_ambiguous)
     if isinstance(value, list):
-        return any(unsafe_prose(v, sources) for v in value)
+        return any(unsafe_prose(v, sources, include_ambiguous=include_ambiguous) for v in value)
     if isinstance(value, dict):
         return any(
-            unsafe_prose(v, sources) for k, v in value.items() if k not in {"quote", "context"}
+            unsafe_prose(v, sources, include_ambiguous=include_ambiguous)
+            for k, v in value.items() if k not in {"quote", "context"}
         )
     return False
+
+
+def evidence_literals(evidence):
+    """Text from service-resolved Evidence or service-built source packets.
+
+    Callers must already have resolved the exact owning identity and actual
+    manuscript coordinates. A model-supplied locator is not such evidence.
+    """
+    return tuple(dict.fromkeys(
+        item["quote"] if isinstance(item, dict) else item.quote for item in evidence
+    ))
+
+
+def verified_reason_sources(findings):
+    """Do not borrow sources from unadmitted or held opinions."""
+    evidence = []
+    for finding in findings:
+        if isinstance(finding, dict):
+            if finding["status"] == "verified":
+                evidence.extend([*finding["evidence"], *finding["counter"]])
+        elif finding.status == "verified":
+            evidence.extend([*finding.evidence, *finding.counter])
+    return evidence_literals(evidence)
+
+
+def grade_reason_sources(grade, report):
+    """Only the formal grade's own verified same-route/same-standard sources.
+
+    All findings in the report have already been admitted from actual source
+    scope. Missing or wrong identities grant no source exception.
+    """
+    ids = grade["finding_ids"]
+    if grade["score"] is None or not ids or len(set(ids)) != len(ids):
+        return ()
+    known = {f["id"]: f for f in report["findings"]}
+    basis = report.get("basis", {})
+    selected = []
+    for identity in ids:
+        f = known.get(identity)
+        if (
+            f is None or f["status"] != "verified" or f["route"] != grade["route"]
+            or grade.get("criterion_id") not in basis.get(identity, {}).get("criterion_ids", [])
+        ):
+            return ()
+        selected.append(f)
+    return verified_reason_sources(selected)
+
+
+def check_verdict_prose(verdict, proof):
+    """A server-derived binding, not a model-supplied set of quotations."""
+    if not verdict:
+        return
+    fields = {k: v for k, v in verdict.items() if k != "score_changes"}
+    literals = evidence_literals(verdict.get("evidence", [])) + tuple(proof.get("rationale", []))
+    if unsafe_prose(fields, literals):
+        raise ModelFailure(UNSAFE)
+    contexts = proof.get("score_changes", {})
+    for change in verdict.get("score_changes", []):
+        reference = contexts.get(change["id"], {})
+        if unsafe_prose({k: v for k, v in change.items() if k not in {"previous_reason", "new_reason"}}):
+            raise ModelFailure(UNSAFE)
+        for prefix in ("previous", "new"):
+            sources = reference.get(prefix, []) if change[prefix + "_score"] is not None else []
+            if unsafe_prose(change[prefix + "_reason"], sources):
+                raise ModelFailure(UNSAFE)
 
 
 SCORE_ITEM = re.compile(r"(?:[本此该这]一?个?|当前)(?:项|维度|标准|部分|条)|现稿|本版")
@@ -429,8 +500,6 @@ def check_report(report):
     for key in (
         "checks",
         "gaps",
-        "assessments",
-        "verdict",
         "changes",
         "simulation",
     ):
@@ -447,9 +516,12 @@ def check_report(report):
             raise ModelFailure(CONFLICT)
     directions = {f["id"]: f["kind"] for f in report["findings"]}
     for grade in report["assessments"]:
+        if unsafe_prose(grade, grade_reason_sources(grade, report)):
+            raise ModelFailure(UNSAFE)
         kinds = {directions[i] for i in grade["finding_ids"] if i in directions}
         if checked_score(grade["score"], grade["reason"], kinds, grade["dimension"]) != (
             grade["score"],
             grade["reason"],
         ):
             raise ModelFailure("评分理由与分值不一致，未发布本次报告")
+    check_verdict_prose(report.get("verdict"), report.get("verdict_source_projection", {}))

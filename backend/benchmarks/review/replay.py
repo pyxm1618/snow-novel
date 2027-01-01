@@ -66,6 +66,19 @@ def first_publication(capture):
 
 
 def task(plan, capture, chapter):
+    return bound_task(plan, capture, chapter, complete=True)
+
+
+def held_task(plan, capture, chapter):
+    """Diagnostic scope only. Never use this to admit a complete quality sample."""
+    require(
+        capture["report"]["status"] == "partial" and bool(capture["report"]["gaps"]),
+        "Expected a held partial first report",
+    )
+    return bound_task(plan, capture, chapter, complete=False)
+
+
+def bound_task(plan, capture, chapter, *, complete):
     report, trace = capture["report"], capture["trace"]
     same(report, Review.model_validate(report).model_dump(mode="json"), "public report")
     req = ReviewRequest.model_validate(report["request"])
@@ -84,7 +97,7 @@ def task(plan, capture, chapter):
             report[k] == report["request"][k]
             for k in ("scope", "mode", "chapter_id", "version", "revision", "memory_version")
         )
-        and not report["gaps"]
+        and (not report["gaps"] if complete else bool(report["gaps"]))
         and not report["feedback"]
         and trace["comparisons"] == []
         and type(trace["catalog_version"]) is int
@@ -220,6 +233,13 @@ class Replay:
         )
 
     async def replay(self, trace, scope):
+        result = await self.rebuild_report(trace, scope)
+        require(not result["gaps"] and result["front"], "Replay produced no complete first screen")
+        return result
+
+    async def rebuild_report(self, trace, scope):
+        """Recompute and verify the actual report, including a legitimately held
+        report for engineering diagnostics. Admission still uses replay()."""
         batches, routes = await first_read.plan(self, scope)
         require(len(batches) == 1 and not scope.lead, "Expected one continuous reading")
         maxima = {}
@@ -251,7 +271,6 @@ class Replay:
         self.check_history(trace["dependencies"], result["assessments"])
         public_front(result)
         check_report(result)
-        require(not result["gaps"] and result["front"], "Replay produced no complete first screen")
         return {
             **result,
             "source_run_id": self.run_id,

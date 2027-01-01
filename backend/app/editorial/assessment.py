@@ -1,14 +1,18 @@
 """Separate source discovery, candidate numbering, evidence checks and scoring."""
 
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Annotated, Literal
 
 from pydantic import (
     Field,
+    JsonValue,
+    SkipValidation,
     StrictBool,
     StringConstraints,
     ValidationError,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -19,8 +23,10 @@ from .author_prose import (
     FINDING_TEXT,
     UNSAFE,
     checked_score,
+    evidence_literals,
     opposite_direction,
     unsafe_prose,
+    verified_reason_sources,
 )
 from .claim_scope import BOOK, obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
@@ -29,22 +35,32 @@ from .discovery import (
     find_sources,
     form_checks,
     local_checks,
+    lookup_observations,
     needs_forms,
     standards,
 )
 from .events import premise_issue, reason_issue
+from .evidence_projection import (
+    checked_projection,
+    grade_submission,
+    reported_gap_summary,
+    verified_explanation,
+)
 from .first_read import ROLES, Probe, ReadPass, Short
+from .grade_quotes import GradeEditorialRoles, prepare_grade_reason
+from .intake import canonical_json, original_json
 from .policy import ModelFailure, digest, packed
 from .premises import evidence_issue, local_counterexample
 from .proofs import check_prefix, check_whole, cut_inputs
+from .read_guard import READ_AUDIT, ReadDiscovery, project_read, read_units
 from .reading import Locator, Scope, ScopeError, citation
 from .rubric import Inspection, dimensions, retain_inspections, rubric, verify_criteria
-from .session import groups
+from .session import bound_semantic_echoes, groups
 from .verification import additional_text, neutral_questions
 
 QUERY = """对照自己的顺读观察与本次任务，主动列应回查的反例、原称呼和关键物件。问题限定到具体对象、时点和行动。
 先查事实的反面、别名、最初约定、实际接收、双向关系和例外。terms 给用于找原文的短字面词，没有必要不提问。"""
-DRAFT = """先列支持原句、最强反例与事实前提，再给具体判断。仅引用 core 和 sources，前者是被评对象，后者只作旁证。
+DRAFT = """先列支持原句、最强反例与事实前提，再给具体判断。仅引用 core 和 sources，前者是被评对象，后者只作旁证。first_read 中经独立准入的观察只是待审读假设，不是已证实判断，不得引用其中的自由文字作为原文或采用新正文。requested 只有结构化查证目的与实际原文定位；无命中只表示没有可见查证依据，不能当作不存在或事实成立。
 有 neutral_review 时，按 anchors 回到原句，依据所列标准与视角独立提取对象、时间和命题，主动查找其他位置的相反证据。dimension 只写中性主题名。缺少依据留在 gaps，不用邻近话题替代。每条只谈一个实质问题。事实 premises 用肯定谓词，肯否记 positive，保留谁、对谁、故事时点和否定范围，source 按 evidence 从零编号。
 分开作者想要的效果、文学完成度和商业取舍。计划只作计划，不能充当已发生事实。作者文字可能有误。平台仅作适配背景。
 给出本路最值得保留和最值得检查的写法，明确哪笔如何起作用、另一种读法、适用条件、优先方向、忽略后的误改风险和调整代价。
@@ -53,7 +69,7 @@ direction 只写对已有文字的核查或取舍方向，keep 与 revisit 必�
 角色决策只依赖当时实际可知的信息、机会与代价。读者揭晓与角色得知分开。截点回读单列，不能冒充初次发现。
 首次或当时可知须用 extent=first，cut_id 必须来自本路的 reread_turns，并直接引用该处新增文字。全书、从未或始终等全称判断须用 whole。
 完章须核对专名、标点、重复与错漏字，方言或语气不确定时仅提疑。核伏笔、人物动机、物件、时间、规则与故事线，硬冲突须两侧原文。
-查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，缺口列入 gaps。
+查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，缺口列入 gaps（私有自报文字）。另用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
 criterion_ids 只列该意见直接回答的 task.standards 的 id，不能以同路代替同一问题。专项没有证据时明确写明所缺材料。
 task.inspection_items 每项在 inspections 中交一次检查结果及理由。无适用项目时交空数组。
 返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。"""
@@ -70,7 +86,7 @@ verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 f
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
 CHECK += """
 另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。"""
-SCORE_REASON = "仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。明确拒评时 score 必须为空。"
+SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
     + """只据本路核实的意见，逐项先列已核 ID 和分档依据，再定分。逐一返回 dimensions 中的维度，不加总分。
@@ -115,11 +131,28 @@ class Candidate(Contract):
     judgment: Short
 
 
+class GapRequest(Contract):
+    purpose: Literal["context", "counterexample", "character", "timeline", "term",
+                     "platform_context", "goal", "whole_scope", "other"]
+    criterion_ids: list[Short] = Field(max_length=26)
+    sources: list[Locator] = Field(max_length=6)
+
+
 class Draft(Contract):
     # Preserve every original ordinal, including entries that cannot be parsed.
     candidates: list
     gaps: list[Short]
+    gap_requests: list[SkipValidation[GapRequest]] = Field(default_factory=list, strict=True, max_length=26)
     inspections: list[Inspection] = Field(default_factory=list, max_length=12)
+
+    @field_validator("gap_requests")
+    @classmethod
+    def raw_gap_requests(cls, value):
+        return original_json(value)
+
+    @field_serializer("gap_requests")
+    def private_gaps(self, value) -> JsonValue:
+        return value
 
     @model_validator(mode="after")
     def private_candidates(self):
@@ -190,7 +223,7 @@ class Check(Contract):
     checked_extent: Literal["local", "first", "recurring", "whole"]
     joins: list[Locator] = Field(default_factory=list, max_length=10)
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
-    id: Short
+    id: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
     semantic: SemanticReview | None = None
     premises: list[StrictBool]
     right_perspective: StrictBool
@@ -214,10 +247,79 @@ class Check(Contract):
 
 
 class Checks(Contract):
-    checks: list[Check]
+    # Outer structure is mandatory. Keep the exact raw child before strict,
+    # addressable per-candidate verification, just like independent read intake.
+    checks: list[SkipValidation[Check]] = Field(strict=True, max_length=256)
+
+    @field_validator("checks")
+    @classmethod
+    def raw_checks(cls, value):
+        return original_json(value)
+
+    @field_serializer("checks")
+    def private_checks(self, value) -> JsonValue:
+        return value
 
 
-class Grade(Contract):
+def admit_checks(audit, packets, visible):
+    """Unique exact identity + strict typed child, never manufacture approval.
+
+    The returned ledger has one row per raw unit and records missing expected
+    IDs separately. No arbitrary identity or reason is copied from a bad unit.
+    """
+    ids = {p["id"]: p for p in packets}
+    identities = [
+        raw.get("id") if isinstance(raw, dict) and isinstance(raw.get("id"), str) else None
+        for raw in audit.checks
+    ]
+    counts = Counter(identities)
+    accepted = {}
+    ledger = []
+    for ordinal, (raw, identity) in enumerate(zip(audit.checks, identities, strict=True), 1):
+        row = {
+            "ordinal": ordinal, "id": identity if identity in ids else None,
+            "raw_unit_hash": digest(canonical_json(raw)), "disposition": "held",
+        }
+        if identity not in ids:
+            row["issue"] = "unidentified_or_unknown"
+        elif counts[identity] != 1:
+            row["issue"] = "duplicate_identity"
+        else:
+            try:
+                check = Check.model_validate(raw)
+            except ValidationError:
+                row["issue"] = "invalid_unit"
+            else:
+                # This is only well-formed input to the evidence gate, not
+                # approval. Exact source-bound echoes keep the previous guard.
+                scan = bound_semantic_echoes(
+                    {"checks": [check.model_dump(mode="json")]},
+                    {"candidates": [ids[identity]]},
+                )
+                # Resolve the draft's actual evidence, not a verifier's
+                # self-declared quotation or an adjacent candidate's evidence.
+                try:
+                    bound = [
+                        citation(Locator.model_validate(loc), visible)
+                        for loc in [*ids[identity]["evidence"], *ids[identity]["counter"]]
+                    ]
+                except (ValidationError, ScopeError):
+                    row["issue"] = "invalid_source"
+                else:
+                    if unsafe_prose(scan, evidence_literals(bound)):
+                        row["issue"] = "unsafe_unit"
+                    else:
+                        row.update(disposition="received", issue=None)
+                        accepted[identity] = check
+        ledger.append(row)
+    for identity in ids:
+        if not counts[identity]:
+            ledger.append({"ordinal": None, "id": identity, "raw_unit_hash": None,
+                           "disposition": "held", "issue": "missing_identity"})
+    return accepted, ledger
+
+
+class Grade(GradeEditorialRoles):
     dimension: Text
     finding_ids: list[Short]
     reason: Short
@@ -404,7 +506,7 @@ def apply_check(opinion, checked):
     if checked.verdict == "unsafe" or not checked.safe:
         return "建议涉及代写或无依据预测，已移除"
     if checked.verdict == "withdrawn":
-        f.status = "withdrawn"
+        f.status, f.reason = "withdrawn", "独立核验撤回此项意见"
     elif opposite_direction(f.kind, checked.reason):
         f.status, f.reason = "pending", CONFLICT
     elif (
@@ -420,8 +522,8 @@ def apply_check(opinion, checked):
         or not all(checked.premises)
     ):
         f.status = "pending"
-    if not f.reason:
-        f.reason = checked.reason
+        if not f.reason:
+            f.reason = "独立核验尚未确认原文依据、范围或标准，保留待核"
     return None
 
 
@@ -577,7 +679,10 @@ async def judge_batch(
     draft, receipt = await session.invoke(
         route, "cross_draft" if cross else "draft", key, prompt, inputs, Draft
     )
-    lane.gaps.extend(draft.gaps)
+    gap_notice, gap_proof = reported_gap_summary(
+        route, background["standards"], len(draft.gaps), draft.gap_requests, [*core, *sources]
+    )
+    lane.gaps.extend(gap_notice)
     retain_inspections(lane, background["inspection_items"], draft.inspections, key)
     lane.count += len(draft.candidates)
     candidates = []
@@ -591,7 +696,7 @@ async def judge_batch(
                 candidate,
                 core,
                 sources,
-                scope_gaps + list(draft.gaps),
+                scope_gaps + list(draft.gaps) + list(draft.gap_requests),
                 session.request,
             )
         except ValidationError:
@@ -608,6 +713,11 @@ async def judge_batch(
             "stage": "numbered",
             "receipt": receipt["id"],
             "count": len(draft.candidates),
+            "raw_answer_hash": receipt["answer_hash"],
+            "reported_gaps": {"count": len(draft.gaps), "hash": digest(draft.gaps),
+                              "request_count": len(draft.gap_requests),
+                              "requests_hash": digest(draft.gap_requests),
+                              "requests": gap_proof},
             "ordinals": [f"{route}.{receipt['id']}.{i + 1}" for i in range(len(draft.candidates))],
         },
     )
@@ -633,7 +743,11 @@ def retain_checked(
         verify_criteria(opinion, check, background, focused)
         verify_boundaries(opinion, check, observations.get("boundaries", []), visible)
     if opinion.finding.status == "verified":
-        reason = premise_issue(opinion, visible)
+        # A contradicting private verifier rationale can still block the
+        # conclusion. It cannot supply the public explanation of its own truth.
+        reason = reason_issue([opinion], check.reason, "核验理由")
+        if not reason:
+            reason = premise_issue(opinion, visible)
         if not reason and local_counterexample(opinion, visible):
             reason = "所引原句未能说明关键事实，邻近原文有相反记载，请复核。"
         if not reason:
@@ -641,7 +755,30 @@ def retain_checked(
         if reason:
             opinion.finding.status = "pending"
             opinion.finding.reason = reason
+    if opinion.finding.status == "verified":
+        opinion.finding.reason = verified_explanation(
+            check.reason, [opinion.finding], "独立核对已通过"
+        )
+    elif not opinion.finding.reason:
+        opinion.finding.reason = "独立核验未完成，暂不采用此判断"
     lane.opinions.append(opinion)
+
+
+def retain_unchecked(lane, opinion, ledger):
+    identity = opinion.finding.id
+    issues = {row["issue"] for row in ledger if row["id"] == identity}
+    if "unsafe_unit" in issues:
+        fail_candidate(lane, identity, "核验记录涉及代写或无依据预测，已隔离本项")
+        return
+    opinion.finding.status = "pending"
+    opinion.finding.reason = "该意见缺少唯一、完整且合法的独立核验记录，暂不采用"
+    lane.opinions.append(opinion)
+
+
+def record_check_gaps(lane, ledger):
+    held = sum(row["disposition"] == "held" for row in ledger)
+    if held:
+        lane.gaps.append(f"独立核验有 {held} 项身份或结构未通过，已局部隔离")
 
 
 async def check_candidates(
@@ -670,9 +807,8 @@ async def check_candidates(
                     {**limited, "candidates": [packet]},
                     Checks,
                 )
-                if len(audit.checks) != 1 or audit.checks[0].id != op.finding.id:
-                    raise ModelFailure("截止核验缺少对应判断")
-                check = audit.checks[0]
+                checks, ledger = admit_checks(audit, [packet], allowed)
+                record_check_gaps(lane, ledger)
                 await session.record(
                     "seal",
                     "cut_check." + op.finding.id,
@@ -681,18 +817,17 @@ async def check_candidates(
                         "route": route,
                         "receipt": call["id"],
                         "cut": op.cut,
-                        "checks": audit.model_dump(mode="json")["checks"],
+                        "raw_answer_hash": call["answer_hash"],
+                        "checks": checked_projection(audit, [packet], allowed),
                     },
                 )
-                retain_checked(
-                    lane,
-                    op,
-                    check,
-                    background,
-                    limited["observations"],
-                    allowed,
-                    session.request.mode == "focused",
-                )
+                if op.finding.id in checks:
+                    retain_checked(
+                        lane, op, checks[op.finding.id], background,
+                        limited["observations"], allowed, session.request.mode == "focused",
+                    )
+                else:
+                    retain_unchecked(lane, op, ledger)
             else:
                 lane.opinions.append(op)
         else:
@@ -702,9 +837,8 @@ async def check_candidates(
         payload = {**inputs, "candidates": group}
         stage = "correction_check" if key == "correction" else "check"
         audit, call = await session.invoke(route, stage, f"{key}.{i}", CHECK, payload, Checks)
-        checks = {c.id: c for c in audit.checks}
-        if len(checks) != len(audit.checks) or set(checks) != {p["id"] for p in group}:
-            raise ModelFailure("语义核实遗漏、重复或引入其他候选")
+        checks, ledger = admit_checks(audit, group, [*core, *sources])
+        record_check_gaps(lane, ledger)
         await session.record(
             "seal",
             f"{route}.checks.{key}.{i}",
@@ -712,11 +846,15 @@ async def check_candidates(
                 "route": route,
                 "stage": "checked",
                 "receipt": call["id"],
-                "checks": audit.model_dump(mode="json")["checks"],
+                "raw_answer_hash": call["answer_hash"],
+                "checks": checked_projection(audit, group, [*core, *sources]),
             },
         )
         for packet in group:
             opinion = by_id[packet["id"]]
+            if packet["id"] not in checks:
+                retain_unchecked(lane, opinion, ledger)
+                continue
             retain_checked(
                 lane,
                 opinion,
@@ -743,37 +881,94 @@ async def check_candidates(
                 )
 
 
+async def certify_readings(session, reading, task, scope, include_forms):
+    """Use the already-planned discovery invocation to independently gate observations."""
+    route = reading.route
+    accepted_queries = []
+    plain_checks = form_checks(scope) if include_forms else {}
+    if set(reading.intake) != set(range(len(reading.batches))):
+        raise ModelFailure("初读收件与独立核对任务不一致")
+    for index, (raw, core) in enumerate(zip(reading.notes, reading.batches, strict=True)):
+        meta = reading.intake[index]
+        observations = {"reread_turns": reading.turns.get(index, [])}
+        if include_forms:
+            observations["form_checks"] = local_checks(plain_checks, core)
+        payload = {
+            "task": task,
+            "observations": observations,
+            "core": [r.visible() for r in core],
+            "carry": [r.visible() for r in meta["carry"]],
+            "read_receipt": meta["receipt"],
+            "read_units": read_units(raw, meta["carry"]),
+        }
+        answer, receipt = await session.invoke(
+            route, "discover", index, READ_AUDIT + "\n" + QUERY, payload, ReadDiscovery
+        )
+        projected, queries, ledger, gaps = project_read(raw, answer, core, meta["carry"])
+        reading.notes[index] = projected
+        reading.gaps.extend(gaps)
+        accepted_queries.append(queries)
+        meta["review_receipt"] = receipt["id"]
+        proof = {
+            "stage": "read_reviewed",
+            "route": route,
+            "index": index,
+            "read_receipt": meta["receipt"],
+            "receipt": receipt["id"],
+            "input_ref": receipt["input_hash"],
+            "review_answer_hash": receipt["answer_hash"],
+            "review_check_count": len(answer.read_checks),
+            "projection_hash": digest(projected.model_dump(mode="json")),
+            "units": ledger,
+            "gaps": gaps,
+        }
+        # Store the internal hypothesis projection for a later same-source
+        # rereview. The public seal is metadata plus the witnessed original
+        # sources, never an unchecked or restated free-text observation.
+        await session.record(
+            "read_projection",
+            f"{route}.{index}",
+            {**proof, "note": projected.model_dump(mode="json")},
+        )
+        await session.record("seal", f"{route}.read_reviewed.{index}", proof)
+    return accepted_queries
+
+
 async def evaluate(session, scope: Scope, reading: ReadPass):
     route = reading.route
-    lane = ReviewLane(route, [*scope.gaps, *reading.gaps])
     task = standards(session, route)
     if route == "independent":
         task["neutral_review"] = neutral_questions(session.state["focus"], scope, session.request)
     include_forms = needs_forms(session, route)
+    discovered = await certify_readings(session, reading, task, scope, include_forms)
+    lane = ReviewLane(route, [*scope.gaps, *reading.gaps])
     checks = form_checks(scope, reading) if include_forms else {}
     for index, (note, core) in enumerate(zip(reading.notes, reading.batches, strict=True)):
         observations = {
             "first_read": note.model_dump(mode="json"),
+            "first_read_role": "source_bound_hypotheses_not_verified_findings",
             "reread_turns": reading.turns.get(index, []),
         }
         if include_forms:
             observations["form_checks"] = local_checks(checks, core)
-        new, _ = await session.invoke(
-            route, "discover", index, QUERY, {"task": task, "observations": observations}, ProbeList
-        )
-        questions = [*note.queries, *new.queries]
+        # The projected Read contains only source-local structural hints for
+        # scene grouping; natural queries are private retrieval inputs only.
+        questions = discovered[index]
         sources, dependency = find_sources(scope, questions, core, session.rate.input_limit // 6)
         key = f"part.{index}"
         await session.record(
             "dependency",
             f"{route}.{key}",
-            {"route": route, "stage": "lookup", "purpose": session.request.context, **dependency},
+            {
+                "route": route, "stage": "lookup", "purpose": session.request.context,
+                "review_receipt": reading.intake[index]["review_receipt"], **dependency,
+            },
         )
         limits = [*scope.gaps, *reading.gaps]
         if dependency["omitted"]:
             limits.append(f"扩展查证还有 {len(dependency['omitted'])} 段未核")
             lane.gaps.append(limits[-1])
-        observations["requested"] = [q.question for q in questions]
+        observations["requested"] = lookup_observations(dependency)
         observations["boundaries"] = dependency["boundaries"]
         await judge_batch(
             session, lane, key, core, sources, observations, task, limits, full_target=scope.target
@@ -919,8 +1114,9 @@ async def score(session, lane, shortlist):
         grade = by_name.get(dimension)
         score = grade.score if grade else None
         ids = grade.finding_ids if grade else []
+        prepared = prepare_grade_reason(grade.reason, grade.editorial_mentions, grade.reason_points) if grade else None
         if grade:
-            reason = grade.reason
+            reason = prepared.safety_text if prepared else grade.reason
         else:
             # The report retains coverage notices separately. Explain an empty
             # grade with the held findings for this criterion, never another one.
@@ -945,8 +1141,25 @@ async def score(session, lane, shortlist):
             lane.gaps.append(reason)
         elif grade and ids:
             linked = [op for op in shortlist if op.finding.id in ids]
-            if issue := reason_issue(linked, reason, "评分理由"):
+            sources = verified_reason_sources([op.finding for op in linked])
+            if unsafe_prose(grade.reason, sources) or (
+                prepared and unsafe_prose(prepared.safety_text, sources)
+            ):
+                score, reason = None, "评分理由含未经绑定的代写或无依据预测，已暂停本项评分"
+            elif issue := reason_issue(linked, reason, "评分理由"):
                 score, reason = None, issue
+            elif score is not None:
+                if prepared is None:
+                    score, reason = None, "评分理由的引述或编辑用语结构无法确认，已暂停本项评分"
+                else:
+                    reason = prepared.text
+        if grade and score is None and (
+            grade.score is None or reason == grade.reason
+            or (prepared and reason == prepared.safety_text)
+            or reason.startswith("评分理由表明不能定分")
+        ):
+            # No independent approved score exists; retain only its safe status.
+            reason = "本路未形成可确认的评分，需核对相应标准与原文依据"
         lane.assessments.append(
             Assessment(
                 id=f"{route}.score.{n}",
@@ -967,7 +1180,8 @@ async def score(session, lane, shortlist):
             "receipt": call.get("id"),
             "count": lane.count,
             "nominations": lane.nominations,
-            "assessments": [a.model_dump(mode="json") for a in lane.assessments],
+            "raw_answer_hash": call.get("answer_hash"),
+            "assessments": [grade_submission(a) for a in lane.assessments],
             "checked_hash": digest([op.packet() for op in lane.opinions]),
         },
     )

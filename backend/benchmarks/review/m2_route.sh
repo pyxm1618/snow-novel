@@ -2,8 +2,8 @@
 # Use a fresh, local isolated cluster; candidate-specific replacement replies.
 set -euo pipefail
 umask 077
-[[ $# -eq 2 ]] || { echo "usage: m2_route.sh NEW_PRIVATE_DIRECTORY normal|hold-fact|hold-grade|augment-evidence|augment-multi-source|mixed-counter-invalid|mixed-invalid-counter|mixed-support-invalid|mixed-support-counter|mixed-counter-support" >&2; exit 2; }
-case "$2" in normal|hold-fact|hold-grade|augment-evidence|augment-multi-source|mixed-counter-invalid|mixed-invalid-counter|mixed-support-invalid|mixed-support-counter|mixed-counter-support) ;; *) exit 2 ;; esac
+[[ $# -eq 2 ]] || { echo "usage: m2_route.sh NEW_PRIVATE_DIRECTORY normal|hold-fact|hold-grade|hold-grade-fact|hold-grade-quote|augment-evidence|augment-multi-source|mixed-counter-invalid|mixed-invalid-counter|mixed-support-invalid|mixed-support-counter|mixed-counter-support" >&2; exit 2; }
+case "$2" in normal|hold-fact|hold-grade|hold-grade-fact|hold-grade-quote|augment-evidence|augment-multi-source|mixed-counter-invalid|mixed-invalid-counter|mixed-support-invalid|mixed-support-counter|mixed-counter-support) ;; *) exit 2 ;; esac
 root=$(cd "$(dirname "$0")/../../.." && pwd -P)
 out=$(python - "$root" "$1" <<'PY'
 from pathlib import Path

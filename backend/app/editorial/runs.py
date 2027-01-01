@@ -16,6 +16,12 @@ from .store import append, latest, now, records
 from .verification import blind_focus
 
 IN_PROGRESS = {"queued", "running"}
+ADJUDICATION_KINDS = {"challenge", "verify"}
+PROTOCOL_RESELECT = "旧版报告仍可查看，请先按当前审阅协议重新审读，再发起质疑或复核"
+
+
+def adjudication_protocol_matches(parent, kind):
+    return kind not in ADJUDICATION_KINDS or parent.get("template") == REVIEW_TEMPLATE
 EMPTY_REPORT = {
     "first_screen": [],
     "findings": [],
@@ -392,6 +398,11 @@ async def freeze(ctx, req: ReviewRequest, feedback: Feedback | None = None):
 
 
 async def create(ctx, req, *, kind, parent_id=None, base=None, action=None):
+    if parent_id and base and not adjudication_protocol_matches(base, kind):
+        # Historical reports remain immutable and readable. A fresh full
+        # rereview is permitted, but cannot promote legacy unreviewed prose
+        # into a current-protocol adjudicated revision.
+        raise HTTPException(409, PROTOCOL_RESELECT, headers={"X-Review-Reselect": "required"})
     run_id = uuid4()
     feedback = action if isinstance(action, Feedback) else None
     snapshot = await freeze(ctx, req, feedback)

@@ -25,7 +25,15 @@ from .policy import (
 from .preflight import preflight
 from .publication import preview, publish, shortlist
 from .reading import ScopeError, assemble, load_editions
-from .runs import EMPTY_REPORT, change, lookup, purpose_for
+from .runs import (
+    ADJUDICATION_KINDS,
+    EMPTY_REPORT,
+    PROTOCOL_RESELECT,
+    adjudication_protocol_matches,
+    change,
+    lookup,
+    purpose_for,
+)
 from .session import Session
 from .store import append, latest, now, records
 from .verification import verify_submission
@@ -59,6 +67,10 @@ async def begin(job, run_id):
         )
         if state.get("template") != REVIEW_TEMPLATE:
             raise ModelBlocked("审阅协议已更新，请另建运行，旧版仍可查看")
+        if state["kind"] in ADJUDICATION_KINDS:
+            base = await lookup(ctx, UUID(state["parent_id"]))
+            if not adjudication_protocol_matches(base.payload, state["kind"]):
+                raise ModelBlocked(PROTOCOL_RESELECT)
         if settings_ref(permit, rate) != state["policy_ref"]:
             raise ModelBlocked("模型配置或授权发生变化，请另建运行")
         await change(ctx, run_id, row, status="running", stage="preparing")
@@ -207,9 +219,12 @@ async def commit(session, report):
         check_sources(ctx.owner_id, ctx.book_id, permissions)
         if state["kind"] == "rereview":
             await carry_choices(ctx, session, report)
-        if state["kind"] in {"challenge", "verify"} and not state.get("widened"):
+        if state["kind"] in ADJUDICATION_KINDS:
             base_id = UUID(state["parent_id"])
             base = await lookup(ctx, base_id)
+            if not adjudication_protocol_matches(base.payload, state["kind"]):
+                raise ModelBlocked(PROTOCOL_RESELECT)
+        if state["kind"] in ADJUDICATION_KINDS and not state.get("widened"):
             if base.payload["report_revision"] != state["parent_revision"]:
                 raise Stale()
             next_revision = state["parent_revision"] + 1
