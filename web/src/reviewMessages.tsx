@@ -73,7 +73,15 @@ export function ReviewGaps({
   compact,
 }: {
   messages: ReturnType<typeof reviewMessages>;
-  compact?: { count: number; scoreWarnings: string[] };
+  compact?: {
+    count: number;
+    scoreWarnings: {
+      id: string;
+      label: string;
+      status: string;
+      reason?: string;
+    }[];
+  };
 }) {
   const records = (
     <>
@@ -115,8 +123,24 @@ export function ReviewGaps({
           {" · 查看完整记录"}
         </span>
         {compact.scoreWarnings.length > 0 && (
+          <span className="gapScoreStatuses">
+            {compact.scoreWarnings.map((score) => (
+              <span className="gapScoreStatus" key={score.id}>
+                {score.label} {score.status}
+              </span>
+            ))}
+          </span>
+        )}
+        {compact.scoreWarnings.some((score) => score.reason) && (
           <span className="gapScorePreview">
-            {compact.scoreWarnings.join("；")}
+            {compact.scoreWarnings
+              .filter((score) => score.reason)
+              .map((score) =>
+                compact.scoreWarnings.length === 1
+                  ? score.reason
+                  : score.label + "：" + score.reason,
+              )
+              .join("；")}
           </span>
         )}
       </summary>

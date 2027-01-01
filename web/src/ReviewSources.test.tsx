@@ -207,7 +207,10 @@ it("有可发布主判断时聚合多条限制，保留局部完成、未评分�
   expect(html).not.toContain('<details open="" class="gapDisclosure"');
   expect(html).toContain("待核与限制记录 · 3 条");
   expect(html).toContain("本次仅完成部分审读");
-  expect(html).toContain("时间 暂无有效评分。尚缺本次引文");
+  expect(html).toContain(
+    '<span class="gapScoreStatus">时间 暂无有效评分</span>',
+  );
+  expect(html).toContain('<span class="gapScorePreview">尚缺本次引文</span>');
   expect(html.indexOf('class="gapDisclosure"')).toBeLessThan(
     html.indexOf('data-finding="f"'),
   );
@@ -241,4 +244,60 @@ it("没有有效主判断、复核未完成或仅单条记录时不把必要诊�
     expect(html).not.toContain('class="gapDisclosure"');
     for (const gap of response.gaps) expect(html).toContain(gap);
   }
+});
+
+it("多个停分状态单独呈现，不随长原因剪裁；仅列当前真实暂停项", () => {
+  const long = "眼前材料还不足以确证完整人物动机。".repeat(20);
+  const run = reviewSchema.parse({
+    ...report,
+    status: "partial",
+    gaps: [long, "需要原文核对", "其他缺口"],
+    assessments: [
+      {
+        id: "a",
+        route: "literary",
+        dimension: "共用标准",
+        score: null,
+        reason: long,
+        finding_ids: [],
+      },
+      {
+        id: "b",
+        route: "commercial",
+        dimension: "共用标准",
+        score: null,
+        reason: "另一原因",
+        finding_ids: [],
+      },
+      {
+        id: "c",
+        route: "commercial",
+        dimension: "第三项",
+        score: 7,
+        reason: "绑定不足",
+        finding_ids: ["missing"],
+      },
+      {
+        id: "d",
+        route: "commercial",
+        dimension: "确实有效",
+        score: 7,
+        reason: "已经核对",
+        finding_ids: ["f"],
+      },
+    ],
+  });
+  const html = renderToStaticMarkup(
+    <Report {...actions} review={run} busy={false} send={() => {}} />,
+  );
+  const [statuses, rest] = html
+    .split('class="gapScoreStatuses"')[1]
+    .split('class="gapScorePreview"');
+  expect(statuses).toContain("文学编辑 · 共用标准 暂无有效评分");
+  expect(statuses).toContain("商业网文编辑 · 共用标准 暂无有效评分");
+  expect(statuses).toContain("第三项 依据待核，暂停评分");
+  expect(statuses).not.toContain(long);
+  expect(statuses).not.toContain("确实有效");
+  expect(rest).toContain(long);
+  expect(rest).toContain("另一原因");
 });

@@ -194,6 +194,19 @@
   cursor: pointer;
   overflow-wrap: anywhere;
 }
+.reviewPanel .gapDisclosure > summary .gapScoreStatuses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-top: 3px;
+}
+.reviewPanel .gapDisclosure .gapScoreStatus {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--rust);
+}
 .reviewPanel .gapDisclosure > summary .gapScorePreview {
   display: -webkit-box;
   -webkit-box-orient: vertical;

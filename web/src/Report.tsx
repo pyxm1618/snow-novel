@@ -415,6 +415,16 @@ export function Report(props: Props) {
         ? "依据待核，暂停评分"
         : a.score + "/10";
   }
+  const stopped = r.assessments.filter(
+    (a) => a.score === null || assessmentValue(a) !== a.score + "/10",
+  );
+  const repeatedDimensions = new Set(
+    stopped
+      .filter(
+        (a, i) => stopped.findIndex((b) => b.dimension === a.dimension) !== i,
+      )
+      .map((a) => a.dimension),
+  );
   return (
     <div className="report">
       {missing.map((c) => (
@@ -432,17 +442,18 @@ export function Report(props: Props) {
           !incomplete && publishable.length > 0 && r.gaps.length > 1
             ? {
                 count: r.gaps.length,
-                scoreWarnings: r.assessments.flatMap((a) =>
-                  a.score === null
-                    ? [
-                        a.dimension +
-                          " 暂无有效评分。" +
-                          (messages.reasons.get(a.id) ?? a.reason),
-                      ]
-                    : assessmentValue(a) !== a.score + "/10"
-                      ? [a.dimension + " 依据待核，暂停评分。"]
-                      : [],
-                ),
+                scoreWarnings: stopped.map((a) => ({
+                  id: a.id,
+                  label: repeatedDimensions.has(a.dimension)
+                    ? (routes[a.route] ?? a.route) + " · " + a.dimension
+                    : a.dimension,
+                  status:
+                    a.score === null ? "暂无有效评分" : "依据待核，暂停评分",
+                  reason:
+                    a.score === null
+                      ? (messages.reasons.get(a.id) ?? a.reason)
+                      : undefined,
+                })),
               }
             : undefined
         }
