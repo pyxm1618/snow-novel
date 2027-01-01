@@ -75,7 +75,7 @@ def fixed_requests(session, scope, batches, routes):
             yield (
                 "定分",
                 instruction(SCORE, Grading),
-                {"task": task, "dimensions": dimensions(session, route)},
+                {"task": task, "dimensions": dimensions(session, route), "verified": []},
             )
 
 

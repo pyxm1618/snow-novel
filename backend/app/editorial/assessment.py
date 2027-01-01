@@ -2,9 +2,16 @@
 
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .anchors import merge_intervals, verify_boundaries
 from .author_prose import (
@@ -69,7 +76,8 @@ SCORE = (
     + """只据本路核实的意见，逐项先列已核 ID 和分档依据，再定分。逐一返回 dimensions 中的维度，不加总分。
 1至5解释何处怎样妨碍目标，6基本完成，7局部超出，8有可辨长处，9持续或突出，10能说明不可替代性。
 无证据、不适用或失败必须给具体原因且分数为 null。作者意图与商业风险分开，不根据讨好作者、意见数或词频打分。
-可提名最值得保留和再看的一处，给出不处理时作者会误判的取舍。"""
+assessments 中的 reason 只写对应评分依据；意见自身已有 priority_reason 等取舍理由。
+nominations 仅用于提名最值得保留或再看的已核意见。它是零至三个字符串组成的数组，每个字符串必须逐字复制本次输入 verified 中某项的 id（即 verified[].id），不得写推荐理由、意见正文、对象、改写 ID 或其他路别的 ID；没有必要提名时返回 []，不要凑数。"""
 )
 
 
@@ -216,9 +224,19 @@ class Grade(Contract):
     score: int | None = Field(strict=True, ge=1, le=10)
 
 
+# Unlike prose Short, an opaque server ID must not strip surrounding whitespace.
+NominationId = Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
+
+
 class Grading(Contract):
     assessments: list[Grade]
-    nominations: list[Short] = Field(max_length=3)
+    nominations: list[NominationId] = Field(
+        max_length=3,
+        description=(
+            "零至三个本次输入 verified[].id 的原样字符串；可为空数组。"
+            "不填推荐理由、正文、对象、改写 ID 或其他路别 ID。评分理由只在 assessments[].reason。"
+        ),
+    )
 
 
 @dataclass

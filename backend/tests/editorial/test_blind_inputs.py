@@ -161,13 +161,14 @@ async def test_a_partial_selection_grade_needs_the_correct_anchors_for_each_find
         )
 
 
+@pytest.mark.parametrize("previous_template", ["editorial-4", "editorial-6"])
 async def test_previous_template_queue_and_resume_are_fenced_but_history_remains_readable(
-    manuscript, provider, monkeypatch
+    manuscript, provider, monkeypatch, previous_template
 ):
     client, path, chapter = manuscript
     with monkeypatch.context() as old:
         for module in (runs, worker, gateway):
-            old.setattr(module, "REVIEW_TEMPLATE", "editorial-4")
+            old.setattr(module, "REVIEW_TEMPLATE", previous_template)
         history_source = await begin(manuscript)
         request = command(scope="chapter", chapter_id=chapter["id"], version=chapter["version"])
         queued = (await client.post(path + "/reviews", json=request)).json()
