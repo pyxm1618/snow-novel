@@ -28,6 +28,9 @@ def bound_semantic_echoes(answer, payload):
         audit = check.get("semantic")
         if not audit:
             continue
+        proof = audit.get("local_scope")
+        if proof and proof["boundary"] in candidate.get(proof["field"], ""):
+            proof["boundary"] = ""
         for reviewed in audit["fields"]:
             text = candidate.get(reviewed["field"])
             if reviewed["text"] != text:

@@ -4,9 +4,9 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Literal
 
-from pydantic import Field, StrictBool, ValidationError, model_validator
+from pydantic import Field, StrictBool, ValidationError, field_validator, model_validator
 
-from .anchors import verify_boundaries
+from .anchors import merge_intervals, verify_boundaries
 from .author_prose import (
     CONFLICT,
     FINDING_TEXT,
@@ -15,7 +15,7 @@ from .author_prose import (
     opposite_direction,
     unsafe_prose,
 )
-from .claim_scope import obligations
+from .claim_scope import BOOK, obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .discovery import (
     compare_scenes,
@@ -62,7 +62,7 @@ verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 f
 只在有对应证据时确认候选声明中直接回答了标准的 criterion_ids，查清标准对象和视角。无关或缺证填空数组。
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
 CHECK += """
-另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。"""
+另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。"""
 SCORE_REASON = "仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。明确拒评时 score 必须为空。"
 SCORE = (
     SCORE_REASON
@@ -151,9 +151,18 @@ class FieldReview(Contract):
     claims: list[SemanticClaim] = Field(max_length=12)
 
 
+class LocalScopeReview(Contract):
+    field: Literal[
+        "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
+    ]
+    boundary: Short
+    sources: list[Locator] = Field(min_length=1, max_length=10)
+
+
 class SemanticReview(Contract):
     fields: list[FieldReview] = Field(max_length=7)
     advice_consistent: StrictBool
+    local_scope: LocalScopeReview | None = None
 
 
 SEMANTIC_FIELDS = (
@@ -183,6 +192,18 @@ class Check(Contract):
     reason: Short
     verdict: Literal["supported", "pending", "withdrawn", "unsafe"]
 
+    @field_validator("semantic", mode="before")
+    @classmethod
+    def invalid_semantic_is_unverified(cls, value):
+        # A broken subordinate audit cannot authorize this candidate. It
+        # also must not erase a separately valid opinion in the same packet.
+        if value is None:
+            return None
+        try:
+            return SemanticReview.model_validate(value)
+        except ValidationError:
+            return None
+
 
 class Checks(Contract):
     checks: list[Check]
@@ -210,6 +231,7 @@ class Opinion:
     source: str
     criterion_ids: list[str] = field(default_factory=list)
     cut: dict | None = None
+    scope_recoverable: bool = False
 
     def packet(self):
         packet = {
@@ -297,6 +319,15 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         pending = "未获全书评价范围"
     if extent in {"whole", "first"} and gaps:
         pending = "存在尚未核对的时点或场景"
+    scope_recoverable = bool(
+        pending
+        and extent in {"whole", "recurring"}
+        and not required.intersection({"first", "book_trend"})
+        and not any(BOOK.search(getattr(candidate, name)) for name in SEMANTIC_FIELDS)
+        and candidate.kind in {"keep", "revisit"}
+        and req.start is None
+        and req.end is None
+    )
     if extent == "first" and req.scope == "outline":
         pending = "计划不能证明读者或角色已经获知"
     if extent == "first":
@@ -316,6 +347,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         pending = "尚待核实的疑问"
     if opposite_direction(candidate.kind, *(getattr(candidate, k) for k in FINDING_TEXT)):
         pending = CONFLICT
+        scope_recoverable = False
     values = candidate.model_dump(
         exclude={
             "premises",
@@ -345,6 +377,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         candidate.perspective,
         identity,
         candidate.criterion_ids,
+        scope_recoverable=scope_recoverable,
     )
 
 
@@ -374,11 +407,62 @@ def apply_check(opinion, checked):
     return None
 
 
+def reconsider_local_scope(opinion, check, core, full_target):
+    """Release only the prior range-only hold with independent complete local evidence."""
+    audit = check.semantic
+    proof = audit.local_scope if audit else None
+    if (
+        not opinion.scope_recoverable
+        or opinion.finding.status != "pending"
+        or check.checked_extent != "local"
+        or not proof
+        or proof.boundary not in getattr(opinion.finding, proof.field)
+    ):
+        return
+    try:
+        witnesses = [citation(loc, core) for loc in proof.sources]
+    except ScopeError:
+        return
+    rows = merge_intervals(
+        row for row in full_target if row.ref in {loc.ref for loc in proof.sources}
+    )
+    if not rows or any(row.start != 0 for row in rows):
+        return
+
+    def covered(chapter, version, paragraph, start, end, candidates):
+        spans = sorted(
+            (item.start, item.end)
+            for item in candidates
+            if str(item.chapter_id) == str(chapter)
+            and item.version == version
+            and item.paragraph_id == paragraph
+        )
+        pos = start
+        for left, right in spans:
+            if left <= pos:
+                pos = max(pos, right)
+        return pos >= end
+
+    if any(
+        not covered(row.chapter_id, row.version, row.paragraph_id, row.start, row.end, witnesses)
+        for row in rows
+    ):
+        return
+    if any(
+        not covered(ev.chapter_id, ev.version, ev.paragraph_id, ev.start, ev.end, witnesses)
+        for ev in opinion.finding.evidence
+    ):
+        return
+    opinion.extent = "local"
+    opinion.finding.status = "verified"
+    opinion.finding.reason = ""
+
+
 def apply_semantic_review(opinion, audit, visible):
     """Bind independently extracted assertions to visible spans; no lexical classification."""
     finding = opinion.finding
     if audit is None:
-        return "客观前提与实际取舍尚未独立审定"
+        return "客观前提与实际取舍缺少有效独立审定"
     fields = {field.field: field for field in audit.fields}
     if (
         len(fields) != len(audit.fields)
@@ -451,7 +535,17 @@ def draft_instruction(session, route, cross=False):
 
 
 async def judge_batch(
-    session, lane, key, core, sources, observations, background, scope_gaps, *, cross=False
+    session,
+    lane,
+    key,
+    core,
+    sources,
+    observations,
+    background,
+    scope_gaps,
+    *,
+    cross=False,
+    full_target=(),
 ):
     route = lane.route
     prompt = draft_instruction(session, route, cross)
@@ -499,11 +593,16 @@ async def judge_batch(
             "ordinals": [f"{route}.{receipt['id']}.{i + 1}" for i in range(len(draft.candidates))],
         },
     )
-    await check_candidates(session, lane, key, core, sources, inputs, candidates)
+    await check_candidates(
+        session, lane, key, core, sources, inputs, candidates, full_target=full_target
+    )
 
 
-def retain_checked(lane, opinion, check, background, observations, visible, focused):
+def retain_checked(
+    lane, opinion, check, background, observations, visible, focused, core=(), full_target=()
+):
     """Every candidate must pass the same gates, including cut and corrected ones."""
+    reconsider_local_scope(opinion, check, core, full_target)
     reason = apply_check(opinion, check)
     if reason:
         fail_candidate(lane, opinion.finding.id, reason)
@@ -527,7 +626,9 @@ def retain_checked(lane, opinion, check, background, observations, visible, focu
     lane.opinions.append(opinion)
 
 
-async def check_candidates(session, lane, key, core, sources, inputs, candidates):
+async def check_candidates(
+    session, lane, key, core, sources, inputs, candidates, *, full_target=()
+):
     if not candidates:
         return
     route = lane.route
@@ -606,6 +707,8 @@ async def check_candidates(session, lane, key, core, sources, inputs, candidates
                 observations,
                 [*core, *sources],
                 session.request.mode == "focused",
+                core,
+                full_target,
             )
             if opinion.finding.checked_support:
                 # Preserve the draft's citations and fact indices, including on replay.
@@ -654,7 +757,9 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
             lane.gaps.append(limits[-1])
         observations["requested"] = [q.question for q in questions]
         observations["boundaries"] = dependency["boundaries"]
-        await judge_batch(session, lane, key, core, sources, observations, task, limits)
+        await judge_batch(
+            session, lane, key, core, sources, observations, task, limits, full_target=scope.target
+        )
     if len({row.chapter_id for row in scope.target}) > 1:
         missing = []
         for note, part in zip(reading.notes, reading.batches, strict=True):

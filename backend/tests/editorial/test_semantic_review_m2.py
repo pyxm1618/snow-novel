@@ -12,6 +12,7 @@ from test_worker import begin
         "contradiction",
         "unresolved",
         "wrong_anchor",
+        "invalid_anchor_format",
         "incomplete",
         "wrong_field",
         "advice",
@@ -67,6 +68,7 @@ async def test_independent_semantic_check_covers_omitted_premises(manuscript, pr
                 "contradiction": "contradicted",
                 "unresolved": "unresolved",
                 "wrong_anchor": "supported",
+                "invalid_anchor_format": "supported",
                 "supported": "supported",
             }[arm]
             field["claims"] = [
@@ -86,6 +88,8 @@ async def test_independent_semantic_check_covers_omitted_premises(manuscript, pr
                         if arm == "unresolved"
                         else [{"ref": "p999", "quote": first}]
                         if arm == "wrong_anchor"
+                        else [{"ref": "outside", "quote": first}]
+                        if arm == "invalid_anchor_format"
                         else [{"ref": "p1", "quote": first}]
                     ),
                 }
@@ -110,7 +114,7 @@ async def test_independent_semantic_check_covers_omitted_premises(manuscript, pr
         if check["id"] == commercial["id"]
     )
     assert check["premises"] == []
-    assert (check["semantic"] is None) == (arm == "missing")
+    assert (check["semantic"] is None) == (arm in {"missing", "invalid_anchor_format"})
     assert literary["status"] == "verified"
     if arm in {"supported", "aesthetic"}:
         assert commercial["status"] == "verified"
@@ -126,3 +130,58 @@ async def test_independent_semantic_check_covers_omitted_premises(manuscript, pr
         if arm == "contradiction":
             assert first in [e["quote"] for e in commercial["counter"]]
     assert any(c["route"] == "literary" and c["score"] is not None for c in report["assessments"])
+
+
+@pytest.mark.parametrize(
+    "arm", ["local", "whole", "no_proof", "wrong_boundary", "partial", "contradicted"]
+)
+async def test_independent_scope_proof_releases_only_bounded_hold(manuscript, provider, arm):
+    line = "车厢里灯光昏黄。她把笔尖压在票背，直到列车停稳才松手。"
+    current = await edit(manuscript, line)
+    original = provider.answer
+
+    def answer(name, payload, system):
+        reply = original(name, payload, system)
+        if name == "Draft":
+            for candidate in reply["candidates"]:
+                candidate.update(evidence=[{"ref": "p1", "quote": line}], premises=[])
+                if "商业网文编辑。" in system:
+                    candidate.update(
+                        judgment="全书从未松手"
+                        if arm == "whole"
+                        else "这次车厢描写始终留着笔尖的压力",
+                        effect="压力成为等候的动作线索",
+                        condition="就这次车厢描写而言",
+                        direction="保留笔尖的压力",
+                        extent="whole",
+                    )
+        if name == "Checks":
+            for item, check in zip(payload["candidates"], reply["checks"], strict=True):
+                check["premises"] = []
+                if not item["id"].startswith("commercial."):
+                    continue
+                # Independently supplied local scope verdict, NOT old inferred extent.
+                check["checked_extent"] = "local"
+                if arm != "no_proof":
+                    check["semantic"]["local_scope"] = {
+                        "field": "condition",
+                        "boundary": "不存在的范围" if arm == "wrong_boundary" else "这次车厢描写",
+                        "sources": [
+                            {"ref": "p1", "quote": "她把笔尖压在票背" if arm == "partial" else line}
+                        ],
+                    }
+                if arm == "contradicted":
+                    check["support"] = False
+        return reply
+
+    provider.answer = answer
+    report = await begin(current)
+    literary = next(f for f in report["findings"] if f["route"] == "literary")
+    commercial = next(f for f in report["findings"] if f["route"] == "commercial")
+    assert literary["status"] == "verified"
+    if arm == "local":
+        assert commercial["status"] == "verified"
+        assert any(a["score"] for a in report["assessments"] if a["route"] == "commercial")
+    else:
+        assert commercial["status"] == "pending"
+        assert all(a["score"] is None for a in report["assessments"] if a["route"] == "commercial")
