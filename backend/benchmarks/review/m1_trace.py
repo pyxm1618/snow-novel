@@ -7,6 +7,7 @@ Author-facing output and structured audit answers only, never hidden reasoning.
 import argparse
 import hashlib
 import json
+import re
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
@@ -33,6 +34,16 @@ CLAIM = (
 )
 GRADES = ("id", "route", "criterion_id", "dimension", "score", "reason", "finding_ids")
 FRONT = ("judgment", "quote", "effect", "condition", "priority_reason", "cost")
+KIND_LABELS = {
+    "值得留": "keep",
+    "再看看": "revisit",
+    "建议重看": "revisit",
+    "存疑": "question",
+    "文字校对": "proofread",
+    "设定冲突": "conflict",
+    "计划偏差": "plan",
+}
+FIELD_PREFIX = {"condition": "条件", "priority_reason": "优先", "cost": "取舍"}
 CHECK = (
     "id",
     "checked_extent",
@@ -137,21 +148,65 @@ def layout_differences(api_ids, dom_ids):
     return events
 
 
+def read_visible_field(card, field):
+    """Read the visible DOM text itself. CSS and normalized convenience fields are not evidence."""
+    if not card:
+        return None, "card_not_sampled", None
+    record = card.get("fields")
+    raw = record.get(field) if isinstance(record, dict) else None
+    if not isinstance(raw, dict):
+        if field in card.get("visible_fields", []):
+            return None, "raw_dom_missing", None
+        return None, "not_visible_or_not_sampled", None
+    text = raw.get("text")
+    if field not in card.get("visible_fields", []) or raw.get("fully_visible") is not True:
+        return None, "not_fully_visible", text
+    if not isinstance(text, str):
+        return None, "raw_dom_missing", None
+    if field == "kind":
+        # h3 is "<decision> · <dimension>\n<editor>". Match the decision, not an
+        # arbitrary substring elsewhere in the header or the article class.
+        label, divider, _ = text.partition("·")
+        if not divider or label.strip() not in KIND_LABELS:
+            return None, "unrecognized_label", text
+        return KIND_LABELS[label.strip()], None, text
+    if field == "quote":
+        # The visible label includes the chapter and version prefix. Never
+        # pull the expected quote from the API to 'correct' the DOM extraction.
+        parts = re.split(r" · 版\s+\d+　", text, maxsplit=1)
+        if len(parts) != 2:
+            return None, "unrecognized_citation_header", text
+        return parts[1], None, text
+    prefix = FIELD_PREFIX.get(field)
+    if prefix:
+        if not text.startswith(prefix):
+            return None, "unrecognized_field_header", text
+        return text[len(prefix) :].lstrip(), None, text
+    return text, None, text
+
+
 def compare_front(api, card):
-    visible = set(card["visible_fields"]) if card else set()
-    diffs, unknown, matched = [], [], []
+    diffs, gaps, matched, observed = [], [], [], {}
     for field in (*FRONT, "kind"):
         if field not in api:
             continue
-        if field not in visible:
-            unknown.append(field)
-        elif not isinstance(card.get(field), str):
-            raise ValueError("visible field has no DOM text")
-        elif api[field] != card[field]:
-            diffs.append({"field": field, "api": api[field], "browser": card[field]})
+        value, reason, raw = read_visible_field(card, field)
+        if reason is not None:
+            gaps.append({"field": field, "reason": reason, "raw": raw})
+            continue
+        observed[field] = {"value": value, "raw": raw}
+        if api[field] != value:
+            diffs.append({"field": field, "api": api[field], "browser": value})
         else:
             matched.append(field)
-    return {"matched_fields": matched, "differences": diffs, "not_visible_or_not_sampled": unknown}
+    return {
+        "matched_fields": matched,
+        "differences": diffs,
+        "not_visible_or_not_sampled": [x["field"] for x in gaps],
+        "measurement_gaps": gaps,
+        "observed_fields": observed,
+        "first_boundary_difference": "viewport" if diffs else None,
+    }
 
 
 def source_observation(loc, target, chapter):
@@ -333,8 +388,15 @@ def build(capture, view):
                 "id": ui["id"],
                 "visible_fields": ui["visible_fields"],
                 "fully_visible_text": {
-                    k: ui[k] for k in (*FRONT, "kind") if k in ui["visible_fields"] and k in ui
+                    k: read_visible_field(ui, k)[0]
+                    for k in (*FRONT, "kind")
+                    if read_visible_field(ui, k)[1] is None
                 },
+                "visible_header_raw": ui.get("fields", {}).get("kind")
+                if isinstance(ui.get("fields"), dict)
+                else None,
+                "css_kind_diagnostic_only": ui.get("css_kind"),
+                "legacy_kind_diagnostic_only": ui.get("kind"),
                 "dom_position": list(browser).index(target) + 1,
             }
         )
@@ -426,6 +488,83 @@ def captured_copies(capture, view, ledger):
     """
     reference = boundary(ledger)
     copies = []
+
+    def matching(field):
+        return next(
+            (
+                c
+                for c in view["cards"]
+                if any(
+                    row["candidate"]["id"] == c["id"]
+                    and field in row["api_vs_visible"]["matched_fields"]
+                    for row in ledger["candidates"]
+                )
+            ),
+            None,
+        )
+
+    # Alter the raw header but deliberately leave both CSS and normalized kind
+    # intact. This reproduces the blind spot reported by independent audit.
+    kind_card = matching("kind")
+    if kind_card is not None:
+        prior, _, header = read_visible_field(kind_card, "kind")
+        if prior in ("keep", "revisit"):
+            opposite_label = "建议重看" if prior == "keep" else "值得留"
+            opposite = KIND_LABELS[opposite_label]
+            reversed_kind = deepcopy(view)
+            card = next(c for c in reversed_kind["cards"] if c["id"] == kind_card["id"])
+            card["fields"]["kind"]["text"] = opposite_label + " ·" + header.split("·", 1)[1]
+            copies.append(
+                (
+                    "reverse_visible_kind",
+                    reversed_kind,
+                    "field",
+                    {"id": card["id"], "field": "kind", "api": prior, "browser": opposite},
+                )
+            )
+            unknown_kind = deepcopy(view)
+            card = next(c for c in unknown_kind["cards"] if c["id"] == kind_card["id"])
+            card["fields"]["kind"]["text"] = "审计未知标签 ·" + header.split("·", 1)[1]
+            copies.append(
+                (
+                    "unknown_visible_kind",
+                    unknown_kind,
+                    "gap",
+                    {
+                        "id": card["id"],
+                        "field": "kind",
+                        "reason": "unrecognized_label",
+                        "raw": card["fields"]["kind"]["text"],
+                    },
+                )
+            )
+    judgment_card = matching("judgment")
+    if judgment_card is not None:
+        prior, _, _ = read_visible_field(judgment_card, "judgment")
+        reverse_judgment = deepcopy(view)
+        card = next(c for c in reverse_judgment["cards"] if c["id"] == judgment_card["id"])
+        text = "审计副本：请反转该主判断"
+        card["fields"]["judgment"]["text"] = text
+        copies.append(
+            (
+                "reverse_visible_judgment",
+                reverse_judgment,
+                "field",
+                {"id": card["id"], "field": "judgment", "api": prior, "browser": text},
+            )
+        )
+        missing_judgment = deepcopy(view)
+        card = next(c for c in missing_judgment["cards"] if c["id"] == judgment_card["id"])
+        card["fields"]["judgment"].pop("text", None)
+        copies.append(
+            (
+                "missing_raw_judgment",
+                missing_judgment,
+                "gap",
+                {"id": card["id"], "field": "judgment", "reason": "raw_dom_missing", "raw": None},
+            )
+        )
+
     first = next(
         (
             c
@@ -442,7 +581,7 @@ def captured_copies(capture, view, ledger):
     if first is not None:
         quote_view = deepcopy(view)
         card = next(c for c in quote_view["cards"] if c["id"] == first["id"])
-        quote = card["quote"]
+        quote, _, _ = read_visible_field(card, "quote")
         card["quote"] = "【故障副本：浏览器引文替换】"
         # Change the corresponding DOM text too; only this one field was changed.
         field = card.get("fields", {}).get("quote")
@@ -501,25 +640,48 @@ def captured_copies(capture, view, ledger):
             ]
         }
 
+    def gaps(l):
+        return [
+            {"id": r["candidate"]["id"], **g}
+            for r in l["candidates"]
+            for g in r["api_vs_visible"]["measurement_gaps"]
+        ]
+
     for label, injected, kind, expected in copies:
         pair = build(capture, injected)
         observed = boundary(pair)
         added = {k: [x for x in observed[k] if x not in reference[k]] for k in observed}
+        new_gaps = [x for x in gaps(pair) if x not in gaps(ledger)]
         same_upstream = upstream(ledger) == upstream(pair)
-        exact = added[kind] == [expected] and not added["field" if kind == "layout" else "layout"]
+        if kind == "gap":
+            exact = new_gaps == [expected] and observed == reference
+        else:
+            exact = (
+                added[kind] == [expected] and not added["field" if kind == "layout" else "layout"]
+            )
         localized = same_upstream and exact
         records.append(
             {
                 "control": label,
                 "source": "unofficial_copy_of_captured_viewport",
                 "upstream_identical": same_upstream,
-                "first_difference": "viewport" if localized else None,
+                "first_difference": "viewport" if localized and kind != "gap" else None,
                 "expected": expected,
                 "observed_new_differences": added,
+                "observed_new_measurement_gaps": new_gaps,
                 "instrument_pass": localized,
             }
         )
-    requested = ["replace_visible_quote", "extra_dom_card", "missing_dom_card", "reordered_dom"]
+    requested = [
+        "replace_visible_quote",
+        "extra_dom_card",
+        "missing_dom_card",
+        "reordered_dom",
+        "reverse_visible_kind",
+        "reverse_visible_judgment",
+        "unknown_visible_kind",
+        "missing_raw_judgment",
+    ]
     return {
         "source": "unofficial_copies_not_product_observations",
         "run_id": ledger["run_id"],
@@ -546,6 +708,28 @@ def main(argv=None):
     checkout = Path(__file__).resolve().parents[3]
     if a.out.resolve().is_relative_to(checkout):
         p.error("private evidence directory must be outside the checkout")
+    missing = [
+        label
+        for label, path in (("capture", a.capture), ("viewport", a.viewport))
+        if not path.is_file()
+    ]
+    if missing:
+        summary = {
+            "run_id": None,
+            "observation_status": "partial",
+            "viewport_status": "unavailable",
+            "observed_api_dom_differences": None,
+            "missing_artifacts": missing,
+            "measurement_gap_count": len(missing),
+            "first_boundary_difference": None,
+            "limits": ["missing_original_artifacts"],
+            "controls": {"total": 0, "passed": 0, "failed": 0, "not_run": True},
+            "viewport_copy_controls": {"total": 0, "passed": 0, "not_observable": 8},
+        }
+        a.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        save(a.out / "summary.json", summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 2
     capture, view = (q.read_bytes() for q in (a.capture, a.viewport))
     capture_doc, view_doc = json.loads(capture), json.loads(view)
     ledger = build(capture_doc, view_doc)
@@ -568,12 +752,30 @@ def main(argv=None):
         limits.append("product_status:" + ledger["product_status"])
     if any(r["api_vs_visible"]["not_visible_or_not_sampled"] for r in ledger["candidates"]):
         limits.append("api_fields_not_fully_on_screen")
+    measurement_gap_count = sum(
+        len(r["api_vs_visible"]["measurement_gaps"]) for r in ledger["candidates"]
+    )
+    diff_count = sum(len(d) for d in boundary(ledger).values())
+    viewport_status = (
+        "mismatch_with_gaps"
+        if diff_count and measurement_gap_count
+        else "mismatch"
+        if diff_count
+        else "partial"
+        if measurement_gap_count
+        else "matched"
+    )
     summary = {
         "run_id": ledger["run_id"],
         "observation_status": "partial" if limits else "complete",
         "limits": limits,
         "controls": {"total": len(rows), "passed": passed, "failed": len(rows) - passed},
-        "observed_api_dom_differences": sum(len(d) for d in boundary(ledger).values()),
+        "observed_api_dom_differences": diff_count
+        if diff_count or not measurement_gap_count
+        else None,
+        "measurement_gap_count": measurement_gap_count,
+        "viewport_status": viewport_status,
+        "first_boundary_difference": "viewport" if diff_count else None,
         "viewport_copy_controls": {
             "total": len(bound["controls"]),
             "passed": sum(r["instrument_pass"] for r in bound["controls"]),

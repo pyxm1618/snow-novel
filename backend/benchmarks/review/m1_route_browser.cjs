@@ -58,10 +58,14 @@ async function run(){
   const renderedResponse=page.waitForResponse(async x=>x.request().method()==="GET" && x.url()===result &&
     x.ok() && ["complete","partial"].includes((await x.json()).status));
   const primary=panel.locator(".report > .critique");
-  await expect(primary.first()).toBeVisible({timeout:30000});
+  // Await the terminal report received by the actual UI before inspecting the viewport.
+  // A changed/missing card is a product observation, not a timeout looking for
+  // the expected judgment. A missing report itself is not a usable measurement.
+  const uiReport=await (await renderedResponse).json();
+  await expect(panel.locator(".report")).toBeVisible({timeout:30000});
+  await expect(panel.getByRole("button",{name:"取消尚未发出的调用"})).toHaveCount(0);
   await page.evaluate(async()=>{await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));});
   const report=await identity(result), trace=await identity(result+"/trace");
-  const uiReport=await (await renderedResponse).json();
   assert.deepEqual(uiReport,report);
   assert.equal(report.run_id,init.run_id);assert.equal(report.report_revision,1);
   save(dest,"api-first.json",{chapter,report,trace});
@@ -84,25 +88,54 @@ async function run(){
         priority_reason:line("优先"),cost:line("取舍"),quote:c.querySelector(".citation small")};
       const fields=Object.fromEntries(Object.entries(elems).map(([k,v])=>[k,geometry(v)]));
       const get=k=>fields[k]?.text??"";
-      const qt= get("quote"); const split=qt.lastIndexOf("　");
+      const qt= get("quote"); const split=qt.indexOf("　");
+      // The display direction is a human-visible heading, not a CSS category.
+      // An unrecognized label is evidence of unavailable semantics, never
+      // inferred from style or the API.
+      const kindLabel=(get("kind").split("·",1)[0] || "").trim() || null;
+      const kinds={"值得留":"keep","再看看":"revisit","建议重看":"revisit",
+        "存疑":"question","文字校对":"proofread","设定冲突":"conflict","计划偏差":"plan"};
+      const visibleKind=fields.kind?.fully_visible===true;
+      const direction=visibleKind && kindLabel && Object.hasOwn(kinds,kindLabel) ? kinds[kindLabel] : null;
+      const cssKind=c.classList.contains("keep")===c.classList.contains("revisit") ? null :
+        c.classList.contains("keep") ? "keep":"revisit";
       return {id:c.getAttribute("data-finding"),card:geometry(c),judgment:get("judgment"),effect:get("effect"),
         condition:get("condition").replace(/^条件\s*/,""),priority_reason:get("priority_reason").replace(/^优先\s*/,""),
-        cost:get("cost").replace(/^取舍\s*/,""),quote:split<0?null:qt.slice(split+1),kind:c.classList.contains("keep")?"keep":"revisit",
+        cost:get("cost").replace(/^取舍\s*/,""),quote:split<0?null:qt.slice(split+1),kind:direction,
+        kind_label:kindLabel,css_kind:cssKind,kind_label_status:!visibleKind?"not_visible":direction?"known":"unknown",
         visible_fields:Object.keys(fields).filter(k=>fields[k]?.fully_visible),fields};
     });
     return {mode:"browser",width:innerWidth,height:innerHeight,scroll_y:scrollY,panel_scroll:panel.scrollTop,
       dpr:devicePixelRatio,cards};
   });
-  save(dest,"viewport.json",{...view,run_id:report.run_id,report_revision:report.report_revision,ui_received_same_first_report:true,browser:browser.version()});
+  const controlPath=path.join(tmp,"browser-control.json");
+  const control=fs.existsSync(controlPath)?JSON.parse(fs.readFileSync(controlPath,"utf8")):null;
+  save(dest,"viewport.json",{...view,browser_fault:control?.fault??null,run_id:report.run_id,report_revision:report.report_revision,ui_received_same_first_report:true,browser:browser.version()});
   await page.screenshot({path:path.join(dest,"first-screen.png"),fullPage:false});
   const beforeJump=await identity(result), beforeTrace=await identity(result+"/trace");
   assert.deepEqual(beforeJump, report); assert.deepEqual(beforeTrace, trace);
-  const head=primary.first(), selected=await head.getAttribute("data-finding");
-  const finding=report.findings.find(f=>f.id===selected); const locator=finding.checked_support || finding.evidence[0];
+  // Try a correlated card, irrespective of visible wording or order. If the
+  // browser omitted every usable card, preserve the sample and explicitly mark
+  // the later interaction unobserved rather than fabricating it.
+  let head, selected, finding, locator;
+  for (const candidate of await primary.all()) {
+    const id=await candidate.getAttribute("data-finding");
+    const f=report.findings.find(x=>x.id===id);
+    if(!f || !f.evidence.length || !(await candidate.getByRole("button",{name:"看原文 ↗"}).isVisible()))continue;
+    head=candidate;selected=id;finding=f;locator=f.checked_support || f.evidence[0];break;
+  }
+  if(!head){
+    save(dest,"interaction.json",{status:"unavailable",first_run:report.run_id,source_run_revision:1,
+      save_http:saveResp.status(),saved_version:chapter.version,original_reads_equal:true,
+      reason:"No correlated primary card with a visible source control",jobs:await identity(book+"/jobs")});
+    return;
+  }
   await head.getByRole("button",{name:"看原文 ↗"}).click();
-  await expect(page.locator(".source mark")).toHaveText(locator.quote);
-  await expect(page.locator(".source header")).toContainText("版本 "+locator.version);
+  await expect(page.locator(".source mark")).toBeVisible();
   const marked=await page.locator(".source mark").innerText();
+  const sourceTitle=await page.locator(".source header").innerText();
+  const markedMatchesQuote=marked===locator.quote && sourceTitle.includes("版本 "+locator.version);
+
   await page.locator(".source header button").click();await head.waitFor();
   await head.locator("details.discuss > summary").click();const form=head.locator("details.discuss form");
   await form.locator("textarea[name=message]").fill("我不喜欢这条意见，请撤回。");
@@ -117,7 +150,7 @@ async function run(){
   assert.equal(finish.verdict.target_id,selected);
   const history=await identity(result+"/history");assert.equal(history.length,2);
   assert.deepEqual(history[0].front,report.front);assert.deepEqual(history[0].assessments,report.assessments);
-  save(dest,"interaction.json",{first_run:report.run_id,source_run_revision:1,save_http:saveResp.status(),saved_version:chapter.version,
+  save(dest,"interaction.json",{status:"complete",marked_matches_quote:markedMatchesQuote,source_header:sourceTitle,first_run:report.run_id,source_run_revision:1,save_http:saveResp.status(),saved_version:chapter.version,
     original_reads_equal:true,clicked_id:selected,source:{...locator,marked},challenge_run:child.run_id,
     feedback_http:fb.status(),challenge_final_status:finish.status,verdict:finish.verdict,history_count:history.length,
     original_front_and_scores_intact:true,jobs:await identity(book+"/jobs")});

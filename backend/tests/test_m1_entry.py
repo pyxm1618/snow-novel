@@ -45,7 +45,7 @@ def test_unmeasured_and_blocked_are_not_tool_passes():
     ledger = gate.new_ledger()
     gate.finish(ledger)
     assert ledger["admission"] == "not_ready"
-    assert ledger["execution_counts"]["not_tested"] == 5
+    assert ledger["execution_counts"]["not_tested"] == 10
     assert ledger["formal_quality"]["status"] == "blocked"
     assert ledger["independent_review"]["status"] == "not_tested"
     assert sum(ledger["execution_counts"].values()) == len(ledger["execution"])
@@ -161,3 +161,278 @@ def test_tool_completion_is_not_independent_or_formal_admission():
     ledger["execution"]["trace"]["status"] = "partial"
     gate.finish(ledger)
     assert ledger["admission"] == "not_ready"
+
+
+def test_all_four_arms_trace_even_when_later_interaction_unavailable(tmp_path, monkeypatch):
+    gate = module()
+    ledger = gate.new_ledger()
+    calls = []
+
+    def fake_execute(name, command, cwd, env, validate, path, journal, *args):
+        calls.append((name, command, args))
+        journal["execution"][name]["status"] = "complete"
+        if name.startswith("route"):
+            journal["observations"][name] = {
+                "run_id": name,
+                "chapter_hash": "same-edition",
+                "interaction": {"status": "unavailable" if name == "route" else "complete"},
+            }
+            if name == "route":
+                journal["execution"][name]["status"] = "partial"
+
+    monkeypatch.setitem(gate.run_author_arms.__globals__, "execute", fake_execute)
+    gate.run_author_arms(tmp_path, tmp_path, {}, ledger)
+    assert [x[0] for x in calls] == [n for arm in gate.ROUTE_ARMS for n in arm[:2]]
+    assert calls[2][1][-1] == "--omit-inspections"
+    assert calls[4][1][-2:] == ["--browser-fault", "reverse-kind"]
+    assert calls[6][1][-2:] == ["--browser-fault", "reverse-judgment"]
+    assert calls[1][2] == (tmp_path / "route", None)
+    assert calls[5][2] == (tmp_path / "route-kind", "reverse-kind")
+    assert calls[7][2] == (tmp_path / "route-judgment", "reverse-judgment")
+
+
+def test_reused_first_run_or_unbound_capture_cannot_enter_trace(tmp_path, monkeypatch):
+    gate = module()
+    ledger = gate.new_ledger()
+    called = []
+
+    def fake_execute(name, command, cwd, env, validate, path, journal, *args):
+        called.append(name)
+        if name == "route-judgment":
+            journal["execution"][name]["status"] = "failed"
+            return
+        journal["execution"][name]["status"] = "complete"
+        if name.startswith("route"):
+            journal["observations"][name] = {
+                "run_id": "same" if name in ("route", "route-kind") else "different",
+                "chapter_hash": "same-edition",
+            }
+
+    monkeypatch.setitem(gate.run_author_arms.__globals__, "execute", fake_execute)
+    gate.run_author_arms(tmp_path, tmp_path, {}, ledger)
+    assert "trace" in called and "trace-partial" in called
+    assert "trace-kind" not in called and "trace-judgment" not in called
+    assert ledger["execution"]["trace-kind"]["status"] == "blocked"
+    assert ledger["execution"]["trace-judgment"]["status"] == "blocked"
+
+
+def make_route_fixture(gate, out, fault=None):
+    """Minimal unit data, never proof of an actual product/browser observation."""
+    out.mkdir()
+    ident = "literary-example"
+    report = {
+        "run_id": "run",
+        "report_revision": 1,
+        "status": "complete",
+        "first_screen": [ident],
+        "findings": [{"id": ident, "kind": "keep", "route": "literary"}],
+        "front": [{"id": ident, "judgment": "保留抽回半寸的动作"}],
+        "gaps": [],
+    }
+    source = {
+        "report": report,
+        "trace": {"test": True},
+        "chapter": {"version": 2, "paragraphs": [{"text": "门"}]},
+    }
+    cap = {**source, "wire": [{"test": True}]}
+    heading = ("建议重看" if fault == "reverse-kind" else "值得留") + " · 题材"
+    judgment = (
+        "删除抽回半寸的动作" if fault == "reverse-judgment" else report["front"][0]["judgment"]
+    )
+    fields = {
+        k: {"text": v, "fully_visible": True}
+        for k, v in (("kind", heading), ("judgment", judgment))
+    }
+    screen = {
+        "run_id": "run",
+        "report_revision": 1,
+        "ui_received_same_first_report": True,
+        "mode": "browser",
+        "width": 800,
+        "height": 600,
+        "scroll_y": 0,
+        "panel_scroll": 0,
+        "browser_fault": fault,
+        "cards": [
+            {"id": ident, "fields": fields, "visible_fields": list(fields), "css_kind": "keep"}
+        ],
+    }
+    diffs = []
+    if fault:
+        key = fault.removeprefix("reverse-")
+        diffs.append(
+            {
+                "id": ident,
+                "field": key,
+                "status": "mismatch",
+                "expected": "keep" if key == "kind" else report["front"][0]["judgment"],
+                "observed": "revisit" if key == "kind" else judgment,
+            }
+        )
+        orig = gate.sha(gate.ROOT / "web/src/Report.tsx")
+        gate.save(
+            out / "browser-control.json",
+            {
+                "fault": fault,
+                "scope": "temporary frontend copy only",
+                "original_report_tsx_sha256": orig,
+                "temporary_report_tsx_sha256": "1" * 64,
+            },
+        )
+    summary = {
+        "B": {"report_id": "run", "status": "complete", "receipt_count": 1},
+        "C": {"status": "not_applicable", "reason": "single chapter"},
+        "D": {
+            "browser_fault": fault,
+            "new_model_calls": 0,
+            "observations": diffs,
+            "interaction_status": "unavailable",
+        },
+        "paid_model_calls": 0,
+        "chapter_hash": "same",
+    }
+    for name, content in (
+        ("capture", cap),
+        ("api-first", source),
+        ("viewport", screen),
+        ("route-summary", summary),
+        ("wire", cap["wire"]),
+        ("direct", {"edition_sha256": "same", "test": True}),
+        (
+            "anonymous-single",
+            {"status": "offline_single_report_no_panel", "text": "sample", "human_reviews": 0},
+        ),
+        (
+            "interaction",
+            {
+                "status": "unavailable",
+                "first_run": "run",
+                "source_run_revision": 1,
+                "save_http": 200,
+                "saved_version": 2,
+                "original_reads_equal": True,
+                "reason": "no correlated source button",
+            },
+        ),
+    ):
+        gate.save(out / (name + ".json"), content)
+    # Header is sufficient for the gate's lightweight artifact existence check.
+    (out / "first-screen.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"test" * 20)
+    return cap, screen, summary
+
+
+def test_observed_ui_difference_and_unavailable_action_do_not_discard_capture(tmp_path):
+    gate = module()
+    out = tmp_path / "route"
+    _, screen, _ = make_route_fixture(gate, out, "reverse-judgment")
+    result = gate.route_data(out, "complete", "reverse-judgment")
+    assert result["viewport_anomalies"][0]["field"] == "judgment"
+    assert result["interaction"]["status"] == "unavailable"
+    with pytest.raises(ValueError, match="arm identity"):
+        gate.route_data(out, "complete", "reverse-kind")
+    screen["report_revision"] = 2
+    gate.save(out / "viewport.json", screen)
+    with pytest.raises(ValueError, match="revision"):
+        gate.route_data(out, "complete", "reverse-judgment")
+
+
+def make_trace_fixture(gate, route, trace, cap, screen, summary):
+    trace.mkdir()
+    inputs = {n: gate.sha(route / (n + ".json")) for n in ("capture", "viewport")}
+    diffs = [
+        {"field": d["field"], "api": d["expected"], "browser": d["observed"]}
+        for d in summary["D"]["observations"]
+    ]
+    n = len(diffs)
+    boundary = "viewport" if n else None
+    ledger = {
+        "run_id": "run",
+        "report_revision": 1,
+        "source": "offline_product_and_browser_observations",
+        "input_sha256": inputs,
+        "routes": {k: {} for k in ("literary", "commercial", "free")},
+        "read_effect_links": [],
+        "candidates": [
+            {
+                "published_finding": cap["report"]["findings"][0],
+                "api_vs_visible": {
+                    "differences": diffs,
+                    "first_boundary_difference": boundary,
+                    "measurement_gaps": [],
+                },
+            }
+        ],
+        "browser": {
+            "sampled_dom_ids": cap["report"]["first_screen"],
+            "api_first_ids": cap["report"]["first_screen"],
+            "layout_differences": [],
+        },
+    }
+    copied = []
+    for name in gate.COPY_CONTROLS:
+        gap = name in gate.GAP_CONTROLS
+        copied.append(
+            {
+                "control": name,
+                "instrument_pass": True,
+                "upstream_identical": True,
+                "first_difference": None if gap else "viewport",
+                "observed_new_differences": {} if gap else {"field": ["test"]},
+                "observed_new_measurement_gaps": ["test"] if gap else [],
+            }
+        )
+    summary_out = {
+        "run_id": "run",
+        "controls": {"total": 7, "passed": 7, "failed": 0},
+        "viewport_copy_controls": {"total": 8, "passed": 8, "not_observable": 0},
+        "observed_api_dom_differences": n,
+        "viewport_status": "mismatch" if n else "matched",
+        "measurement_gap_count": 0,
+        "first_boundary_difference": boundary,
+        "observation_status": "partial",
+    }
+    gate.save(trace / "ledger.json", ledger)
+    gate.save(trace / "summary.json", summary_out)
+    gate.save(
+        trace / "controls.json",
+        {
+            "cases": [
+                {"instrument_pass": True, "observed": {"status": status}}
+                for status in ["preserved"] * 2 + ["diverged"] * 4 + ["partial"]
+            ]
+        },
+    )
+    gate.save(
+        trace / "viewport-copy-controls.json",
+        {
+            "run_id": "run",
+            "input_sha256": inputs,
+            "controls": copied,
+            "not_applicable_missing_visible_or_ordered_control": [],
+        },
+    )
+    return ledger
+
+
+@pytest.mark.parametrize(
+    ("fault", "field"), [("reverse-kind", "kind"), ("reverse-judgment", "judgment")]
+)
+def test_fault_gate_requires_bound_actual_visible_heading_not_flags(tmp_path, fault, field):
+    gate = module()
+    route, trace = tmp_path / "route", tmp_path / "trace"
+    cap, screen, summary = make_route_fixture(gate, route, fault)
+    ledger = make_trace_fixture(gate, route, trace, cap, screen, summary)
+    result = gate.trace_data(trace, route, fault)
+    assert result["fault_proof"]["field"] == field
+    assert result["fault_proof"]["first_difference"] == "viewport"
+    # Preserve claimed mismatch, control optimism and identity, but remove the
+    # real heading's evidence. Its measured source is mandatory.
+    screen["cards"][0]["fields"][field]["fully_visible"] = False
+    gate.save(route / "viewport.json", screen)
+    ledger["input_sha256"]["viewport"] = gate.sha(route / "viewport.json")
+    gate.save(trace / "ledger.json", ledger)
+    copies = gate.read(trace, "viewport-copy-controls.json")
+    copies["input_sha256"] = ledger["input_sha256"]
+    gate.save(trace / "viewport-copy-controls.json", copies)
+    with pytest.raises(ValueError, match="not fully observed"):
+        gate.trace_data(trace, route, fault)

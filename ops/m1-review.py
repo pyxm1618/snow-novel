@@ -227,7 +227,35 @@ def history_data(out):
     }
 
 
-def route_data(out, expected_status="complete"):
+ROUTE_ARMS = (
+    ("route", "trace", "complete", None),
+    ("route-partial", "trace-partial", "partial", None),
+    ("route-kind", "trace-kind", "complete", "reverse-kind"),
+    ("route-judgment", "trace-judgment", "complete", "reverse-judgment"),
+)
+SEMANTIC_FIELDS = {
+    "kind",
+    "judgment",
+    "quote",
+    "effect",
+    "condition",
+    "priority_reason",
+    "cost",
+}
+COPY_CONTROLS = {
+    "replace_visible_quote",
+    "extra_dom_card",
+    "missing_dom_card",
+    "reordered_dom",
+    "reverse_visible_kind",
+    "reverse_visible_judgment",
+    "unknown_visible_kind",
+    "missing_raw_judgment",
+}
+GAP_CONTROLS = {"unknown_visible_kind", "missing_raw_judgment"}
+
+
+def route_data(out, expected_status="complete", fault=None):
     cap, screen, s = (
         read(out, n) for n in ("capture.json", "viewport.json", "route-summary.json")
     )
@@ -245,16 +273,19 @@ def route_data(out, expected_status="complete"):
     check(
         run
         and s["B"]["report_id"] == run == screen["run_id"]
-        and cap["report"]["report_revision"] == screen["report_revision"] == 1,
+        and cap["report"]["report_revision"] == screen["report_revision"] == 1
+        and screen["ui_received_same_first_report"] is True,
         "author report/viewport run or first revision mismatch",
     )
     check(
         source["report"] == cap["report"]
+        and source["chapter"] == cap["chapter"]
         and source["trace"] == cap["trace"]
         and bool(cap["wire"])
         and raw
         and direct
-        and cap["chapter"]["paragraphs"],
+        and cap["chapter"]["paragraphs"]
+        and direct["edition_sha256"] == s["chapter_hash"],
         "missing original artifacts for direct/product/first report",
     )
     check(
@@ -265,20 +296,71 @@ def route_data(out, expected_status="complete"):
         and isinstance(screen["cards"], list),
         "not an observed default viewport",
     )
+    ids = [c["id"] for c in screen["cards"]]
+    check(
+        all(isinstance(i, str) and i for i in ids) and len(set(ids)) == len(ids),
+        "ambiguous viewport card identities",
+    )
+    check(
+        screen["browser_fault"] == s["D"]["browser_fault"] == fault,
+        "browser arm identity mismatch",
+    )
+    if fault is not None:
+        control = read(out, "browser-control.json")
+        check(
+            control["fault"] == fault
+            and control["scope"] == "temporary frontend copy only"
+            and control["original_report_tsx_sha256"]
+            == sha(artifact(ROOT, "web/src/Report.tsx"))
+            and control["temporary_report_tsx_sha256"]
+            != control["original_report_tsx_sha256"]
+            and len(control["temporary_report_tsx_sha256"]) == 64,
+            "missing separate browser-only fault provenance",
+        )
+    else:
+        check(
+            not os.path.lexists(out / "browser-control.json"),
+            "a fault copy cannot be admitted as a normal sample",
+        )
     check(
         case["first_run"] == run
         and case["source_run_revision"] == 1
-        and case["save_http"] == case["feedback_http"] == 200
-        and case["source"]["marked"]
-        and case["original_front_and_scores_intact"] is True
-        and case["history_count"] == 2
-        and case["challenge_run"] != run
-        and case["challenge_final_status"] in ("complete", "partial")
+        and case["save_http"] == 200
         and case["original_reads_equal"] is True
-        and case["clicked_id"]
-        and case["verdict"]["target_id"] == case["clicked_id"],
-        "missing linked interaction",
+        and case["saved_version"] == cap["chapter"]["version"],
+        "original editor/save identity not bound to interaction",
     )
+    interaction_status = case["status"]
+    check(
+        s["D"]["interaction_status"] == interaction_status,
+        "interaction status divergence",
+    )
+    if interaction_status == "complete":
+        check(
+            case["feedback_http"] == 200
+            and isinstance(case["source"]["marked"], str)
+            and isinstance(case["marked_matches_quote"], bool)
+            and case["original_front_and_scores_intact"] is True
+            and case["history_count"] == 2
+            and case["challenge_run"] != run
+            and case["challenge_final_status"] in ("complete", "partial")
+            and case["clicked_id"]
+            and case["verdict"]["target_id"] == case["clicked_id"],
+            "missing linked interaction",
+        )
+        interaction = {
+            "status": "complete",
+            "challenge_status": case["challenge_final_status"],
+            "marked_matches_quote": case["marked_matches_quote"],
+        }
+    else:
+        check(
+            interaction_status == "unavailable"
+            and isinstance(case["reason"], str)
+            and bool(case["reason"].strip()),
+            "unknown interaction result",
+        )
+        interaction = {"status": "unavailable", "reason": case["reason"]}
     check(
         s["B"]["receipt_count"] > 0
         and s["B"]["status"] == cap["report"]["status"] == expected_status
@@ -292,7 +374,7 @@ def route_data(out, expected_status="complete"):
     check(
         isinstance(gaps, list)
         and len(gaps) == (7 if expected_status == "partial" else 0),
-        "partial arm did not retain its seven observed gaps",
+        "product report gap count does not match the arm",
     )
     if expected_status == "complete":
         sample = read(out, "anonymous-single.json")
@@ -307,15 +389,32 @@ def route_data(out, expected_status="complete"):
             not os.path.lexists(out / "anonymous-single.json"),
             "partial capture cannot yield an admitted anonymous sample",
         )
+    observations = s["D"]["observations"]
+    check(
+        isinstance(observations, list)
+        and all(
+            row["status"] in ("mismatch", "not_visible", "unavailable")
+            and isinstance(row["field"], str)
+            and {"id", "field", "expected", "observed", "status"} <= row.keys()
+            for row in observations
+        ),
+        "unclassified route observation",
+    )
+    # A product mismatch is not a sampler failure; pass already-bound captures on
+    # unchanged for trace. Even an unavailable later author action must not discard
+    # the original report and first viewport.
     return {
         "run_id": run,
         "product_status": expected_status,
         "receipt_count": s["B"]["receipt_count"],
         "gap_count": len(gaps),
-        "challenge_status": case["challenge_final_status"],
+        "challenge_status": interaction.get("challenge_status"),
+        "interaction": interaction,
         "chapter_hash": s["chapter_hash"],
         "first_revision": 1,
         "first_viewport": "browser",
+        "browser_fault": fault,
+        "viewport_anomalies": observations,
         "A": "offline_direct_fixture",
         "B": "offline_product_protocol",
         "C": {"status": "not_applicable", "reason": s["C"]["reason"]},
@@ -325,16 +424,20 @@ def route_data(out, expected_status="complete"):
     }
 
 
-def trace_data(out, route):
+def trace_data(out, route, fault=None):
     s, ledger, controls = (
         read(out, n) for n in ("summary.json", "ledger.json", "controls.json")
     )
     report = read(route, "capture.json")["report"]
+    screen = read(route, "viewport.json")
+    route_summary = read(route, "route-summary.json")
     check(
-        s["run_id"] == ledger["run_id"] == report["run_id"]
+        s["run_id"] == ledger["run_id"] == report["run_id"] == screen["run_id"]
         and ledger["report_revision"] == report["report_revision"] == 1
-        and ledger["source"] == "offline_product_and_browser_observations",
-        "trace did not bind the route's original report",
+        and ledger["source"] == "offline_product_and_browser_observations"
+        and screen["ui_received_same_first_report"] is True
+        and screen["browser_fault"] == route_summary["D"]["browser_fault"] == fault,
+        "trace did not bind the route's original report / controlled arm",
     )
     inputs = ledger["input_sha256"]
     for n in ("capture", "viewport"):
@@ -342,7 +445,7 @@ def trace_data(out, route):
             inputs[n] == sha(artifact(route, n + ".json")), "trace input changed: " + n
         )
     check(
-        ledger["routes"]
+        set(ledger["routes"]) == {"literary", "commercial", "free"}
         and ledger["candidates"]
         and isinstance(ledger["read_effect_links"], list),
         "missing route observations",
@@ -366,27 +469,146 @@ def trace_data(out, route):
     check(
         copies["run_id"] == report["run_id"]
         and copies["input_sha256"] == inputs
-        and len(names) == 4
-        and set(names)
-        == {
-            "replace_visible_quote",
-            "extra_dom_card",
-            "missing_dom_card",
-            "reordered_dom",
-        },
+        and len(names) == len(COPY_CONTROLS)
+        and set(names) == COPY_CONTROLS,
         "viewport-copy controls not accounted for",
     )
     check(
         all(
             row["instrument_pass"] is True
             and row["upstream_identical"] is True
-            and row["first_difference"] == "viewport"
+            and (
+                row["first_difference"] is None
+                and row["observed_new_measurement_gaps"]
+                and not any(row["observed_new_differences"].values())
+                if row["control"] in GAP_CONTROLS
+                else row["first_difference"] == "viewport"
+                and any(row["observed_new_differences"].values())
+            )
             for row in rows
         )
         and s["viewport_copy_controls"]
         == {"total": len(rows), "passed": len(rows), "not_observable": len(unobserved)},
         "captured viewport controls did not reproduce, or totals conflict",
     )
+    # Verify the trace's summaries against its per-field and layout observations.
+    # CSS is diagnostic only. A missing raw field has no measured mismatch.
+    cards = {c["id"]: c for c in screen["cards"]}
+    findings = {f["id"]: f for f in report["findings"]}
+    front = {f["id"]: f for f in report["front"]}
+    field_diffs, gaps = [], []
+    for row in ledger["candidates"]:
+        cmp = row["api_vs_visible"]
+        item = row["published_finding"]
+        ident = item and item["id"]
+        check(
+            cmp["first_boundary_difference"]
+            == ("viewport" if cmp["differences"] else None),
+            "trace called a gap a difference or lost a measured difference",
+        )
+        for d in cmp["differences"]:
+            check(
+                ident in cards
+                and ident in front
+                and d["field"] in SEMANTIC_FIELDS
+                and d["api"] != d["browser"],
+                "unbound viewport field difference",
+            )
+            field_diffs.append(
+                {
+                    "id": ident,
+                    "field": d["field"],
+                    "expected": d["api"],
+                    "observed": d["browser"],
+                }
+            )
+        gaps.extend(cmp["measurement_gaps"])
+    layout = ledger["browser"]["layout_differences"]
+    dom_ids = [c["id"] for c in screen["cards"]]
+    api_ids = report["first_screen"]
+    check(
+        ledger["browser"]["sampled_dom_ids"] == dom_ids
+        and ledger["browser"]["api_first_ids"] == api_ids,
+        "trace layout is not bound to the raw sample",
+    )
+    expected_layout_count = len(set(dom_ids) - set(api_ids)) + len(
+        set(api_ids) - set(dom_ids)
+    )
+    expected_layout_count += int(
+        [i for i in dom_ids if i in api_ids] != [i for i in api_ids if i in dom_ids]
+    )
+    check(
+        len(layout) == expected_layout_count,
+        "trace layout difference count is incorrect",
+    )
+    diff_count = len(field_diffs) + len(layout)
+    expected_status = (
+        "mismatch_with_gaps"
+        if diff_count and gaps
+        else "mismatch"
+        if diff_count
+        else "partial"
+        if gaps
+        else "matched"
+    )
+    check(
+        s["observed_api_dom_differences"]
+        == (diff_count if diff_count or not gaps else None)
+        and s["measurement_gap_count"] == len(gaps)
+        and s["viewport_status"] == expected_status
+        and s["first_boundary_difference"] == ("viewport" if diff_count else None),
+        "trace viewport summary does not match observed differences / gaps",
+    )
+    route_diffs = [
+        {k: d[k] for k in ("id", "field", "expected", "observed")}
+        for d in route_summary["D"]["observations"]
+        if d["status"] == "mismatch" and d["field"] in SEMANTIC_FIELDS
+    ]
+    check(
+        sorted(route_diffs, key=lambda r: (r["id"], r["field"]))
+        == sorted(field_diffs, key=lambda r: (r["id"], r["field"])),
+        "route and trace disagree on visible semantic fields",
+    )
+    fault_proof = None
+    if fault is not None:
+        expected = "kind" if fault == "reverse-kind" else "judgment"
+        # Require the *actual* rendered heading, API identity and trace to bind to
+        # the literary keep card. A synthetic copy-control pass is not sufficient.
+        matches = [
+            r
+            for r in field_diffs
+            if r["field"] == expected and findings[r["id"]]["route"] == "literary"
+        ]
+        check(
+            len(matches) == 1, f"real {fault} arm not localized to viewport/{expected}"
+        )
+        proof = matches[0]
+        card = cards[proof["id"]]
+        raw = card["fields"][expected]
+        check(
+            raw["fully_visible"] is True and expected in card["visible_fields"],
+            "fault heading was not fully observed",
+        )
+        if expected == "kind":
+            label, sep, _ = raw["text"].partition("·")
+            check(
+                sep
+                and label.strip() in ("建议重看", "再看看")
+                and proof["expected"] == findings[proof["id"]]["kind"] == "keep"
+                and proof["observed"] == "revisit",
+                "real h3 reversal not established by raw visible heading",
+            )
+        else:
+            check(
+                raw["text"] == proof["observed"] == "删除抽回半寸的动作"
+                and proof["expected"] == front[proof["id"]]["judgment"],
+                "real h4 reversal not established by raw visible heading",
+            )
+        fault_proof = {
+            **proof,
+            "first_difference": "viewport",
+            "raw_heading": raw["text"],
+        }
     obs = s["observation_status"]
     check(obs in ("complete", "partial"), "unclassified observation coverage")
     return {
@@ -395,17 +617,29 @@ def trace_data(out, route):
         "instrument_controls": s["controls"],
         "captured_viewport_controls": s["viewport_copy_controls"],
         "control_observations": counts,
+        "viewport_status": s["viewport_status"],
+        "first_boundary_difference": s["first_boundary_difference"],
+        "observed_api_dom_differences": s["observed_api_dom_differences"],
+        "measurement_gap_count": s["measurement_gap_count"],
+        "fault_proof": fault_proof,
+        "field_differences": field_diffs,
+        "layout_differences": layout,
+        "unobserved_copy_controls": unobserved,
         "mapping_limits": "See trace/ledger.json; textual anchors alone do not prove intent.",
     }
 
 
 def new_ledger():
     return {
-        "schema": "snow-m1-offline-v1",
+        "schema": "snow-m1-offline-v2",
         "admission": "not_ready",
         "execution": {
             s: {"status": "not_tested"}
-            for s in ("preflight", "history", "route", "route-partial", "trace")
+            for s in (
+                "preflight",
+                "history",
+                *(name for arm in ROUTE_ARMS for name in arm[:2]),
+            )
         },
         "observations": {},
         "formal_quality": {
@@ -452,6 +686,14 @@ def execute(name, command, cwd, env, validate, path, ledger, *args):
         )
         ledger["observations"][name] = validate(path, *args)
         entry["status"] = "complete"
+        if (
+            name in ("route", "route-partial")
+            and ledger["observations"][name]["interaction"]["status"] == "unavailable"
+        ):
+            entry.update(
+                status="partial",
+                reason="later author action was unavailable; first capture retained",
+            )
     except (
         ValueError,
         KeyError,
@@ -462,6 +704,73 @@ def execute(name, command, cwd, env, validate, path, ledger, *args):
         entry["reason"] = str(exc)
     entry["finished_utc"] = now()
     return entry
+
+
+def run_author_arms(out, bench, env, ledger):
+    # Serial PG arms. Every successfully bound capture is traced, independent
+    # of whether it contains a product defect or a later unavailable interaction.
+    seen_runs, edition = set(), None
+    for route, trace, status, fault in ROUTE_ARMS:
+        extra = (
+            ["--browser-fault", fault]
+            if fault is not None
+            else ["--omit-inspections"]
+            if status == "partial"
+            else []
+        )
+        execute(
+            route,
+            ["bash", str(bench / "m1_route.sh"), str(out / route), *extra],
+            ROOT,
+            env,
+            route_data,
+            out / route,
+            ledger,
+            status,
+            fault,
+        )
+        observation = ledger["observations"].get(route)
+        if observation is not None:
+            run_id, digest = observation["run_id"], observation["chapter_hash"]
+            # Don't let an old capture masquerade as another independent arm.
+            if run_id in seen_runs or edition and edition != digest:
+                ledger["execution"][route].update(
+                    status="failed",
+                    reason="test arms require same edition and distinct first run",
+                )
+            seen_runs.add(run_id)
+            edition = edition or digest
+        finish(ledger)
+        save(out / "ledger.json", ledger)
+        if ledger["execution"][route]["status"] in ("complete", "partial"):
+            execute(
+                trace,
+                [
+                    sys.executable,
+                    "-m",
+                    "benchmarks.review.m1_trace",
+                    "--capture",
+                    str(out / route / "capture.json"),
+                    "--viewport",
+                    str(out / route / "viewport.json"),
+                    "--out",
+                    str(out / trace),
+                ],
+                ROOT / "backend",
+                env,
+                trace_data,
+                out / trace,
+                ledger,
+                out / route,
+                fault,
+            )
+        else:
+            ledger["execution"][trace] = {
+                "status": "blocked",
+                "reason": "no identity-bound author capture admitted",
+            }
+        finish(ledger)
+        save(out / "ledger.json", ledger)
 
 
 def run(archive, out_arg, pg_bin):
@@ -524,75 +833,7 @@ def run(archive, out_arg, pg_bin):
         )
         finish(ledger)
         save(out / "ledger.json", ledger)
-        execute(
-            "route",
-            ["bash", str(bench / "m1_route.sh"), str(out / "route")],
-            ROOT,
-            env,
-            route_data,
-            out / "route",
-            ledger,
-        )
-        finish(ledger)
-        save(out / "ledger.json", ledger)
-        execute(
-            "route-partial",
-            [
-                "bash",
-                str(bench / "m1_route.sh"),
-                str(out / "route-partial"),
-                "--omit-inspections",
-            ],
-            ROOT,
-            env,
-            route_data,
-            out / "route-partial",
-            ledger,
-            "partial",
-        )
-        normal, partial = (
-            ledger["observations"].get(k) for k in ("route", "route-partial")
-        )
-        if (
-            normal
-            and partial
-            and (
-                normal["run_id"] == partial["run_id"]
-                or normal["chapter_hash"] != partial["chapter_hash"]
-            )
-        ):
-            ledger["execution"]["route-partial"].update(
-                status="failed",
-                reason="different test arm must have same edition and a fresh run",
-            )
-        finish(ledger)
-        save(out / "ledger.json", ledger)
-        if ledger["execution"]["route"]["status"] == "complete":
-            execute(
-                "trace",
-                [
-                    sys.executable,
-                    "-m",
-                    "benchmarks.review.m1_trace",
-                    "--capture",
-                    str(out / "route/capture.json"),
-                    "--viewport",
-                    str(out / "route/viewport.json"),
-                    "--out",
-                    str(out / "trace"),
-                ],
-                ROOT / "backend",
-                env,
-                trace_data,
-                out / "trace",
-                ledger,
-                out / "route",
-            )
-        else:
-            ledger["execution"]["trace"] = {
-                "status": "blocked",
-                "reason": "no admitted author route",
-            }
+        run_author_arms(out, bench, env, ledger)
         final_snapshot = snapshot(ROOT)
         check(
             all(manifest.get(k) == v for k, v in final_snapshot.items()),
@@ -612,7 +853,7 @@ def run(archive, out_arg, pg_bin):
         # Private file index only. Do not copy child output or raw wire content to the console.
         manifest["artifacts"] = {
             p.relative_to(out).as_posix(): sha(p)
-            for d in ("history", "route", "route-partial", "trace")
+            for d in ("history", *(name for arm in ROUTE_ARMS for name in arm[:2]))
             if (out / d).is_dir()
             for p in sorted((out / d).rglob("*"))
             if p.is_file() and p.resolve() == p and not p.is_symlink()

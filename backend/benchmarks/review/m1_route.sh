@@ -2,9 +2,16 @@
 # The public author route, with a fresh local PG and an in-process offline provider.
 set -euo pipefail
 umask 077
-[[ $# = 1 || ( $# = 2 && "$2" = "--omit-inspections" ) ]] || { echo "usage: m1_route.sh NEW_PRIVATE_OUTPUT_DIR [--omit-inspections]" >&2; exit 2; }
-unset SNOW_M1_OMIT_INSPECTIONS
-if [[ $# = 2 ]]; then export SNOW_M1_OMIT_INSPECTIONS=1; fi
+usage() { echo "usage: m1_route.sh NEW_PRIVATE_OUTPUT_DIR [--omit-inspections | --browser-fault reverse-kind|reverse-judgment]" >&2; exit 2; }
+unset SNOW_M1_OMIT_INSPECTIONS SNOW_M1_BROWSER_FAULT
+[[ $# -ge 1 ]] || usage
+case "$#" in
+  1) ;;
+  2) [[ "$2" = "--omit-inspections" ]] || usage; export SNOW_M1_OMIT_INSPECTIONS=1 ;;
+  3) [[ "$2" = "--browser-fault" ]] || usage
+     case "$3" in reverse-kind|reverse-judgment) export SNOW_M1_BROWSER_FAULT="$3" ;; *) usage ;; esac ;;
+  *) usage ;;
+esac
 root=$(cd "$(dirname "$0")/../../.." && pwd -P)
 out=$(python - "$root" "$1" <<'PY'
 from pathlib import Path

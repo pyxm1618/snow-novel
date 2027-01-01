@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -56,6 +57,35 @@ def configure_site(folder):
             "playwright-report",
         ),
     )
+    fault = os.environ.get("SNOW_M1_BROWSER_FAULT")
+    if fault:
+        # Modify only the temporary copied UI, never the tracked source nor
+        # the model/API evidence. The browser must render the altered UI.
+        src = site / "src/Report.tsx"
+        original = src.read_text()
+        controls = {
+            "reverse-kind": (
+                "? kinds[item.kind]",
+                '? (item.route === "literary" && item.kind === "keep" ? "建议重看" : kinds[item.kind])',
+            ),
+            "reverse-judgment": (
+                "<h4>{text.judgment}</h4>",
+                '<h4>{item.route === "literary" ? "删除抽回半寸的动作" : text.judgment}</h4>',
+            ),
+        }
+        before, after = controls[fault]
+        assert original.count(before) == 1
+        changed = original.replace(before, after, 1)
+        src.write_text(changed)
+        save(
+            folder / "browser-control.json",
+            {
+                "fault": fault,
+                "scope": "temporary frontend copy only",
+                "original_report_tsx_sha256": sha256(original.encode()).hexdigest(),
+                "temporary_report_tsx_sha256": sha256(changed.encode()).hexdigest(),
+            },
+        )
     modules = Path(os.environ["SNOW_M1_WEB_MODULES"]).resolve()
     assert (modules.parent / "package-lock.json").read_bytes() == (
         site / "package-lock.json"
@@ -177,11 +207,77 @@ async def pump():
                 await asyncio.sleep(0.1)
 
 
+def observe_view(report, screen):
+    """A faithful sample can contain a product failure; distinguish it from no measurement."""
+    cards = screen["cards"]
+    api_ids = report["first_screen"]
+    ids = [c["id"] for c in cards]
+    # Identity ambiguity isn't a reliable observation.
+    assert all(isinstance(i, str) and i for i in ids)
+    assert len(set(ids)) == len(ids)
+    assert isinstance(screen["ui_received_same_first_report"], bool)
+    assert screen["ui_received_same_first_report"]
+    rows = []
+
+    def row(identity, field, expected, observed, status):
+        rows.append(
+            {
+                "id": identity,
+                "field": field,
+                "expected": expected,
+                "observed": observed,
+                "status": status,
+            }
+        )
+
+    if ids != api_ids:
+        row(None, "primary_ids", api_ids, ids, "mismatch")
+    front = {r["id"]: r for r in report["front"]}
+    findings = {f["id"]: f for f in report["findings"]}
+    for card in cards:
+        identity = card["id"]
+        if identity not in front:
+            continue
+        finding = findings[identity]
+        expected = {
+            key: front[identity][key]
+            for key in ("judgment", "effect", "condition", "priority_reason", "cost")
+        }
+        expected["kind"] = finding["kind"]
+        source = finding.get("checked_support") or finding["evidence"][0]
+        expected["quote"] = (
+            source["quote"][:42] + "…"
+            if finding.get("checked_support") and len(source["quote"]) > 42
+            else front[identity]["quote"]
+        )
+        visible = card["visible_fields"]
+        for key, value in expected.items():
+            observed = card.get(key)
+            if key not in visible:
+                row(identity, key, value, observed, "not_visible")
+            elif not isinstance(observed, str):
+                row(identity, key, value, observed, "unavailable")
+            elif observed != value:
+                row(identity, key, value, observed, "mismatch")
+        # CSS is corroboration, never a semantic judgment; some lawful kinds
+        # (e.g. proofread) also use revisit styling. Record conflict separately.
+        if card["kind"] in ("keep", "revisit") and card["css_kind"] != card["kind"]:
+            row(identity, "css_kind", card["kind"], card["css_kind"], "mismatch")
+    return rows
+
+
 async def test_m1_public_author_route(tmp_path, monkeypatch):
     check_isolation()
     out = Path(os.environ["SNOW_M1_ROUTE_OUT"])
     assert not any(out.iterdir()) and not out.resolve().is_relative_to(ROOT.resolve())
     site = configure_site(tmp_path)
+    control = (
+        blind.read(tmp_path / "browser-control.json")
+        if (tmp_path / "browser-control.json").is_file()
+        else None
+    )
+    if control:
+        save(out / "browser-control.json", control)
     wire = []
     offline_gateway(monkeypatch, wire)
     permit = tmp_path / "permit"
@@ -296,20 +392,25 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
     screen = blind.read(out / "viewport.json")
     assert (screen["run_id"], screen["report_revision"]) == (report["run_id"], 1)
     assert screen["scroll_y"] == screen["panel_scroll"] == 0
-    assert [c["id"] for c in screen["cards"]] == report["first_screen"]
-    for card, front in zip(screen["cards"], report["front"], strict=True):
-        keys = ["judgment", "effect", "condition", "priority_reason", "cost", "kind", "quote"]
-        assert set(card["visible_fields"]) == set(keys)
-        finding = next(i for i in report["findings"] if i["id"] == card["id"])
-        assert card["kind"] == finding["kind"]
-        for key in keys:
-            if key not in ("kind", "quote"):
-                assert card[key] == front[key], f"Default viewport {key} mismatch"
-        assert card["quote"] == (finding.get("checked_support") or finding["evidence"][0])["quote"]
-    assert screen["ui_received_same_first_report"]
+    observations = observe_view(report, screen)
+    assert screen.get("browser_fault") == (control and control["fault"])
     check = blind.read(out / "interaction.json")
-    assert check["original_reads_equal"] and check["verdict"]["target_id"] == check["clicked_id"]
-    assert check["verdict"]["decision"] == "unknown" and check["original_front_and_scores_intact"]
+    assert check["original_reads_equal"]
+    if check["status"] == "complete":
+        assert check["verdict"]["target_id"] == check["clicked_id"]
+        if not check.get("marked_matches_quote"):
+            observations.append(
+                {
+                    "id": check["clicked_id"],
+                    "field": "source_mark",
+                    "expected": check["source"]["quote"],
+                    "observed": check["source"]["marked"],
+                    "status": "mismatch",
+                }
+            )
+        assert check["original_front_and_scores_intact"]
+    else:
+        assert check["status"] == "unavailable" and check["reason"]
     save(
         out / "route-summary.json",
         {
@@ -330,6 +431,9 @@ async def test_m1_public_author_route(tmp_path, monkeypatch):
             "D": {
                 "source": "B; same report and revision before challenge",
                 "new_model_calls": 0,
+                "browser_fault": control and control["fault"],
+                "observations": observations,
+                "interaction_status": check["status"],
                 "evidence": ["viewport.json", "first-screen.png", "interaction.json"],
             },
             "paid_model_calls": 0,

@@ -63,7 +63,13 @@ def test_viewport_wrong_run_raises_and_hidden_text_is_not_an_observed_difference
     v.update(
         run_id="a",
         cards=[
-            {"id": "one", "visible_fields": ["judgment"], "judgment": "visible", "cost": "folded"}
+            {
+                "id": "one",
+                "visible_fields": ["judgment"],
+                "judgment": "visible",
+                "cost": "folded",
+                "fields": {"judgment": {"text": "visible", "fully_visible": True}},
+            }
         ],
     )
     vq = t.viewport(r, v)["one"]
@@ -120,3 +126,66 @@ def test_source_observation_requires_matching_chapter_version_and_exact_location
         t.source_observation(loc, target, {**chapter, "version": 4})["verified_chapter_location"]
         is None
     )
+
+
+def test_actual_dom_header_and_judgment_not_css_or_extracted_values():
+    card = {
+        "kind": "keep",
+        "css_kind": "keep",
+        "kind_label": "值得留",
+        "kind_label_status": "known",
+        "judgment": "保留动作",
+        "quote": "原文",
+        "visible_fields": ["kind", "judgment", "quote"],
+        "fields": {
+            "kind": {"text": "建议重看 · 人物选择\n文学编辑", "fully_visible": True},
+            "judgment": {"text": "删掉动作", "fully_visible": True},
+            "quote": {"text": "章名 · 版 2　被更换的原文", "fully_visible": True},
+        },
+    }
+    actual = t.compare_front({"kind": "keep", "judgment": "保留动作", "quote": "原文"}, card)
+    assert actual["first_boundary_difference"] == "viewport"
+    assert {(x["field"], x["browser"]) for x in actual["differences"]} == {
+        ("kind", "revisit"),
+        ("judgment", "删掉动作"),
+        ("quote", "被更换的原文"),
+    }
+    assert not actual["measurement_gaps"]
+    card["fields"]["kind"]["text"] = "再看看 · 人物选择\n文学编辑"
+    assert t.compare_front({"kind": "revisit"}, card)["matched_fields"] == ["kind"]
+    card["fields"]["kind"]["text"] = "值得留 · 人物选择\n文学编辑"
+    assert t.compare_front({"kind": "keep"}, card)["matched_fields"] == ["kind"]
+
+
+def test_unrecognized_missing_and_offscreen_are_gaps_not_matches_or_faults():
+    card = {
+        "kind": "keep",
+        "judgment": "正确",
+        "visible_fields": ["kind", "judgment", "quote"],
+        "fields": {
+            "kind": {"text": "未知 · 值得留", "fully_visible": True},
+            "judgment": {"fully_visible": True},
+            "quote": {"text": "章名 · 版 2　原文", "fully_visible": False},
+        },
+    }
+    actual = t.compare_front({"kind": "keep", "judgment": "正确", "quote": "原文"}, card)
+    assert not actual["matched_fields"] and not actual["differences"]
+    assert actual["first_boundary_difference"] is None
+    assert {x["field"]: x["reason"] for x in actual["measurement_gaps"]} == {
+        "kind": "unrecognized_label",
+        "judgment": "raw_dom_missing",
+        "quote": "not_fully_visible",
+    }
+    assert not t.compare_front({"kind": "keep"}, None)["matched_fields"]
+
+
+def test_no_original_artifact_is_measurement_gap_not_zero(tmp_path):
+    path = tmp_path / "no-such-file.json"
+    out = tmp_path / "trace"
+    assert t.main(["--capture", str(path), "--viewport", str(path), "--out", str(out)]) == 2
+    import json
+
+    r = json.loads((out / "summary.json").read_text())
+    assert r["viewport_status"] == "unavailable"
+    assert r["observed_api_dom_differences"] is None
+    assert r["missing_artifacts"] == ["capture", "viewport"]
