@@ -17,7 +17,7 @@ wire = benchmark.wire
 
 @pytest.mark.parametrize("case", ["earlier", "valid"])
 async def test_replayed_first_proof_uses_only_actual_earlier_receipt(
-    manuscript, provider, wire, case
+    manuscript, provider, wire, case, tmp_path
 ):
     source = await edit(manuscript, "雨还在下。钟楼没有响。钟摆已拆下。")
     reveal(provider, case)
@@ -27,30 +27,48 @@ async def test_replayed_first_proof_uses_only_actual_earlier_receipt(
     assert finding["status"] == ("pending" if case == "earlier" else "verified")
     assert len(finding["counter"]) == (1 if case == "earlier" else 0)
     EvidenceAudit(source[2], report, recorded, wire).verify(finding)
+    benchmark.save(
+        "m2-replayed-first-" + case,
+        {
+            "chapter": source[2],
+            "report": report,
+            "trace": recorded,
+            "wire": wire,
+        },
+        tmp_path,
+    )
     changed = deepcopy(recorded)
     changed["dependencies"] = [d for d in changed["dependencies"] if d["stage"] != "first_proof"]
     with pytest.raises(RuntimeError, match="first-proof dependency"):
         EvidenceAudit(source[2], report, changed, wire).verify(finding)
 
 
-async def test_replayed_checked_support_preserves_actual_source(author, provider, wire, tmp_path):
-    client, path, _ = author
+async def test_replayed_checked_support_preserves_actual_source(
+    manuscript, provider, wire, tmp_path
+):
     visible = support.PREFIX + support.SUPPORT
-    book, chapters, _ = await benchmark.import_book(client, path, ((BAR, visible + HIDDEN[0]),))
-    chapter = chapters[0]
+    source = await edit(manuscript, BAR, visible + HIDDEN[0])
+    chapter = source[2]
     provider.answer = support.answer
-    report, recorded, sent = await benchmark.review(
-        book,
-        wire,
-        tmp_path,
-        "m2-replayed-support",
+    report = await begin(
+        source,
         mode="full",
         scope="chapter",
         context="target",
         goal=GOALS[0],
-        chapter_id=chapter["id"],
-        version=chapter["version"],
         end={"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(visible)},
+    )
+    recorded = await trace(source, report)
+    sent = wire
+    benchmark.save(
+        "m2-replayed-support",
+        {
+            "chapter": chapter,
+            "report": report,
+            "trace": recorded,
+            "wire": wire,
+        },
+        tmp_path,
     )
     finding = next(f for f in report["findings"] if f["route"] == "commercial")
     assert finding["checked_support"]["quote"] == support.SUPPORT
