@@ -132,7 +132,6 @@ def seal_first(out, wire, plan, control, _):
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
     preserved = audit_front(chapter, report, trace, wire, expected)
-    scores = {a["route"]: a["score"] for a in report["assessments"]}
     scored = [a for a in report["assessments"] if a["route"] == "commercial"]
     assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
     literary = [a for a in report["assessments"] if a["route"] == "literary"]
@@ -167,7 +166,6 @@ def seal_first(out, wire, plan, control, _):
             "preserved": preserved,
             "read_receipt_hashes": hashes,
             "scores": report["assessments"],
-            "score_routes_nonaggregating": scores,
             "actual_dispositions": trace["decisions"],
         },
         "C": {
