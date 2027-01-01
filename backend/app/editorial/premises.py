@@ -404,11 +404,16 @@ def named_denial(fact, source, visible):
 
 
 def evidence_issue(opinion, visible):
-    if opinion.perspective != "text":
+    if opinion.perspective == "plan":
         return None
     finding = opinion.finding
     for fact in opinion.facts:
         if fact.channel != "objective" or finding.evidence[fact.source].chapter_id is None:
+            continue
+        # A reading or belief can survive a later correction. Its explicit
+        # assertions of objective events still need their own witnesses.
+        asserted = needs_witness(finding, fact)
+        if opinion.perspective != "text" and not asserted:
             continue
         source = finding.evidence[fact.source]
         counter, support = dated_evidence(fact, source, visible)
@@ -418,9 +423,7 @@ def evidence_issue(opinion, visible):
             if not DATED.fullmatch(story_time(fact.time)):
                 return "相邻原句的动作记载相反，请核实相对时间是否指向同一事件。"
             return "本次核对的原文在同一时点记载了相反的动作，请对照引文和反例复核。"
-        if (needs_witness(finding, fact) or attributed_source(fact, source)) and not has_reading(
-            fact, source, visible
-        ):
+        if (asserted or attributed_source(fact, source)) and not has_reading(fact, source, visible):
             # Only a single premise can use the report's singular supplement.
             # A second premise must have its own correctly bound citation.
             if not support or len(opinion.facts) != 1:

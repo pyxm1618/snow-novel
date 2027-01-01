@@ -11,6 +11,7 @@ from uuid import UUID
 import httpx
 import psycopg
 import pytest
+from conftest import candidate_stimulus as stimulus
 
 from app.editorial import gateway
 from app.editorial.policy import digest
@@ -18,7 +19,7 @@ from benchmarks.exercise import Session, bodies, check_quotes, op
 from benchmarks.manuscript import Chapter
 from benchmarks.review import blind
 from benchmarks.review.facts import assignments, observe, summarize
-from benchmarks.review.stimuli import BAR, GOALS, HEADINGS, HIDDEN, SOUND, direct, prepare, stimulus
+from benchmarks.review.stimuli import BAR, GOALS, HEADINGS, HIDDEN, SOUND, direct, prepare
 from benchmarks.review.trace import audit_front, blind_reads, exchanges, fault_disposition
 
 

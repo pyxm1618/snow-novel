@@ -5,9 +5,10 @@ from copy import deepcopy
 
 import pytest
 import test_review_benchmark as benchmark
+from conftest import candidate_stimulus as stimulus
 
 from benchmarks.review import blind
-from benchmarks.review.stimuli import ANCHOR, BAR, HIDDEN, prepare, stimulus
+from benchmarks.review.stimuli import ANCHOR, BAR, HIDDEN, prepare
 
 wire = benchmark.wire
 SUPPORT = "初三午后，杜衡没有签收邮包。"

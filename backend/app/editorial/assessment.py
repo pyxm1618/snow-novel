@@ -61,6 +61,8 @@ CHECK = """你是证据核验编辑。本次不评分，不改写意见。逐条
 verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 false。未核、撤回、误导都写明确理由。
 只在有对应证据时确认候选声明中直接回答了标准的 criterion_ids，查清标准对象和视角。无关或缺证填空数组。
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
+CHECK += """
+另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。"""
 SCORE_REASON = "仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。明确拒评时 score 必须为空。"
 SCORE = (
     SCORE_REASON
@@ -124,6 +126,47 @@ class Draft(Contract):
         return self
 
 
+class ObservedFact(Contract):
+    subject: Short
+    predicate: Short
+    object: Short
+    time: Short
+    channel: Literal["objective", "seen", "belief", "statement", "reader"]
+    positive: StrictBool
+
+
+class SemanticClaim(Contract):
+    assertion: Text
+    fact: ObservedFact
+    relation: Literal["supported", "contradicted", "unresolved"]
+    sources: list[Locator] = Field(max_length=6)
+
+
+class FieldReview(Contract):
+    field: Literal[
+        "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
+    ]
+    text: Text
+    coverage: Literal["complete", "incomplete"]
+    claims: list[SemanticClaim] = Field(max_length=12)
+
+
+class SemanticReview(Contract):
+    fields: list[FieldReview] = Field(max_length=7)
+    advice_consistent: StrictBool
+
+
+SEMANTIC_FIELDS = (
+    "judgment",
+    "effect",
+    "condition",
+    "alternative",
+    "direction",
+    "cost",
+    "priority_reason",
+)
+
+
 class Check(Contract):
     evidence_relevant: list[StrictBool] = Field(max_length=10)
     counter_relevant: list[StrictBool] = Field(max_length=8)
@@ -131,6 +174,7 @@ class Check(Contract):
     joins: list[Locator] = Field(default_factory=list, max_length=10)
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
     id: Short
+    semantic: SemanticReview | None = None
     premises: list[StrictBool]
     right_perspective: StrictBool
     goal_matched: StrictBool
@@ -330,6 +374,66 @@ def apply_check(opinion, checked):
     return None
 
 
+def apply_semantic_review(opinion, audit, visible):
+    """Bind independently extracted assertions to visible spans; no lexical classification."""
+    finding = opinion.finding
+    if audit is None:
+        return "客观前提与实际取舍尚未独立审定"
+    fields = {field.field: field for field in audit.fields}
+    if (
+        len(fields) != len(audit.fields)
+        or set(fields) != set(SEMANTIC_FIELDS)
+        or any(
+            field.text != getattr(finding, name) or field.coverage != "complete"
+            for name, field in fields.items()
+        )
+    ):
+        return "实际意见的独立审定覆盖不足"
+    if not audit.advice_consistent:
+        return CONFLICT
+    supported = []
+    reason = ""
+    for reviewed in audit.fields:
+        for claim in reviewed.claims:
+            if claim.assertion not in reviewed.text:
+                return "独立审定的事实未绑定原意见"
+            try:
+                evidence = [citation(loc, visible) for loc in claim.sources]
+            except ScopeError:
+                return "独立审定的依据不在本次可见原文"
+            if claim.relation == "contradicted" and evidence:
+                for item in evidence:
+                    if item not in finding.counter:
+                        finding.counter.append(item)
+                reason = "独立核对发现意见所依赖的事实有反证，请复核"
+            elif claim.relation != "supported" or not evidence:
+                if not reason:
+                    reason = "独立核对尚未找到意见所依赖事实的充分依据"
+            else:
+                supported.append((claim.fact, evidence))
+    if reason or finding.status != "verified":
+        return reason or None
+    # Preserve the draft indices and bind newly witnessed omitted facts.
+    for fact, witnesses in supported:
+        evidence = witnesses[0]
+        for witness in witnesses:
+            if witness not in finding.evidence:
+                finding.evidence.append(witness)
+        position = next(
+            (i for i, original in enumerate(finding.evidence) if original == evidence), None
+        )
+        values = fact.model_dump()
+        if any(
+            existing.model_dump(exclude={"source"}) == values
+            and finding.evidence[existing.source] == evidence
+            for existing in opinion.facts
+        ):
+            continue
+        assert position is not None
+        opinion.facts.append(Fact(**values, source=position))
+    return None
+
+
 def fail_candidate(lane, identity, reason):
     lane.failures.append({"id": identity, "status": "failed", "reason": reason, "target_id": None})
     lane.gaps.append(f"{identity} · {reason}")
@@ -404,6 +508,10 @@ def retain_checked(lane, opinion, check, background, observations, visible, focu
     if reason:
         fail_candidate(lane, opinion.finding.id, reason)
         return
+    semantic_issue = apply_semantic_review(opinion, check.semantic, visible)
+    if semantic_issue and opinion.finding.status == "verified":
+        opinion.finding.status = "pending"
+        opinion.finding.reason = semantic_issue
     if opinion.finding.status == "verified":
         verify_criteria(opinion, check, background, focused)
         verify_boundaries(opinion, check, observations.get("boundaries", []), visible)

@@ -103,6 +103,36 @@ def test_candidate():
     }
 
 
+def synthetic_field_review(item):
+    """Permissive protocol control, NOT an independent semantic finding."""
+    return {
+        "advice_consistent": True,
+        "fields": [
+            {"field": field, "text": item[field], "coverage": "complete", "claims": []}
+            for field in (
+                "judgment",
+                "effect",
+                "condition",
+                "alternative",
+                "direction",
+                "cost",
+                "priority_reason",
+            )
+        ],
+    }
+
+
+def candidate_stimulus(schema, inputs, system, inject):
+    """Keep the original M1 public response fixture untouched."""
+    from benchmarks.review.stimuli import stimulus
+
+    reply = stimulus(schema, inputs, system, inject)
+    if schema == "Checks":
+        for item, check in zip(inputs["candidates"], reply["checks"], strict=True):
+            check["semantic"] = synthetic_field_review(item)
+    return reply
+
+
 class OfflineEditor:
     """Protocol-only stand-in. Never assert that an output is a genuine editorial verdict."""
 
@@ -223,6 +253,7 @@ class OfflineEditor:
                         "id": item["id"],
                         "joins": joins,
                         "checked_extent": item["extent"],
+                        "semantic": synthetic_field_review(item),
                         "evidence_relevant": [True for _ in item["evidence"]],
                         "counter_relevant": [True for _ in item["counter"]],
                         "criterion_ids": item.get("criterion_ids", []),
