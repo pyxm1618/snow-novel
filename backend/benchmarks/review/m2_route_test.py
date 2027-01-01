@@ -15,7 +15,8 @@ from uuid import uuid4
 import httpx
 
 from app.editorial import gateway
-from app.editorial.assessment import SEMANTIC_FIELDS
+from app.editorial.assessment import SEMANTIC_FIELDS, Checks
+from app.editorial.policy import digest
 from benchmarks.review import blind, m2_evidence
 from benchmarks.review import m1_route_test as m1
 from benchmarks.review.m1_ab import fixture_answer, unpack, validate_first_evidence
@@ -194,6 +195,55 @@ def seal_first(out, wire, plan, control, _):
         if arm == "augment-multi-source":
             assert lit["evidence"][2]["quote"] == SOUND[4:-1]
             assert trace["reports"][0]["basis"][lit["id"]]["facts"][-1]["source"] == 1
+    if arm == "normal":
+        # Retain exact original evidence and fact indices on a verified item,
+        # but independently remove or invalidate its accepted semantic proof.
+        # Rebind the mutated provider answer and seal so the source audit
+        # fails the semantic prerequisite, not just a stale hash.
+        checks = {}
+        literary = next(f for f in report["findings"] if f["route"] == "literary")
+        for fault in (
+            "no_semantic",
+            "incomplete_coverage",
+            "unsupported",
+            "unsafe",
+            "wrong_goal",
+            "wrong_premise",
+        ):
+            changed = deepcopy(capture)
+            call = next(
+                c
+                for c in changed["trace"]["calls"]
+                if c["stage"] == "check" and c["route"] == "literary"
+            )
+            row = next(w for w in changed["wire"] if w["reply"]["id"] == call["provider_id"])
+            answer = json.loads(row["reply"]["choices"][0]["message"]["content"])
+            check = next(c for c in answer["checks"] if c["id"] == literary["id"])
+            if fault == "no_semantic":
+                del check["semantic"]
+            elif fault == "incomplete_coverage":
+                check["semantic"]["fields"][0]["coverage"] = "incomplete"
+            elif fault == "unsupported":
+                check["support"] = False
+            elif fault == "unsafe":
+                check["safe"] = False
+            elif fault == "wrong_goal":
+                check["goal_matched"] = False
+            else:
+                check["premises"][0] = False
+            content = json.dumps(answer, ensure_ascii=False)
+            row["reply"]["choices"][0]["message"]["content"] = content
+            call["answer_hash"] = digest(content)
+            sealed = next(s for s in changed["trace"]["seals"] if s.get("receipt") == call["id"])
+            sealed["checks"] = Checks.model_validate(answer).model_dump(mode="json")["checks"]
+            try:
+                audit_front(chapter, changed["report"], changed["trace"], changed["wire"], expected)
+            except RuntimeError as exc:
+                assert "Verified finding lacks complete supported semantic check" in str(exc)
+                checks[fault] = "rejected"
+            else:
+                raise AssertionError(f"Missing verified semantic prerequisite accepted: {fault}")
+        m1.save(out / "verified-semantic-negative-controls.json", checks)
     scored = [a for a in report["assessments"] if a["route"] == "commercial"]
     assert len(scored) == 1 and scored[0]["score"] == (None if arm == "hold-grade" else 7)
     literary = [a for a in report["assessments"] if a["route"] == "literary"]

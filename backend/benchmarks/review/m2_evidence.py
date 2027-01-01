@@ -117,6 +117,7 @@ class EvidenceAudit:
             # successful source proof; it simply cannot authorize additions.
             return
         audited = self.checks.get(identity)
+        verified_check = False
         if audited:
             checked_call, checked_inputs, packet, check = audited
             require(
@@ -156,10 +157,12 @@ class EvidenceAudit:
                                 candidates.append((claim["fact"], witnesses))
                             else:
                                 valid = False
-                    if (
+                    verified_check = (
                         valid
                         and all_supported
                         and check["verdict"] == "supported"
+                        and check["checked_extent"]
+                        == self.trace["reports"][0]["basis"][identity]["extent"]
                         and check["support"]
                         and check["safe"]
                         and check["right_perspective"]
@@ -174,7 +177,8 @@ class EvidenceAudit:
                                 *check["premises"],
                             ]
                         )
-                    ):
+                    )
+                    if verified_check:
                         for fact, witnesses in candidates:
                             for witness in witnesses:
                                 if witness not in support:
@@ -182,6 +186,10 @@ class EvidenceAudit:
                             new_fact = {**fact, "source": support.index(witnesses[0])}
                             if new_fact not in facts:
                                 facts.append(new_fact)
+        require(
+            finding["status"] != "verified" or verified_check,
+            "Verified finding lacks complete supported semantic check",
+        )
         aligned = (finding["evidence"], basis)
         permitted = [(support, facts)]
         if finding["status"] != "verified":
