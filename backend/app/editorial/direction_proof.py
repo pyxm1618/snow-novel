@@ -253,6 +253,34 @@ def literal_argument(action, reading):
     return actual
 
 
+def unique_ordered_indices(tokens, required):
+    """Independent ordered span alignment, or no proof if it is ambiguous.
+
+    Earliest/latest monotone matches bound *every* possible occurrence
+    assignment. If they disagree, the existing whole-field grammar does
+    not uniquely identify the actual operative token spans. A model's
+    arbitrary segmentation cannot choose between the possibilities.
+    """
+    def choose(sequence, wanted):
+        found = []
+        cursor = 0
+        for item in wanted:
+            while cursor < len(sequence) and sequence[cursor] != item:
+                cursor += 1
+            if cursor == len(sequence):
+                return None
+            found.append(cursor)
+            cursor += 1
+        return found
+
+    first = choose(tokens, required)
+    reverse = choose(tokens[::-1], required[::-1])
+    if first is None or reverse is None:
+        return None
+    last = [len(tokens) - 1 - i for i in reversed(reverse)]
+    return first if first == last else None
+
+
 def whole_field_inventory(text, segments):
     """Use the immutable entire field, not a model's chosen cut boundaries.
 
@@ -265,7 +293,8 @@ def whole_field_inventory(text, segments):
     if "".join(segment.text for segment in segments) != text:
         return None
     full = compact(text)
-    spans = {(m.start(), m.end(), m.lastgroup) for m in ACTION.finditer(full)}
+    tokens = list(ACTION.finditer(full))
+    spans = {(m.start(), m.end(), m.lastgroup) for m in tokens}
     offset, used, active = 0, set(), []
     for i, segment in enumerate(segments):
         action = segment.action
@@ -284,15 +313,20 @@ def whole_field_inventory(text, segments):
                 local = literal_argument(action, next(advice(action.statement)))
                 if local is None:
                     return None
-                active.append((i, action, local))
+                active.append((i, action, local, span))
         elif any(advice(segment.text)):
             return None
         offset += len(segment.text)
     entire = list(advice(text))
-    if [reading.action for reading in entire] != [action.operation for _, action, _ in active]:
+    indices = unique_ordered_indices(
+        [token.lastgroup for token in tokens], [reading.action for reading in entire]
+    )
+    if indices is None or [
+        (tokens[i].start(), tokens[i].end(), tokens[i].lastgroup) for i in indices
+    ] != [span for _, _, _, span in active]:
         return None
     objects = {}
-    for (i, action, local), reading in zip(active, entire, strict=True):
+    for (i, action, local, _), reading in zip(active, entire, strict=True):
         actual = literal_argument(action, reading)
         if actual is None:
             return None

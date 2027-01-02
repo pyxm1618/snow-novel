@@ -7,7 +7,7 @@ from test_revisions import edit, trigger
 
 from app.editorial.author_prose import opposite_direction
 from app.editorial.check_identity import source_id
-from app.editorial.direction_proof import verified_proof
+from app.editorial.direction_proof import unique_ordered_indices, verified_proof
 from app.editorial.intake import canonical_json
 from benchmarks.review.m2_check_controls import source_table_control
 
@@ -340,3 +340,13 @@ async def test_actual_typed_occurrences(manuscript, provider, monkeypatch, tmp_p
         assert [e["quote"] for e in commercial["evidence"]] == [P1, P3]
         assert P2 in [e["quote"] for e in commercial["counter"]]
     assert trace["reports"][0]["first_screen"] == report["first_screen"]
+
+
+def test_whole_field_inventory_requires_unique_ordered_original_spans():
+    # Pure structure: an operative action cannot be reassigned to a same
+    # type token elsewhere merely because a model chose different segments.
+    assert unique_ordered_indices(["keep", "remove"], ["keep", "remove"]) == [0, 1]
+    assert unique_ordered_indices(["keep", "review", "remove"], ["keep", "remove"]) == [0, 2]
+    assert unique_ordered_indices(["keep", "remove", "remove"], ["keep", "remove"]) is None
+    assert unique_ordered_indices(["remove", "keep"], ["keep", "remove"]) is None
+    assert unique_ordered_indices(["remove"], []) == []
