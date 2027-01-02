@@ -11,7 +11,17 @@ from pydantic import Field, StrictBool, StringConstraints, ValidationError
 from .check_identity import EvidenceId, evidence_id
 from .contracts import Contract, Index
 from .intake import canonical_json
-from .intent import advice, opposite_direction
+from .intent import (
+    ACTION,
+    BOUNDARY,
+    MAIN_CLAUSE,
+    OPERATOR,
+    STANCE,
+    advice,
+    compact,
+    operators,
+    opposite_direction,
+)
 from .policy import digest
 
 Fields = Literal["dimension", "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"]
@@ -88,6 +98,99 @@ def compatible(kind, action):
     return keep == (kind == "keep")
 
 
+def operator_cue(text):
+    """Only a complete pre-existing grammatical operator chain is evidence.
+
+    Splitting arbitrary words or merely calling a span "negative" proves
+    nothing. The same existing grammatical operators are used everywhere;
+    no new language vocabulary or response-specific exception.
+    """
+    actual = compact(text)
+    rest, affirmative = operators(actual)
+    if not actual or rest:
+        return None
+    parts = []
+    while actual:
+        matched = OPERATOR.search(actual)
+        if matched is None:
+            return None
+        parts.append(matched.group())
+        actual = actual[:matched.start()]
+    return affirmative, parts
+
+
+def one_action(action, segment):
+    """Require one exact action with a directly checkable polarity scope.
+
+    Existing grammar supplies necessary corroboration, not a full semantic
+    oracle. When grammar cannot bind the operation/cue, leave the direction
+    held; the independent Check's target, role and complete field evidence
+    remain necessary. In particular, one statement cannot hide another
+    direction, and a polarity claim cannot be established by an unrelated word.
+    """
+    spot = locate(segment, action.statement)
+    verb = locate(action.statement, action.operation_text)
+    if spot is None or verb is None:
+        return False
+    text = compact(action.statement)
+    operation = compact(action.operation_text)
+    matches = list(ACTION.finditer(text))
+    offset = len(compact(action.statement[:verb]))
+    if (
+        len(matches) != 1
+        or matches[0].span() != (offset, offset + len(operation))
+        or matches[0].group() != operation
+        or matches[0].lastgroup != action.operation
+        or any(mark.end() < len(text) for mark in BOUNDARY.finditer(text))
+    ):
+        return False
+
+    # Don't allow a second recommendation to sit outside the selected
+    # statement in the same segment, even one in the labeled direction.
+    if any(advice(segment[:spot])) or any(advice(segment[spot + len(action.statement):])):
+        return False
+
+    readings = list(advice(action.statement))
+    if action.role in {"advice", "conditional"} and (
+        len(readings) != 1 or readings[0].action != action.operation
+    ):
+        return False
+    if action.affirmative and any(not item.affirmative for item in readings):
+        return False
+
+    if action.polarity_text is None:
+        return action.affirmative
+
+    polarity = locate(action.statement, action.polarity_text)
+    cue = operator_cue(action.polarity_text)
+    if polarity is None or cue is None or cue[0] != action.affirmative:
+        return False
+    polarity_end = polarity + len(action.polarity_text)
+    verb_end = verb + len(action.operation_text)
+    if polarity_end <= verb:
+        bridge = compact(action.statement[polarity_end:verb])
+    elif verb_end <= polarity:
+        bridge = compact(action.statement[verb_end:polarity])
+        # For a postposed operator, the actual target must already appear
+        # before it. A bare negator in a post-verbal object is not a
+        # complete stance about the preceding action.
+        if (
+            action.target.quote not in action.statement[:polarity]
+            or (len(cue[1]) == 1 and not cue[0] and len(cue[1][0]) == 1)
+        ):
+            return False
+    else:
+        return False
+    # No other clause, stance, operation or negating operator separates cue
+    # and action. If there is another grammatical operator, its scope is
+    # unresolved rather than guessed from a model boolean.
+    return not (
+        BOUNDARY.search(bridge) or MAIN_CLAUSE.search(bridge)
+        or STANCE.search(bridge) or ACTION.search(bridge)
+        or not operators(bridge)[1]
+    )
+
+
 def required_fields(kind, fields):
     if not opposite_direction(kind, *(fields.get(name, "") for name in FIELDS)):
         return set()
@@ -113,28 +216,12 @@ def review_valid(review, identity, kind, fields, evidence):
             if action is None:
                 # A suspicious expression cannot disappear in an uncovered
                 # "other" segment merely because another action was confirmed.
-                if opposite_direction(kind, segment.text):
+                if any(advice(segment.text)):
                     return False
                 continue
             target = position(action.target, identity, evidence)
             spot = locate(segment.text, action.statement)
-            if target is None or spot is None:
-                return False
-            verb = locate(action.statement, action.operation_text)
-            if verb is None:
-                return False
-            if action.polarity_text is not None:
-                polarity = locate(action.statement, action.polarity_text)
-                if polarity is None or not (
-                    polarity + len(action.polarity_text) <= verb
-                    or verb + len(action.operation_text) <= polarity
-                ):
-                    return False
-            elif not action.affirmative:
-                return False
-            # The proof covers this exact action, not any second directive
-            # incidentally included in a longer segment.
-            if opposite_direction(kind, segment.text[:spot], segment.text[spot + len(action.statement):]):
+            if target is None or spot is None or not one_action(action, segment.text):
                 return False
             same = overlap(primary, target)
             if action.role == "quotation":
@@ -175,7 +262,7 @@ def build_proof(finding, review):
     if not review_valid(review, finding.id, finding.kind, values, evidence):
         return None
     return {
-        "version": 2,
+        "version": 3,
         "id": finding.id,
         "kind": finding.kind,
         "field_hashes": {name: digest(values[name]) for name in FIELDS},
@@ -192,7 +279,7 @@ def verified_proof(finding):
         return False
     try:
         if (
-            type(proof["version"]) is not int or proof["version"] != 2 or proof["id"] != finding["id"]
+            type(proof["version"]) is not int or proof["version"] != 3 or proof["id"] != finding["id"]
             or proof["kind"] != finding["kind"]
             or proof["field_hashes"] != {name: digest(finding[name]) for name in FIELDS}
             or not 1 <= len(proof["evidence_hashes"]) <= len(finding["evidence"])

@@ -26,7 +26,7 @@ def anchor(item, i, text):
 
 def segment(text, statement, action, affirmative, target, role="advice", context=None):
     operation_text = next((part for part in ("删去", "删掉", "保留") if part in statement), statement)
-    polarity_text = next((part for part in ("不希望", "不可取") if part in statement), None) if not affirmative else None
+    polarity_text = next((part for part in ("不希望", "不可") if part in statement), None) if not affirmative else None
     return {"text": text, "action": {
         "statement": statement, "operation_text": operation_text, "polarity_text": polarity_text, "operation": action, "affirmative": affirmative,
         "target": target, "role": role, "context": context,
@@ -38,7 +38,9 @@ def segment(text, statement, action, affirmative, target, role="advice", context
     "opposite", "missing-proof", "wrong-target", "wrong-text", "uncovered-field",
     "contradiction", "advice-inconsistent", "real-counter", "extent-hold",
     "new-reason", "new-grade", "new-placement", "embedded-opposite", "false-context",
-    "missing-anchor", "quotation", "polarity-missing", "polarity-overlap", "unsafe",
+    "missing-anchor", "quotation", "polarity-missing", "polarity-overlap",
+    "ordinary-cue", "action-mismatch", "two-actions-one-statement", "double-negation",
+    "unrelated-clause", "object-negation", "unsafe",
 ])
 async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
     quote_line = "纸边批注写着删去水痕。" if arm == "quotation" else P3
@@ -49,11 +51,17 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         "different-object": TWO,
         "opposite": OPPOSITE,
         "embedded-opposite": NEG + OPPOSITE,
+        "ordinary-cue": OPPOSITE,
+        "action-mismatch": OPPOSITE,
+        "two-actions-one-statement": "请保留水痕。随后必须删去水痕。",
+        "double-negation": "我不希望作者不删去水痕。",
+        "unrelated-clause": "我不想喝水，作者应该删去水痕。",
+        "object-negation": "作者应删去不明显的水痕。",
         "hypothesis": NEG,
         "conditional": "若仍要借水痕制造暗示，我不希望作者删去水痕。",
     }.get(arm, NEG)
     # Independently generated controls known to trigger the old lexical stop.
-    assert opposite_direction("keep", text)
+    assert opposite_direction("keep", text) == (arm != "double-negation")
     positive = arm in {"negative", "negative-other-form", "different-object", "hypothesis", "conditional", "quotation", "new-grade"}
 
     def answer(name, payload, system):
@@ -117,6 +125,19 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                     fields.append({"field": "effect", "segments": [
                         segment(HYP, "把水痕删掉", "remove", True, primary, "hypothesis", "不存在的条件")
                     ]})
+                if arm == "ordinary-cue":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "希望"
+                if arm == "action-mismatch":
+                    fields[0]["segments"][0]["action"].update(operation="keep", affirmative=True, polarity_text=None)
+                if arm == "two-actions-one-statement":
+                    fields[0]["segments"] = [segment(text, text, "keep", True, primary)]
+                    fields[0]["segments"][0]["action"]["operation_text"] = "保留"
+                if arm == "double-negation":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "不希望"
+                if arm == "unrelated-clause":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "不想"
+                if arm == "object-negation":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "不"
                 if arm == "polarity-missing":
                     fields[0]["segments"][0]["action"]["polarity_text"] = None
                 if arm == "polarity-overlap":
