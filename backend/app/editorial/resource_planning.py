@@ -3,6 +3,7 @@
 import json
 from decimal import Decimal
 
+from .check_identity import source_id
 from .gateway import serialize
 from .policy import ModelBlocked, digest, packed
 
@@ -28,7 +29,10 @@ def known_check_material(packet):
             {"field": field, "text": packet[field], "coverage": "complete", "claims": []}
             for field in _FIELDS
         ],
-        "source_table": locations,
+        "source_table": [
+            {"id": source_id(packet["id"], i), **locator}
+            for i, locator in enumerate(locations)
+        ],
         "original_fact_material": packet["premises"],
         "criterion_ids": packet["criterion_ids"],
         "reason": "",

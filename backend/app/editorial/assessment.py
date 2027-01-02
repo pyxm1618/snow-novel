@@ -20,17 +20,22 @@ from pydantic import (
 from .anchors import merge_intervals, verify_boundaries
 from .author_prose import (
     CONFLICT,
-    FINDING_TEXT,
     UNSAFE,
     checked_score,
     evidence_literals,
-    opposite_direction,
     unsafe_prose,
     verified_reason_sources,
 )
 from .bounded_scope import BOUNDED_HOLD, bounded_witness, separate_occurrences
+from .check_identity import EvidenceId, SourceId, expand_occurrences, packet_identity
 from .claim_scope import BOOK, obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
+from .direction_proof import (
+    DirectionReview,
+    build_proof,
+    independent_text_conflict,
+    original_direction_conflict,
+)
 from .discovery import (
     compare_scenes,
     find_sources,
@@ -91,10 +96,11 @@ verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 f
 对每条支持和反例，按原序分别用 evidence_relevant 和 counter_relevant 确认它确实关联本题的对象、命题、时点和条件。不得用另一条正确材料替它作证。核实主张的实际范围，在 checked_extent 独立标注 local、first、recurring 或 whole，不能将全称判断当作局部。有 boundaries 时连续拼读同段相邻区间，核对说话人、假设、回忆、代词、否定和转折。涉及接缝的判断在 joins 中逐处给横跨 offset 的连续原文，语句未闭合时留待核。"""
 CHECK += """
 另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。
-对有限几处的实际比较，独立判 checked_extent=local；semantic.local_scope 中除了前述 field/boundary/sources，还需 occurrences 从候选 evidence 独立确认至少两处不同、互不重叠的实际观察，逐个核对对象、时点及条件；sources 完整覆盖实际明确比较的可见连续范围（包括其间文字、所列证据与反证，不得只取短句）。counterexamples 中列新发现的实际反证或限定证据，relation=qualifies 仅当仍支持原意见的有限语义，contradicts 则不得确认支持；不可遗漏或把较大范围断言改标局部。如果没有有限比较，occurrences 留空/null，不得自动将 recurring 改为 local。"""
+对有限几处的实际比较，独立判 checked_extent=local；semantic.local_scope 中除了前述 field/boundary/sources，还需 occurrences 从本候选 evidence_ids 的 E: 身份独立确认至少两处不同、互不重叠的实际观察，逐个核对对象、时点及条件；sources 完整覆盖实际明确比较的可见连续范围（包括其间文字、所列证据与反证，不得只取短句）。counterexamples 中列新发现的实际反证或限定证据，relation=qualifies 仅当仍支持原意见的有限语义，contradicts 则不得确认支持；不可遗漏或把较大范围断言改标局部。如果没有有限比较，occurrences 留空/null，不得自动将 recurring 改为 local。"""
 # Transport-only representation. The independent judgment, coverage,
 # source location and all semantic gates are exactly the same after expansion.
-CHECK += """每项 source_table 列完整 ref/start/quote（start 明确，逐字原句）；joins、claims.sources、local_scope.sources、counterexamples.source 全用本项表零起点整数。同一精确定位仅列一次、异位置分列、全部表项均引用、无引用空表，不跨项/答卷/阶段。索引不证明事实，仍须完整原核验与反证。"""
+CHECK += """本次候选 evidence_ids 与 evidence 一一对应；local_scope.occurrences 只原样复制本候选 E: 身份，不填来源表位置。source_table 每行 id 用当前候选 source_prefix 加本表零起点序号；ref/start/quote 完整逐字。joins、claims.sources、local_scope.sources、counterexamples.source 只用该表 S: id。同一精确位置仅列一次、异位置分列、全部引用，不跨项；两类身份不能混用。
+对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、实际对象在证据内的 target、operation、affirmative、role。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -234,6 +240,7 @@ class SemanticReview(Contract):
     fields: list[FieldReview] = Field(max_length=7)
     advice_consistent: StrictBool
     local_scope: LocalScopeReview | None = None
+    direction_review: DirectionReview | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 SEMANTIC_FIELDS = (
@@ -277,6 +284,7 @@ class Check(Contract):
 
 
 class CompactCheckSource(Locator):
+    id: SourceId
     """An exact source position, resolved against the actual visible edition."""
     start: Index
 
@@ -285,7 +293,7 @@ class CompactSemanticClaim(Contract):
     assertion: Text
     fact: ObservedFact
     relation: Literal["supported", "contradicted", "unresolved"]
-    sources: list[Index] = Field(max_length=6)
+    sources: list[SourceId] = Field(max_length=6)
 
 
 class CompactFieldReview(Contract):
@@ -298,7 +306,7 @@ class CompactFieldReview(Contract):
 
 
 class CompactComparisonCounter(Contract):
-    source: Index
+    source: SourceId
     relation: Literal["qualifies", "contradicts"]
 
 
@@ -307,8 +315,8 @@ class CompactLocalScopeReview(Contract):
         "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
     ]
     boundary: Short
-    sources: list[Index] = Field(min_length=1, max_length=10)
-    occurrences: list[Index] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
+    sources: list[SourceId] = Field(min_length=1, max_length=10)
+    occurrences: list[EvidenceId] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
     counterexamples: list[CompactComparisonCounter] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
 
 
@@ -316,6 +324,7 @@ class CompactSemanticReview(Contract):
     fields: list[CompactFieldReview] = Field(max_length=7)
     advice_consistent: StrictBool
     local_scope: CompactLocalScopeReview | None = None
+    direction_review: DirectionReview | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class CompactCheck(Contract):
@@ -323,7 +332,7 @@ class CompactCheck(Contract):
     evidence_relevant: list[StrictBool] = Field(max_length=10)
     counter_relevant: list[StrictBool] = Field(max_length=8)
     checked_extent: Literal["local", "first", "recurring", "whole"]
-    joins: list[Index] = Field(default_factory=list, max_length=10)
+    joins: list[SourceId] = Field(default_factory=list, max_length=10)
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
     id: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
     semantic: CompactSemanticReview | None = None
@@ -379,16 +388,24 @@ def admit_checks(audit, packets, visible):
             row["issue"] = "duplicate_identity"
         else:
             try:
+                packet = ids[identity]
+                names = packet_identity(packet)
+                if any(key in packet and packet[key] != value for key, value in names.items()):
+                    raise ValueError("Candidate evidence identity mismatch")
                 if "source_table" in raw:
                     from .check_sources import expand_check
 
-                    check, proof = expand_check(raw, visible)
+                    check, proof = expand_check(raw, visible, ids[identity])
                     row["source_table"] = proof
                 else:
                     # Expanded locators remain valid input for the same
                     # deterministic gate, including older offline controls.
-                    check = Check.model_validate(raw)
-            except (ValidationError, ValueError):
+                    from copy import deepcopy
+
+                    expanded = deepcopy(raw)
+                    expand_occurrences(expanded, ids[identity])
+                    check = Check.model_validate(expanded)
+            except (ValidationError, ValueError, TypeError):
                 row["issue"] = "invalid_unit"
             else:
                 # This is only well-formed input to the evidence gate, not
@@ -410,7 +427,13 @@ def admit_checks(audit, packets, visible):
                     if unsafe_prose(scan, evidence_literals(bound)):
                         row["issue"] = "unsafe_unit"
                     else:
-                        row.update(disposition="received", issue=None)
+                        row.update(
+                            disposition="received", issue=None,
+                            original_evidence=[
+                                {"id": name, "source_hash": digest(source.model_dump(mode="json"))}
+                                for name, source in zip(names["evidence_ids"], bound[:len(packet["evidence"])], strict=True)
+                            ],
+                        )
                         accepted[identity] = check
         ledger.append(row)
     for identity in ids:
@@ -581,9 +604,6 @@ def bind(identity, route, candidate, core, sources, gaps, req):
             pending = "当时可知与全书判断需要分开举证"
     if candidate.kind == "question":
         pending = "尚待核实的疑问"
-    if opposite_direction(candidate.kind, *(getattr(candidate, k) for k in FINDING_TEXT)):
-        pending = CONFLICT
-        scope_recoverable = False
     values = candidate.model_dump(
         exclude={
             "premises",
@@ -627,8 +647,8 @@ def apply_check(opinion, checked):
         return "建议涉及代写或无依据预测，已移除"
     if checked.verdict == "withdrawn":
         f.status, f.reason = "withdrawn", "独立核验撤回此项意见"
-    elif opposite_direction(f.kind, checked.reason):
-        f.status, f.reason = "pending", CONFLICT
+    elif independent_text_conflict(f.model_dump(mode="json"), checked.reason):
+        f.status, f.reason = "pending", f.reason or CONFLICT
     elif (
         checked.verdict != "supported"
         or checked.checked_extent != opinion.extent
@@ -867,6 +887,17 @@ def retain_checked(
             opinion.finding.status, opinion.finding.reason = "verified", ""
     else:
         reconsider_local_scope(opinion, check, core, full_target)
+    # Bind only an actual independent audit of unchanged candidate fields.
+    # The original scope status/reason stays separate; a direction proof
+    # cannot turn any other pending state into verified.
+    audit = check.semantic
+    if audit and audit.advice_consistent and audit.direction_review:
+        fields = {item.field: item for item in audit.fields}
+        if len(fields) == len(audit.fields) and set(fields) == set(SEMANTIC_FIELDS) and all(
+            item.coverage == "complete" and item.text == getattr(opinion.finding, name)
+            for name, item in fields.items()
+        ):
+            opinion.finding.direction_proof = build_proof(opinion.finding, audit.direction_review)
     reason = apply_check(opinion, check)
     if reason:
         fail_candidate(lane, opinion.finding.id, reason)
@@ -880,6 +911,11 @@ def retain_checked(
     if semantic_issue and opinion.finding.status == "verified":
         opinion.finding.status = "pending"
         opinion.finding.reason = semantic_issue
+    if opinion.finding.status == "verified" and (
+        original_direction_conflict(opinion.finding.model_dump(mode="json"))
+        or (audit and audit.direction_review and not opinion.finding.direction_proof)
+    ):
+        opinion.finding.status, opinion.finding.reason = "pending", CONFLICT
     if opinion.finding.status == "verified":
         verify_criteria(opinion, check, background, focused)
         verify_boundaries(opinion, check, observations.get("boundaries", []), visible)
@@ -902,6 +938,10 @@ def retain_checked(
         )
     elif not opinion.finding.reason:
         opinion.finding.reason = "独立核验未完成，暂不采用此判断"
+    if opinion.finding.status != "verified":
+        # A direction closure is never a publication certificate for a held
+        # finding; the independent raw proof remains in the private receipt.
+        opinion.finding.direction_proof = None
     lane.opinions.append(opinion)
 
 
@@ -936,6 +976,7 @@ async def check_candidates(
         if route == "independent":
             hidden.add("dimension")
         packet = {"id": op.finding.id, **candidate.model_dump(mode="json", exclude=hidden)}
+        packet.update(packet_identity(packet))
         # Keep the draft receipt intact. Ask for the proof required by the actual claim.
         packet["extent"] = op.extent
         if op.extent == "first":

@@ -8,6 +8,7 @@ from test_bounded_protocol import captured
 from test_revisions import edit
 
 from app.editorial.assessment import CHECK, Candidate, Check, Checks, admit_checks
+from app.editorial.check_identity import source_id
 from app.editorial.check_sources import expand_check
 from app.editorial.policy import Rate, digest, packed
 from app.editorial.reading import Span
@@ -47,7 +48,7 @@ def compactify(raw, payload=None):
             loc["start"] = matches[0]
         if loc not in table:
             table.append(loc)
-        return table.index(loc)
+        return source_id(value["id"], table.index(loc))
 
     value["joins"] = [ref(loc) for loc in value.get("joins", [])]
     if audit := value.get("semantic"):
@@ -58,7 +59,7 @@ def compactify(raw, payload=None):
             local["sources"] = [ref(loc) for loc in local["sources"]]
             for counter in local.get("counterexamples", []):
                 counter["source"] = ref(counter["source"])
-    value["source_table"] = table
+    value["source_table"] = [{"id": source_id(value["id"], i), **loc} for i, loc in enumerate(table)]
     return value
 
 
@@ -160,7 +161,7 @@ def test_invalid_reference_shape_cannot_cross_candidate(arm):
     elif arm == "duplicate":
         bad["source_table"].append(deepcopy(bad["source_table"][0]))
     elif arm == "unused":
-        bad["source_table"].append({"ref": "p1", "start": 0, "quote": P1})
+        bad["source_table"].append({"id": source_id(raw["id"], 2), "ref": "p1", "start": 0, "quote": P1})
     elif arm == "mixed-locator":
         bad["joins"] = [deepcopy(bad["source_table"][0])]
     elif arm == "missing-start":

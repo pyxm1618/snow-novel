@@ -131,11 +131,17 @@ def checked_projection(audit, candidates, visible):
             row["semantic"] = {
                 "fields": fields,
                 "advice_consistent": review.advice_consistent,
+                **({"direction_review_hash": digest(review.direction_review.model_dump(mode="json"))}
+                   if review.direction_review else {}),
                 "local_scope": {
                     "field": local.field,
                     "boundary_hash": digest(local.boundary),
                     **sources(local.sources),
                     "occurrences": local.occurrences,
+                    "occurrence_ids": [
+                        entry["original_evidence"][index]["id"]
+                        for index in local.occurrences
+                    ] if local.occurrences is not None else None,
                     "counterexamples": [
                         {"reported_relation": item.relation, **sources([item.source])}
                         for item in local.counterexamples
@@ -178,6 +184,9 @@ def verified_explanation(text, findings, status):
     literals = [e.quote for f in findings if f.status == "verified" for e in f.evidence + f.counter]
     if text in admitted or text in literals:
         return text
+    from .direction_proof import verified_proof
+    if len(findings) == 1 and verified_proof(findings[0].model_dump(mode="json")):
+        return findings[0].priority_reason
     priorities = list(dict.fromkeys(f.priority_reason for f in findings if f.status == "verified"))
     return status + ("：" + "；".join(priorities) if priorities else "")
 

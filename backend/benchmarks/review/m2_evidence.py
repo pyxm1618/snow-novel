@@ -20,6 +20,7 @@ from app.editorial.assessment import (
     bind,
     retain_checked,
 )
+from app.editorial.check_identity import packet_identity
 from app.editorial.contracts import ReviewRequest
 from app.editorial.evidence_projection import checked_projection
 from app.editorial.policy import digest
@@ -148,6 +149,7 @@ class EvidenceAudit:
             **candidate.model_dump(mode="json"),
             "extent": opinion.extent,
         }
+        expected_packet.update(packet_identity(expected_packet))
         checked_inputs = inputs
         visible = [*core, *sources]
         stage = "check"

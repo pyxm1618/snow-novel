@@ -407,6 +407,21 @@ class OfflineEditor:
 
             if "read_checks" not in answer:
                 answer["read_checks"] = synthetic_read_checks(payload)
+        if name == "Checks":
+            # Legacy test builders return explicit full locators and ordinal
+            # occurrences. This fixture emits the current wire E names;
+            # malformed/current compact responses remain unmodified.
+            from app.editorial.check_identity import evidence_id
+            for row in answer.get("checks", []):
+                if not isinstance(row, dict) or "source_table" in row:
+                    continue
+                semantic = row.get("semantic")
+                local = semantic.get("local_scope") if isinstance(semantic, dict) else None
+                if isinstance(local, dict) and isinstance(local.get("occurrences"), list):
+                    local["occurrences"] = [
+                        evidence_id(row["id"], i) if type(i) is int and i >= 0 else i
+                        for i in local["occurrences"]
+                    ]
         if self.malformed_at == len(self.calls):
             answer = {"malformed": True}
         return httpx.Response(

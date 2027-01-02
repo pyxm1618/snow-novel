@@ -538,13 +538,25 @@ def check_report(report):
     ):
         if unsafe_prose(report.get(key)):
             raise ModelFailure(UNSAFE)
+    from .direction_proof import (
+        independent_text_conflict,
+        original_direction_conflict,
+        verified_proof,
+    )
+
     front = {entry["id"]: entry for entry in report.get("front", [])}
     for finding in report["findings"]:
         sources = [e["quote"] for e in finding["evidence"] + finding["counter"]]
-        if unsafe_prose(finding, sources) or unsafe_prose(front.get(finding["id"]), sources):
+        if unsafe_prose({k: v for k, v in finding.items() if k != "direction_proof"}, sources) or unsafe_prose(front.get(finding["id"]), sources):
             raise ModelFailure(UNSAFE)
-        if finding["status"] == "verified" and opposite_direction(
-            finding["kind"], finding["reason"], *(finding[k] for k in FINDING_TEXT)
+        if finding["status"] == "verified" and (
+            (finding.get("direction_proof") and not verified_proof(finding))
+            or original_direction_conflict(finding)
+            or (
+                independent_text_conflict(finding, finding["reason"])
+                if finding.get("direction_proof")
+                else opposite_direction(finding["kind"], finding["reason"], *(finding[k] for k in FINDING_TEXT))
+            )
         ):
             raise ModelFailure(CONFLICT)
     directions = {f["id"]: f["kind"] for f in report["findings"]}

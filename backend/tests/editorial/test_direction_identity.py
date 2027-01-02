@@ -1,0 +1,253 @@
+"""New synthetic controls: actual HTTP/PG and identical candidate replay."""
+from copy import deepcopy
+
+import pytest
+from test_bounded_protocol import captured, fixture_candidate, locator
+from test_revisions import edit
+
+from app.editorial.author_prose import opposite_direction
+from app.editorial.check_identity import source_id
+from app.editorial.direction_proof import verified_proof
+from benchmarks.review.m2_check_controls import source_table_control
+
+P1 = "石门槛上有一道水痕。"
+P2 = "第二页画着一枚圆印，旁边另有页码注释。"
+P3 = "册页末另记着一行日期。"
+NEG = "我不希望作者删去水痕。"
+OPPOSITE = "我希望作者删去水痕。"
+TWO = "水痕最好保留，删去旁边的注释。"
+HYP = "假如把水痕删掉，暗示也会消散。"
+
+
+def anchor(item, i, text):
+    return {"evidence_id": item["evidence_ids"][i], "quote": text}
+
+
+def segment(text, statement, action, affirmative, target, role="advice", context=None):
+    return {"text": text, "action": {
+        "statement": statement, "operation": action, "affirmative": affirmative,
+        "target": target, "role": role, "context": context,
+    }}
+
+
+@pytest.mark.parametrize("arm", [
+    "negative", "negative-other-form", "different-object", "hypothesis", "conditional",
+    "opposite", "missing-proof", "wrong-target", "wrong-text", "uncovered-field",
+    "contradiction", "advice-inconsistent", "real-counter", "extent-hold",
+    "new-reason", "new-grade", "new-placement", "embedded-opposite", "false-context",
+    "missing-anchor", "quotation", "unsafe",
+])
+async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
+    quote_line = "纸边批注写着删去水痕。" if arm == "quotation" else P3
+    current = await edit(manuscript, P1, P2, quote_line)
+    base = provider.answer
+    text = {
+        "negative-other-form": "把水痕删掉并不可取。",
+        "different-object": TWO,
+        "opposite": OPPOSITE,
+        "embedded-opposite": NEG + OPPOSITE,
+        "hypothesis": NEG,
+        "conditional": "若仍要借水痕制造暗示，我不希望作者删去水痕。",
+    }.get(arm, NEG)
+    # Independently generated controls known to trigger the old lexical stop.
+    assert opposite_direction("keep", text)
+    positive = arm in {"negative", "negative-other-form", "different-object", "hypothesis", "conditional", "quotation", "new-grade"}
+
+    def answer(name, payload, system):
+        reply = base(name, payload, system)
+        if name == "Draft":
+            for item in reply["candidates"]:
+                fixture_candidate(item, payload["core"])
+                item.update(judgment="门槛的细节提供余韵", effect="细节让空间具体",
+                            direction="检查门槛的细节", cost="会减弱余韵",
+                            priority_reason="细节有叙述价值", kind="keep")
+                if "商业网文编辑。" in system:
+                    item["direction"] = text
+                    item["evidence"] = [locator(payload["core"], 0), locator(payload["core"], 1)]
+                    if arm == "hypothesis":
+                        item["effect"] = HYP
+                    if arm == "quotation":
+                        item["evidence"].append(locator(payload["core"], 2))
+                        item["effect"] = "纸边的“删去水痕”形成反差。"
+                    if arm == "false-context":
+                        item["effect"] = HYP
+                    if arm == "uncovered-field":
+                        item["priority_reason"] = OPPOSITE
+                    if arm == "extent-hold":
+                        item.update(extent="whole", judgment="全书始终具有这一效果")
+                    if arm == "unsafe":
+                        item["alternative"] = "直接改写成：“青灯落下，长街突然开口。”"
+        if name == "Checks":
+            for item, check in zip(payload["candidates"], reply["checks"], strict=True):
+                check["premises"] = []
+                check["reason"] = "原文本次已独立对照"
+                if not item["id"].startswith("commercial.") or arm == "missing-proof":
+                    continue
+                primary = anchor(item, 0, "水痕")
+                secondary = anchor(item, 1, "页码注释")
+                fields = [{"field": "direction", "segments": [
+                    segment(text, text, "remove", arm == "opposite", primary)
+                ]}]
+                if arm == "different-object":
+                    fields[0]["segments"] = [
+                        segment("水痕最好保留，", "水痕最好保留", "keep", True, primary),
+                        segment("删去旁边的注释。", "删去旁边的注释", "remove", True, secondary),
+                    ]
+                if arm == "conditional":
+                    fields[0]["segments"] = [
+                        segment(text, "我不希望作者删去水痕。", "remove", False, primary,
+                                "conditional", "若仍要借水痕制造暗示，")
+                    ]
+                if arm == "hypothesis":
+                    fields.append({"field": "effect", "segments": [
+                        segment(HYP, "把水痕删掉", "remove", True, primary,
+                                "hypothesis", "暗示也会消散")
+                    ]})
+                if arm == "quotation":
+                    fields.append({"field": "effect", "segments": [
+                        segment(item["effect"], "删去水痕", "remove", True,
+                                anchor(item, 2, "删去水痕"), "quotation")
+                    ]})
+                if arm == "embedded-opposite":
+                    fields[0]["segments"][0]["action"]["statement"] = NEG
+                if arm == "false-context":
+                    fields.append({"field": "effect", "segments": [
+                        segment(HYP, "把水痕删掉", "remove", True, primary, "hypothesis", "不存在的条件")
+                    ]})
+                if arm == "missing-anchor":
+                    fields[0]["segments"][0]["action"]["target"]["quote"] = "石榴"
+                if arm == "wrong-target":
+                    fields[0]["segments"][0]["action"]["target"]["evidence_id"] = source_id(item["id"], 0)
+                if arm == "wrong-text":
+                    fields[0]["segments"][0]["text"] += "变动"
+                if arm == "contradiction":
+                    fields.append({"field": "priority_reason", "segments": [
+                        segment(item["priority_reason"], item["priority_reason"], "remove", True, primary)
+                    ]})
+                check["semantic"]["direction_review"] = {"primary": primary, "fields": fields}
+                if arm == "advice-inconsistent":
+                    check["semantic"]["advice_consistent"] = False
+                if arm == "real-counter":
+                    field = next(f for f in check["semantic"]["fields"] if f["field"] == "effect")
+                    field["claims"] = [{
+                        "assertion": field["text"], "relation": "contradicted",
+                        "fact": {"subject": "石门槛", "predicate": "有", "object": "水痕",
+                                 "time": "此刻", "channel": "objective", "positive": False},
+                        "sources": [locator(payload["core"], 2)],
+                    }]
+                if arm == "new-reason":
+                    check["reason"] = OPPOSITE
+                if arm == "extent-hold":
+                    check["checked_extent"] = "whole"
+        if name == "Grading":
+            for grade in reply["assessments"]:
+                grade["reason"] = OPPOSITE if arm == "new-grade" and payload["verified"][0]["id"].startswith("commercial.") else "细节为阅读留下余韵。"
+        if name == "Selection":
+            entries = {entry["id"]: entry for entry in payload["entries"]}
+            for row in reply["placements"]:
+                # Reuse exact independently checked suspicious field only.
+                row["reason"] = (OPPOSITE if arm == "new-placement" else entries[row["id"]]["direction"]) if row["id"].startswith("commercial.") else entries[row["id"]]["priority_reason"]
+        return reply
+
+    provider.answer = answer
+    report, trace = await captured(current, provider, monkeypatch, tmp_path, "direction-role-" + arm)
+    literary = next(f for f in report["findings"] if f["route"] == "literary")
+    assert literary["status"] == "verified" and literary["id"] in report["first_screen"]
+    commercial = [f for f in report["findings"] if f["route"] == "commercial"]
+    if arm == "unsafe":
+        assert not commercial
+    else:
+        (finding,) = commercial
+        assert finding["status"] == ("verified" if positive else "pending"), finding
+        assert (finding["id"] in report["first_screen"]) == positive
+        if positive:
+            assert verified_proof(finding)
+            amended = deepcopy(finding)
+            amended["direction"] += "修改"
+            assert not verified_proof(amended)
+        if arm == "real-counter":
+            assert P3 in [e["quote"] for e in finding["counter"]]
+        if arm == "extent-hold":
+            assert finding["reason"] != "意见标签与明确的取舍建议相反，暂不作定论，请复核"
+    assert all((g["score"] is not None) == (positive and arm != "new-grade") for g in report["assessments"] if g["route"] == "commercial")
+    assert trace["reports"][0]["first_screen"] == report["first_screen"]
+
+
+@pytest.mark.parametrize("arm", [
+    "different-count", "reordered", "wrong-kind", "cross-candidate", "duplicate",
+    "missing", "partial", "wrong-source-role", "cross-source", "unused", "no-continuity",
+    "counter", "wrong-offset",
+])
+async def test_actual_typed_occurrences(manuscript, provider, monkeypatch, tmp_path, arm):
+    current = await edit(manuscript, P1, P2, P3)
+    base = provider.answer
+    positive = arm in {"different-count", "reordered"}
+
+    def answer(name, payload, system):
+        reply = base(name, payload, system)
+        if name == "Draft":
+            for item in reply["candidates"]:
+                fixture_candidate(item, payload["core"])
+                item.update(judgment="两处物件使记录具体", kind="keep",
+                            condition="仅限所列两处", effect="物件提供实物感")
+                if "商业网文编辑。" in system:
+                    item["evidence"] = [locator(payload["core"], 0), locator(payload["core"], 2)]
+                    item["comparison_occurrences"] = [1, 0]
+        if name == "Checks":
+            for i, (item, check) in enumerate(zip(payload["candidates"], reply["checks"], strict=True)):
+                check["premises"] = []
+                if item["id"].startswith("commercial."):
+                    rows = payload["core"]
+                    check["semantic"]["local_scope"] = {
+                        "field": "condition", "boundary": "仅限所列两处",
+                        "sources": [locator(rows, j) for j in (2, 0, 1)],
+                        "occurrences": [1, 0],
+                        "counterexamples": [{"source": locator(rows, 1), "relation": "qualifies"}],
+                    }
+                    if arm == "no-continuity":
+                        check["semantic"]["local_scope"]["sources"] = [locator(rows, 0), locator(rows, 2)]
+                        check["semantic"]["local_scope"]["counterexamples"] = []
+                    if arm == "counter":
+                        check["semantic"]["local_scope"]["counterexamples"][0]["relation"] = "contradicts"
+                    if arm == "wrong-offset":
+                        check["semantic"]["local_scope"]["sources"][0]["start"] += 1
+                    unit = source_table_control(check)
+                    local = unit["semantic"]["local_scope"]
+                    if arm == "reordered":
+                        unit["source_table"].reverse()
+                        local["occurrences"].reverse()
+                    elif arm == "wrong-kind":
+                        local["occurrences"] = [source_id(item["id"], 0), source_id(item["id"], 1)]
+                    elif arm == "cross-candidate":
+                        from app.editorial.check_identity import evidence_id
+                        local["occurrences"] = [item["evidence_ids"][0], evidence_id("other.candidate", 1)]
+                    elif arm == "duplicate":
+                        local["occurrences"] = [item["evidence_ids"][0]] * 2
+                    elif arm == "missing":
+                        del local["occurrences"]
+                    elif arm == "partial":
+                        local["occurrences"] = item["evidence_ids"][:1]
+                    elif arm == "wrong-source-role":
+                        local["sources"][0] = item["evidence_ids"][0]
+                    elif arm == "cross-source":
+                        local["sources"][0] = source_id("other.candidate", 0)
+                    elif arm == "unused":
+                        unit["source_table"].append({"id": source_id(item["id"], 3), **locator(rows, 0, "石门槛")})
+                    reply["checks"][i] = unit
+        if name == "Grading":
+            for grade in reply["assessments"]:
+                grade["reason"] = "物件细节提供实物感。"
+        return reply
+
+    provider.answer = answer
+    report, trace = await captured(current, provider, monkeypatch, tmp_path, "typed-occurrence-" + arm)
+    literary = next(f for f in report["findings"] if f["route"] == "literary")
+    commercial = next(f for f in report["findings"] if f["route"] == "commercial")
+    assert literary["status"] == "verified"
+    assert commercial["status"] == ("verified" if positive else "pending"), commercial
+    assert (commercial["id"] in report["first_screen"]) == positive
+    assert all((g["score"] is not None) == positive for g in report["assessments"] if g["route"] == "commercial")
+    if positive:
+        assert [e["quote"] for e in commercial["evidence"]] == [P1, P3]
+        assert P2 in [e["quote"] for e in commercial["counter"]]
+    assert trace["reports"][0]["first_screen"] == report["first_screen"]

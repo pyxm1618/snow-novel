@@ -9,6 +9,7 @@ from pydantic import Field, PrivateAttr, StringConstraints, ValidationError, fie
 from .assessment import ObservedFact, ReviewLane
 from .author_prose import CONFLICT, opposite_direction, unsafe_prose
 from .contracts import Contract, Evidence, Text
+from .direction_proof import independent_text_conflict
 from .events import attributed_source, events, shared_event, story_time, time_supports
 from .evidence_projection import grade_submission, selection_projection
 from .first_read import Short
@@ -493,7 +494,11 @@ def reconcile_selection(answer, group, *, final=True, opinions=None, grade_facts
     conflicts = [
         Dispute(ids=[p["id"]], reason=CONFLICT)
         for p in group
-        if p["id"] not in disputed and opposite_direction(p.get("kind"), reasons[p["id"]])
+        if p["id"] not in disputed and (
+            independent_text_conflict(opinions[p["id"]].finding.model_dump(mode="json"), reasons[p["id"]])
+            if opinions and p["id"] in opinions
+            else opposite_direction(p.get("kind"), reasons[p["id"]])
+        )
     ]
     held = disputed | {d.ids[0] for d in conflicts}
     eligible = [p for p in group if p["id"] not in held]
@@ -732,7 +737,7 @@ def merge_duplicates(items, assessments, nominations):
     for op in items:
         signature = digest(
             [
-                op.finding.model_dump(mode="json", exclude={"id"}),
+                op.finding.model_dump(mode="json", exclude={"id", "direction_proof"}),
                 [f.model_dump() for f in op.facts],
                 op.perspective,
                 op.extent,

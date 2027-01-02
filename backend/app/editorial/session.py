@@ -28,6 +28,9 @@ def bound_semantic_echoes(answer, payload):
         audit = check.get("semantic")
         if not audit:
             continue
+        # Direction review is private, and its only admitted projection is
+        # exact original candidate text and bound evidence, verified below.
+        audit.pop("direction_review", None)
         proof = audit.get("local_scope")
         if proof and proof["boundary"] in candidate.get(proof["field"], ""):
             proof["boundary"] = ""
