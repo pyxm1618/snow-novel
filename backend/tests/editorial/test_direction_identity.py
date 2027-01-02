@@ -192,13 +192,26 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
     if arm == "negative":
         revised = await trigger(current, report, target_id=commercial[0]["id"],
                                 kind="challenge", message="请重新核对原判断。")
-        assert revised["status"] == "complete", revised.get("error")
+        # Existing adjudication contract explicitly retains a gap for
+        # an unknown decision; publishing honest partial is required.
+        assert revised["status"] == "partial" and revised["error"] is None
+        assert "反证不足，争议保留" in revised["gaps"]
         assert revised["verdict"]["decision"] == "unknown"
         surviving = next(f for f in revised["findings"] if f["id"] == commercial[0]["id"])
         assert surviving["direction_proof"] == commercial[0]["direction_proof"]
         assert verified_proof(surviving)
         assert revised["first_screen"] == report["first_screen"]
         assert revised["assessments"] == report["assessments"]
+        client, book, _ = current
+        history = (await client.get(f"{book}/reviews/{report['run_id']}/history")).raise_for_status().json()
+        assert history[0]["findings"] == report["findings"]
+        assert history[0]["assessments"] == report["assessments"]
+        import json
+        import os
+        from pathlib import Path
+        if target := os.environ.get("SNOW_BOUNDED_EVIDENCE"):
+            with (Path(target) / "direction-role-negative-history.json").open("x") as out:
+                json.dump({"first_run": report["run_id"], "child": revised, "history": history}, out, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("arm", [
