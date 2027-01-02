@@ -1104,6 +1104,16 @@ async def publish(session, lanes, required_routes, *, revision_order=None, suspe
             "pending": pending,
             "score_holds": ranked.held_scores,
             "report_hash": digest(report),
+            **({"first_review_counts": {
+                "original_candidates": sum(len(lane.original_dispositions) for lane in lanes),
+                "original_verified": sum(sum(v == "verified" for v in lane.original_dispositions.values())
+                                         for lane in lanes),
+                "revision_attempted": sum(len(lane.revision_dispositions) for lane in lanes),
+                "revision_retained": sum(sum(v == "retained" for v in lane.revision_dispositions.values())
+                                         for lane in lanes),
+                "omission_retained": sum(len(lane.omission_ids) for lane in lanes),
+                "omission_ids": sorted(i for lane in lanes for i in lane.omission_ids),
+            }} if all(lane.collect_revisions for lane in lanes) else {}),
         },
     )
     return report

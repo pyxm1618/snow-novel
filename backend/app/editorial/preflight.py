@@ -3,7 +3,7 @@
 from decimal import Decimal
 
 from .anchors import adjoining_text
-from .assessment import CHECK, QUERY, SCORE, Checks, Draft, Grading, draft_instruction
+from .assessment import QUERY, SCORE, Draft, Grading, check_contract, draft_instruction
 from .discovery import form_checks, local_checks, needs_forms, standards
 from .first_read import Contrast, Impression, ReadIntake, read_instruction
 from .gateway import serialize
@@ -55,7 +55,7 @@ def fixed_requests(session, scope, batches, routes):
             )
         discovery = instruction(READ_AUDIT + "\n" + QUERY, ReadDiscovery)
         draft = instruction(draft_instruction(session, route), Draft)
-        verify = instruction(CHECK, Checks)
+        verify = instruction(*check_contract(session))
         previous = prefix[-1] if prefix else []
         for part in batches:
             observations = {"reread_turns": []}

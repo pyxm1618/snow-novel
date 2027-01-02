@@ -383,7 +383,8 @@ class EvidenceAudit:
                 "start": repair.start, "end": repair.end, "removed_hash": digest(repair.text),
                 "core_hash": digest(repair.core_assertion)}
         prep = [s for s in self.trace["seals"] if s.get("stage") == "first_revision_prepared" and s.get("origin") == identity]
-        require(prep == [{"stage": "first_revision_prepared", **base}], "Original revision identity changed")
+        require(len(prep) == 1 and {k: v for k, v in prep[0].items() if k != "recorded_at"}
+                == {"stage": "first_revision_prepared", **base}, "Original revision identity changed")
         try:
             new = bind(identity, original.finding.route, action.revised, action.core, action.sources,
                        [], self.request, permit_gap_admission=False)
@@ -428,7 +429,9 @@ class EvidenceAudit:
                     status, result = "retained", new
         else:
             require(identity not in self.revision_checks, "Invalid revised draft received a check")
-        require(event == {"stage": "first_revision_result", **base, "status": status}, "Revision outcome differs from evidence")
+        require({k: v for k, v in event.items() if k != "recorded_at"}
+                == {"stage": "first_revision_result", **base, "status": status},
+                "Revision outcome differs from evidence")
         return result
 
     def replay_prefix(self, opinion):

@@ -92,11 +92,13 @@ extent 表示实际论断的覆盖范围，不表示证据数量。仅比较当�
 查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，所有真实缺口均保留，不为确认意见而删减。可完整结构化的缺口用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；不清楚或不能完整结构化的实际缺口保留在 gaps（私有自报文字）。同一实际缺口不需重复两份。没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
 criterion_ids 只列该意见直接回答的 task.standards 的 id，不能以同路代替同一问题。专项没有证据时明确写明所缺材料。
 task.inspection_items 每项在 inspections 中交一次检查结果及理由。无适用项目时交空数组。
-返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。
-若有限比较需引用区间外的独立反证或限定，原草案先提交 comparison_plan：subject/change 为原意见中实际对象及变化、start/end 为本体首末必要原文锚点；outside 逐项指向原 counter 的零基索引，写独立事实、用途与最终 condition 中逐字保留的限制。不得事后缩范围或把依赖中间过程的依据标成区间外。无明确计划按原连续范围严格核验。"""
+返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。"""
 CROSS = """在同一承诺或相似处境下比较机会，不能仅据出场或字数。逐处查谁决定、谁执行、谁可否决、谁承担代价。
 比较前态、上次和本次；寻找最强例外、未入组场景、倒叙和刻意暂停。注意沉默、省称、未推进和仍有实质作用的重复。
 去掉中间一次，现有信息和阅读体验会失去什么？只判已查处，不能将未标注场景当作没有机会。"""
+DRAFT_FIRST_REVIEW = DRAFT + """
+若有限比较需引用区间外的独立反证或限定，原草案先提交 comparison_plan：subject/change 为原意见中实际对象及变化、start/end 为本体首末必要原文锚点；outside 逐项指向原 counter 的零基索引，写独立事实、用途与最终 condition 中逐字保留的限制。不得事后缩范围或把依赖中间过程的依据标成区间外。无明确计划按原连续范围严格核验。"""
+
 CHECK = """你是证据核验编辑。本次不评分，不改写意见。逐条检查事实、判断与建议。每个候选 ID 只返回一次。
 依据原文和上下句核实每条 premise，分清事实、转述、谎言、回忆、否定范围、时间与先后。本人没做不代表无人做。
 同场不代表看到，送出不代表收到、读过或相信，未见不代表事后未被告知。保密可能是在守诺。注意同名异人及例外。
@@ -112,6 +114,7 @@ CHECK += """
 # source location and all semantic gates are exactly the same after expansion.
 CHECK += """本次候选 evidence_ids 与 evidence 一一对应；premises.source 和 comparison_occurrences 已映射为本候选 E:，无效原序号标 null，不补造；local_scope.occurrences 只原样复制本候选 E: 身份，不填来源表位置。source_table 每行 id 用当前候选 source_prefix 加本表零起点序号；ref/start/quote 完整逐字。joins、claims.sources、local_scope.sources、counterexamples.source 只用该表 S: id。同一精确位置仅列一次、异位置分列、全部引用，不跨项；两类身份不能混用。
 对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、其内唯一原样 operation_text、实际对象在证据内的 target、operation、affirmative、role；statement 必须覆盖原文中该动作的完整独立句或可唯一划定的主分句（包括动作前后全部原样语境、真实算子；尾标点可保留或省略）。明确条件保留完整条件前缀为 context；同句多动作只允许可分别定位的完整独立分句，不能可靠划定则待核。不从任意切段省略前后作用域、合并相反动作或跨句；operation_text 必须是该原动作。否定给 statement 内与动作词不重叠、完整可核的确切否定算子 polarity_text（不是任意普通词或包含其他谓词的大段），不得跨独立语句、其他动作/立场；不能可靠确认则待核，不靠自报布尔值。每字段原样segments拼回全文，操作性action须按全文实际原动作顺序逐一覆盖，不得切段漏任何动作。target.quote 不仅应在原E证中，也须是本statement实际动作对象中唯一明确的原样字面（具体完整对象、明确对象末端原词，或完整实际对象与原E证之间唯一不可再延长的原样字面重叠；完整宾语参与冲突判断），不以邻近事物或另一处同名定位冒充不同对象。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
+CHECK_BASE = CHECK
 CHECK += """
 仅对原候选已提交 comparison_plan 且确有同版、同授权范围、独立的外部反证/限定时，local_scope.plan_audit 原样复制 comparison_plan_id、独立确认本体起止与对象变化。local_scope.sources 必须连续覆盖原计划的实际本体全部首末码点与中间文字、所有本体 E 观察及反证，不能缩短。outside 每项按原 counter_index，source 与原反证同位置，context 给实际本地完整可见语境（均 S:）；独立核对该事实及最终 condition 的真实限制、person/action/time/negation/reported_speech/speaker。若外部事实与比较存在必要中间过程、先后、因果、持续、首次或无例外依赖，dependency 为 requires_continuity；不确定为 uncertain，不能标 independent。反证若真正推翻核心须 relation=contradicts，不能改标签或忽略。无据不放行。"""
 CHECK += """
@@ -385,6 +388,50 @@ class Checks(Contract):
         return value
 
 
+def legacy_schema(document, remove):
+    """Keep the exact original contract for modes outside the new full review."""
+    for definition, property_name in remove:
+        node = document if definition is None else document["$defs"][definition]
+        del node["properties"][property_name]
+    definitions = document.get("$defs", {})
+    reachable = set()
+
+    def visit(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("$ref"), str) and node["$ref"].startswith("#/$defs/"):
+                name = node["$ref"].partition("#/$defs/")[2]
+                if name not in reachable:
+                    reachable.add(name)
+                    visit(definitions[name])
+            for k, child in node.items():
+                if k != "$defs":
+                    visit(child)
+        elif isinstance(node, list):
+            for child in node:
+                visit(child)
+
+    visit(document)
+    document["$defs"] = {k: v for k, v in definitions.items() if k in reachable}
+    return document
+
+
+class LegacyChecks(Checks):
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        return legacy_schema(Checks.model_json_schema(*args, **kwargs),
+                             [("CompactSemanticReview", "repair"),
+                              ("CompactLocalScopeReview", "plan_audit")])
+
+
+# Retain the wire name and normal raw-Check intake rules under the original
+# schema variant; no separate model endpoint or relaxed validator.
+LegacyChecks.__name__ = "Checks"
+
+
+def check_contract(session):
+    return (CHECK, Checks) if session.request.mode == "full" else (CHECK_BASE, LegacyChecks)
+
+
 def admit_checks(audit, packets, visible):
     """Unique exact identity + strict typed child, never manufacture approval.
 
@@ -552,6 +599,7 @@ class ReviewLane:
     revision_tasks: dict = field(default_factory=dict)
     revision_dispositions: dict = field(default_factory=dict)
     original_catalog: dict = field(default_factory=dict)
+    original_dispositions: dict = field(default_factory=dict)
     omission_attempted: bool = False
     omission_ids: set = field(default_factory=set)
 
@@ -835,7 +883,11 @@ def draft_instruction(session, route, cross=False):
         role += "只交开放审读发现，无特别意见可留空，不按预设维度填表。"
     if session.request.scope == "outline":
         role += "仅评价大纲的承接、动机和出场条件。所有内容都是计划，不可断定已经发生。"
-    return role + DRAFT + (CROSS if cross else "") + packed(Candidate.model_json_schema()).decode()
+    full = session.request.mode == "full"
+    candidate_schema = Candidate.model_json_schema()
+    if not full:
+        candidate_schema = legacy_schema(candidate_schema, [(None, "comparison_plan")])
+    return role + (DRAFT_FIRST_REVIEW if full else DRAFT) + (CROSS if cross else "") + packed(candidate_schema).decode()
 
 
 async def judge_batch(
@@ -1040,6 +1092,7 @@ async def check_candidates(
     if not candidates:
         return
     route = lane.route
+    check_prompt, check_schema = check_contract(session)
     observations = inputs["observations"]
     background = inputs["task"]
     packets = []
@@ -1055,16 +1108,16 @@ async def check_candidates(
             limited = cut_inputs(op, candidate, core, sources, observations, background)
             if limited is not None:
                 limited, allowed = limited
-                prompt = CHECK + "仅按封存的实际截止点判断新增信息，标准本身不得作证。"
+                prompt = check_prompt + "仅按封存的实际截止点判断新增信息，标准本身不得作证。"
                 if op.first_gap_dependencies:
                     prompt += GAP_CHECK
                 payload = {**limited, "candidates": [packet]}
                 cut_stage = "omission_cut_check" if phase == "omission" else "cut_check"
                 if planner := getattr(session, "plan_resources", None):
                     await planner(route, "cut." + op.finding.id,
-                                  [(cut_stage, op.finding.id, prompt, payload, Checks)])
+                                  [(cut_stage, op.finding.id, prompt, payload, check_schema)])
                 audit, call = await session.invoke(
-                    route, cut_stage, op.finding.id, prompt, payload, Checks,
+                    route, cut_stage, op.finding.id, prompt, payload, check_schema,
                 )
                 checks, ledger = admit_checks(audit, [packet], allowed)
                 record_check_gaps(lane, ledger)
@@ -1093,7 +1146,7 @@ async def check_candidates(
             packets.append(packet)
     by_id = {op.finding.id: op for op, _ in candidates}
     planned = list(check_batches(
-        session.rate, instruction(CHECK, Checks), inputs,
+        session.rate, instruction(check_prompt, check_schema), inputs,
         groups(packets, session.rate.input_limit // 4),
     ))
     stage = {"first_revision": "first_revision_check", "omission": "omission_check"}.get(
@@ -1101,12 +1154,12 @@ async def check_candidates(
     )
     if planned and (planner := getattr(session, "plan_resources", None)):
         await planner(route, "checks." + key, [
-            (stage, f"{key}.{i}", CHECK, {**inputs, "candidates": group}, Checks)
+            (stage, f"{key}.{i}", check_prompt, {**inputs, "candidates": group}, check_schema)
             for i, group in enumerate(planned)
         ])
     for i, group in enumerate(planned):
         payload = {**inputs, "candidates": group}
-        audit, call = await session.invoke(route, stage, f"{key}.{i}", CHECK, payload, Checks)
+        audit, call = await session.invoke(route, stage, f"{key}.{i}", check_prompt, payload, check_schema)
         checks, ledger = admit_checks(audit, group, [*core, *sources])
         record_check_gaps(lane, ledger)
         await session.record(

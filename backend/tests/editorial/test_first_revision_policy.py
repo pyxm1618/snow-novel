@@ -121,3 +121,13 @@ async def test_one_first_revision_actual_independent_requests(arm):
         assert event["original_status"] == "pending" and event["status"] == "retained"
         assert event["before_hash"] == digest(original.model_dump(mode="json"))
         assert len(lane.opinions) == 1
+
+
+def test_non_full_focused_wire_matches_original_f2_contract():
+    from app.editorial.assessment import check_contract, draft_instruction
+    from app.editorial.session import instruction
+
+    session = SimpleNamespace(request=SimpleNamespace(mode="focused", scope="chapter"))
+    prompt, schema = check_contract(session)
+    assert digest(instruction(prompt, schema)) == "37fce553eb56f3ce910db4b765a30b7fdf2ae7eaa2f73635b4f56f702059e9ed"
+    assert digest(draft_instruction(session, "focused")) == "002957be32d731b6c7d16593d24dc3987fd112011b0e357ee625f19079cbf25a"

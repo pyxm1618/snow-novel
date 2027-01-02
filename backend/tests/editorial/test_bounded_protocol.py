@@ -56,8 +56,15 @@ async def captured(manuscript, provider, monkeypatch, tmp_path, label, *, verify
     report = await begin(manuscript, **opts)
     client, path, chapter = manuscript
     trace = (await client.get(path + "/reviews/" + report["run_id"] + "/trace")).raise_for_status().json()
-    assert report["status"] in {"partial", "complete"}, report.get("error")
     capture = {"report": report, "trace": trace, "wire": sent}
+    # Capture actual artifacts even if the later independent measurement or
+    # product terminal state rejects the result. Never overwrite the raw run.
+    import os
+    from pathlib import Path
+    if target := os.environ.get("SNOW_BOUNDED_EVIDENCE"):
+        with (Path(target) / (label + ".json")).open("x") as out:
+            json.dump({"chapter": chapter, **capture}, out, ensure_ascii=False)
+    assert report["status"] in {"partial", "complete"}, report.get("error")
     _, plan, _ = prepare(tmp_path)
     req = ReviewRequest.model_validate(report["request"])
     edition = {**chapter, "volume_id": None}
@@ -71,13 +78,6 @@ async def captured(manuscript, provider, monkeypatch, tmp_path, label, *, verify
         audit = EvidenceAudit(chapter, report, trace, sent)
         for finding in report["findings"]:
             audit.verify(finding)
-    # Preserve full synthetic original wire and exact report in the utility's
-    # test output, not in the author's public trace or actual production data.
-    import os
-    from pathlib import Path
-    if target := os.environ.get("SNOW_BOUNDED_EVIDENCE"):
-        with (Path(target) / (label + ".json")).open("x") as out:
-            json.dump({"chapter": chapter, **capture}, out, ensure_ascii=False)
     return report, trace
 
 

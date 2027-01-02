@@ -50,7 +50,9 @@ async def test_omission_once_real_dedup_and_check(arm):
              ReviewLane("commercial", [], collect_revisions=True), ReviewLane("free", [], collect_revisions=True)]
     lanes[0].original_catalog[old.finding.id] = existing.model_dump(mode="json") if arm != "incomplete_catalog" else None
     h = {"id": "effects.0", "content_hash": "a"*64, "disposition": "admitted",
-         "projected_path": "effects.0", "confirmed_anchors": [{**rows[2].anchor(), "quote": rows[2].text}],
+         # Match actual independent Read projection, which intentionally has no UUID/version.
+         "projected_path": "effects.0", "confirmed_anchors": [
+             {"ref": "p3", "start": 0, "end": len(rows[2].text), "quote": rows[2].text}],
          "supporting_context": [], "counter_context": []}
     reading = ReadPass("free", [], [], [], {},
                        {0: {"hypothesis_ledger": [] if arm == "no_bound_hypothesis" else [h], "receipt": "read-1"}})

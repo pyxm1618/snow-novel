@@ -5,9 +5,9 @@ from pydantic import Field, StrictBool, StringConstraints, ValidationError
 
 from .anchors import adjoining_text, partition
 from .contracts import Contract
-from .hypothesis_lineage import draft_hypotheses
+from .hypothesis_lineage import HypothesisRef, draft_hypotheses
 from .policy import ModelBlocked, digest, packed
-from .reading import ScopeError
+from .reading import Locator, ScopeError, citation
 
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
 Route = Literal["literary", "commercial", "free"]
@@ -70,13 +70,22 @@ def hypotheses_for(readings, visible):
     return hypotheses
 
 
-def overlaps(evidence, unit):
+def overlaps(evidence, unit, visible):
+    # Public Read projections carry actual ref/start/quote, not manuscript
+    # UUIDs. Recover the same frozen version/pointer using actual source text.
+    anchors = []
+    try:
+        for row in [*unit["original_anchors"], *unit["supporting_context"]]:
+            item = citation(Locator(ref=row["ref"], start=row["start"], quote=row["quote"]), visible)
+            if item.end != row["end"]:
+                return False
+            anchors.append(item)
+    except ScopeError:
+        return False
     return any(
-        (str(e.chapter_id), e.version, e.paragraph_id) ==
-        (str(w["chapter_id"]), w["version"], w["paragraph_id"])
-        and e.start < w["end"] and w["start"] < e.end
-        for e in evidence
-        for w in [*unit["original_anchors"], *unit["supporting_context"]]
+        (e.chapter_id, e.version, e.paragraph_id) == (w.chapter_id, w.version, w.paragraph_id)
+        and e.start < w.end and w.start < e.end
+        for e in evidence for w in anchors
     )
 
 
@@ -148,7 +157,11 @@ async def apply_omission(session, scope, readings, lanes):
         return
     try:
         candidate = Candidate.model_validate(proposal.candidate)
-        links = {(u["id"], u["content_hash"]) for u in candidate.source_units}
+        references = [HypothesisRef.model_validate(u) for u in candidate.source_units]
+        links = {(u.id, u.content_hash) for u in references}
+        if len(links) != len(references):
+            await finish("invalid")
+            return
         if (hypothesis["id"], hypothesis["content_hash"]) not in links:
             await finish("invalid")
             return
@@ -160,7 +173,7 @@ async def apply_omission(session, scope, readings, lanes):
         identity = f"{selected.route}.{receipt['id']}.1"
         opinion = bind(identity, selected.route, candidate, core, sources, scope.gaps,
                        session.request, permit_gap_admission=False)
-        if not overlaps(opinion.finding.evidence, hypothesis):
+        if not overlaps(opinion.finding.evidence, hypothesis, visible):
             await finish("invalid")
             return
     except (ValidationError, ScopeError, AttributeError):
