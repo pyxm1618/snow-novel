@@ -24,7 +24,7 @@ from app.editorial.check_identity import typed_packet
 from app.editorial.contracts import ReviewRequest
 from app.editorial.evidence_projection import checked_projection
 from app.editorial.policy import digest
-from app.editorial.proofs import check_prefix, cut_inputs
+from app.editorial.proofs import check_prefix, cut_inputs, first_proof_ready
 from app.editorial.reading import assemble
 from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
@@ -189,7 +189,7 @@ class EvidenceAudit:
             lane.opinions == [opinion] and not lane.failures,
             "Candidate did not survive actual check",
         )
-        if opinion.extent == "first" and opinion.finding.status == "verified":
+        if first_proof_ready(opinion):
             self.replay_prefix(opinion)
         return first, opinion
 

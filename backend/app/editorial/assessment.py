@@ -53,12 +53,19 @@ from .evidence_projection import (
     verified_explanation,
 )
 from .first_read import ROLES, Probe, ReadPass, Short
+from .gap_dependencies import (
+    GAP_CHECK,
+    GapReview,
+    gap_dependencies_proven,
+    gap_dependencies_still_separate,
+)
 from .grade_quotes import GradeEditorialRoles, prepare_grade_reason
 from .hypothesis_lineage import HypothesisRef, draft_hypotheses, source_lineage
 from .intake import canonical_json, original_json
 from .policy import ModelFailure, digest, packed
 from .premises import evidence_issue, local_counterexample
-from .proofs import check_prefix, check_whole, cut_inputs
+from .proofs import check_prefix, check_whole, cut_inputs, first_proof_ready
+from .proofs import pending as hold_proof
 from .read_guard import READ_AUDIT, ReadDiscovery, project_read, read_units
 from .reading import Locator, Scope, ScopeError, citation
 from .resource_planning import check_batches
@@ -79,7 +86,7 @@ direction 只写对已有文字的核查或取舍方向，keep 与 revisit 必�
 首次或当时可知须用 extent=first，cut_id 必须来自本路的 reread_turns，并直接引用该处新增文字。全书、从未或始终等全称判断须用 whole。
 extent 表示实际论断的覆盖范围，不表示证据数量。仅比较当前可见原文中的有限几处、而不声称更广范围趋势时，用 local，comparison_occurrences 从 evidence 中按零起点逐项指明互不重叠的实际观察（至少两处），在意见文字中明确限定比较对象与范围，并列能限制该结论的 counter。不能以两处观察证明首次、全书、所有机会或长期趋势；这些仍使用对应范围。无需比较有限几处时 comparison_occurrences 可为空。不按出现次数强制出意见。
 完章须核对专名、标点、重复与错漏字，方言或语气不确定时仅提疑。核伏笔、人物动机、物件、时间、规则与故事线，硬冲突须两侧原文。
-查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，缺口列入 gaps（私有自报文字）。另用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
+查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，所有真实缺口均保留，不为确认意见而删减。可完整结构化的缺口用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；不清楚或不能完整结构化的实际缺口保留在 gaps（私有自报文字）。同一实际缺口不需重复两份。没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
 criterion_ids 只列该意见直接回答的 task.standards 的 id，不能以同路代替同一问题。专项没有证据时明确写明所缺材料。
 task.inspection_items 每项在 inspections 中交一次检查结果及理由。无适用项目时交空数组。
 返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。"""
@@ -262,6 +269,7 @@ class Check(Contract):
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
     id: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
     semantic: SemanticReview | None = None
+    gap_reviews: list[GapReview] = Field(default_factory=list, max_length=26, exclude_if=lambda v: not v)
     premises: list[StrictBool]
     right_perspective: StrictBool
     goal_matched: StrictBool
@@ -336,6 +344,7 @@ class CompactCheck(Contract):
     criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
     id: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
     semantic: CompactSemanticReview | None = None
+    gap_reviews: list[GapReview] = Field(default_factory=list, max_length=26, exclude_if=lambda v: not v)
     premises: list[StrictBool] = Field(max_length=12)
     right_perspective: StrictBool
     goal_matched: StrictBool
@@ -478,6 +487,14 @@ class Opinion:
     scope_recoverable: bool = False
     comparison_occurrences: list[int] = field(default_factory=list)
     comparison_eligible: bool = False
+    # Provisional original gaps, separate from hard scope/admissibility.
+    # The cut proof is never publicly accepted until the actual prefix
+    # check has completed as well.
+    first_gap_units: list = field(default_factory=list)
+    first_gap_dependencies: list[dict] = field(default_factory=list)
+    first_gap_ready: bool = False
+    first_gap_reason: str = ""
+    first_gap_direction: dict | None = None
 
     def packet(self):
         packet = {
@@ -529,7 +546,7 @@ def independent_sides(facts, evidence):
     )
 
 
-def bind(identity, route, candidate, core, sources, gaps, req):
+def bind(identity, route, candidate, core, sources, gaps, req, *, permit_gap_admission=True):
     references = [*core, *sources]
     support = [citation(loc, references) for loc in candidate.evidence]
     against = [citation(loc, references) for loc in candidate.counter]
@@ -563,7 +580,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         pending = "长期趋势需要在相应范围跨章举证"
     if (extent == "whole" or "book_trend" in required) and req.scope != "book":
         pending = "未获全书评价范围"
-    if extent in {"whole", "first"} and gaps:
+    if extent == "whole" and gaps:
         pending = "存在尚未核对的时点或场景"
     comparison_eligible = (
         candidate.extent in {"local", "recurring"}
@@ -604,6 +621,11 @@ def bind(identity, route, candidate, core, sources, gaps, req):
             pending = "当时可知与全书判断需要分开举证"
     if candidate.kind == "question":
         pending = "尚待核实的疑问"
+    # Only a first/cut candidate with no other actual hold is eligible to
+    # seek independent proof despite the route's unresolved gap notices.
+    first_gap_units = list(gaps) if permit_gap_admission and extent == "first" and gaps and not pending else []
+    if extent == "first" and gaps and not pending:
+        pending = "存在尚未核对的时点或场景"
     values = candidate.model_dump(
         exclude={
             "premises",
@@ -638,6 +660,7 @@ def bind(identity, route, candidate, core, sources, gaps, req):
         scope_recoverable=scope_recoverable,
         comparison_occurrences=candidate.comparison_occurrences,
         comparison_eligible=comparison_eligible,
+        first_gap_units=first_gap_units,
     )
 
 
@@ -876,6 +899,13 @@ def retain_checked(
 ):
     """Every candidate must pass the same gates, including cut and corrected ones."""
     proof = check.semantic.local_scope if check.semantic else None
+    gap_candidate = bool(opinion.extent == "first" and opinion.cut and opinion.first_gap_units)
+    gap_proven = gap_candidate and gap_dependencies_proven(opinion, check, SEMANTIC_FIELDS)
+    if gap_proven:
+        # Internal checks use the established normal proof path. This is
+        # not an author-visible decision; the original gap hold is restored
+        # below until the independent complete prefix proof succeeds.
+        opinion.finding.status, opinion.finding.reason = "verified", ""
     structured = bool(opinion.comparison_occurrences or (proof and (proof.occurrences or proof.counterexamples)))
     bounded_issue, extra_counter = (None, [])
     if structured:
@@ -932,12 +962,20 @@ def retain_checked(
         if reason:
             opinion.finding.status = "pending"
             opinion.finding.reason = reason
+    if gap_proven and opinion.finding.status == "verified" and not gap_dependencies_still_separate(opinion, visible):
+        opinion.finding.status, opinion.finding.reason = "pending", "实际新证据仍关联待核缺口"
     if opinion.finding.status == "verified":
         opinion.finding.reason = verified_explanation(
             check.reason, [opinion.finding], "独立核对已通过"
         )
     elif not opinion.finding.reason:
         opinion.finding.reason = "独立核验未完成，暂不采用此判断"
+    if gap_proven and opinion.finding.status == "verified":
+        opinion.first_gap_ready = True
+        opinion.first_gap_reason = opinion.finding.reason
+        opinion.first_gap_direction = opinion.finding.direction_proof
+        opinion.finding.status = "pending"
+        opinion.finding.reason = "截点证据已核，仍须完整核对此前机会"
     if opinion.finding.status != "verified":
         # A direction closure is never a publication certificate for a held
         # finding; the independent raw proof remains in the private receipt.
@@ -984,6 +1022,8 @@ async def check_candidates(
             if limited is not None:
                 limited, allowed = limited
                 prompt = CHECK + "仅按封存的实际截止点判断新增信息，标准本身不得作证。"
+                if op.first_gap_dependencies:
+                    prompt += GAP_CHECK
                 payload = {**limited, "candidates": [packet]}
                 if planner := getattr(session, "plan_resources", None):
                     await planner(route, "cut." + op.finding.id,
@@ -1196,9 +1236,8 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
         )
         if missing:
             for op in lane.opinions:
-                if op.extent in {"first", "whole"} and op.finding.status == "verified":
-                    op.finding.status = "pending"
-                    op.finding.reason = "观察机会未归类，需补查完整适用范围"
+                if op.extent in {"first", "whole"} and (op.finding.status == "verified" or op.first_gap_ready):
+                    hold_proof(op, "观察机会未归类，需补查完整适用范围")
             lane.gaps.append(f"{len(missing)} 处跨场景观察机会未归类，不能据此断言全书无例外")
         comparisons = list(compare_scenes(scope, reading, session.window))
         await session.record(
@@ -1254,7 +1293,7 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
             )
             await session.progress("compare." + route, i + 1)
     for opinion in lane.opinions:
-        if opinion.extent == "first" and opinion.finding.status == "verified":
+        if first_proof_ready(opinion):
             await check_prefix(session, scope, opinion)
         if opinion.extent == "whole" and session.request.scope == "book":
             await check_whole(session, reading, opinion, bool(lane.gaps))

@@ -7,6 +7,7 @@ from pydantic import Field, StrictBool
 from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract
 from .first_read import Short
+from .gap_dependencies import cut_gap_dependencies
 from .policy import ModelFailure, digest
 from .reading import Locator, ScopeError, citation, reconcile, tail, windows
 
@@ -28,6 +29,16 @@ class Opportunity(Contract):
 def pending(opinion, reason):
     opinion.finding.status = "pending"
     opinion.finding.reason = reason
+    opinion.first_gap_ready = False
+    opinion.first_gap_reason = ""
+    opinion.first_gap_direction = None
+    opinion.first_gap_dependencies = []
+
+
+def first_proof_ready(opinion):
+    return opinion.extent == "first" and (
+        opinion.finding.status == "verified" or opinion.first_gap_ready
+    )
 
 
 def clipped(rows, index, offset):
@@ -42,6 +53,7 @@ def clipped(rows, index, offset):
 
 def cut_inputs(opinion, candidate, core, sources, observations, background):
     """Use an authenticated boundary, never the end of an arbitrary model batch."""
+    opinion.first_gap_dependencies = []
     if not candidate.cut_id:
         pending(opinion, "首次或当时判断未绑定本路封存截止，无法确认")
         return
@@ -90,8 +102,10 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
         return
     opinion.finding.evidence = evidence
     opinion.finding.counter = counter
-    if opinion.finding.status != "verified":
+    if opinion.finding.status != "verified" and not opinion.first_gap_units:
         return
+    # A gap-only held candidate may seek proof, not enter publication.
+    opinion.first_gap_dependencies = cut_gap_dependencies(opinion, allowed, background) if opinion.first_gap_units else []
     # No S2 summary, alias table, subsequent observation or private plan may
     # return to the check of what the prefix alone established.
     limits = {s.ref: s.end for s in visible_core}
@@ -103,10 +117,13 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
         for edge in observations.get("boundaries", [])
         if edge["ref"] in limits and edge["offset"] < limits[edge["ref"]]
     ]
+    checked_observations = {"sealed_cut": turn, "boundaries": boundaries}
+    if opinion.first_gap_dependencies:
+        checked_observations["gap_dependencies"] = opinion.first_gap_dependencies
     return {
         "core": [s.visible() for s in visible_core],
         "sources": [s.visible() for s in visible_sources],
-        "observations": {"sealed_cut": turn, "boundaries": boundaries},
+        "observations": checked_observations,
         "task": {
             "scope": background["scope"],
             "perspective": opinion.perspective,
@@ -119,6 +136,9 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
 async def check_prefix(session, scope, opinion):
     """After the neutral read is sealed, search all earlier text for counterexamples."""
     cut = opinion.cut
+    if opinion.first_gap_ready and (scope.missing_prefix or scope.missing_target):
+        pending(opinion, "本次未核对完整前缀，不能确定首次")
+        return
     if session.request.context == "target" and session.request.scope != "book":
         first = scope.context[0]
         if (
@@ -173,6 +193,17 @@ async def check_prefix(session, scope, opinion):
         elif check.status == "unknown" or not check.checked_aliases or not check.checked_reports:
             pending(opinion, "前文别名、转述或较早机会尚未核全")
         previous = tail(batch)
+    # Even a successful independent cut review is private/provisional
+    # until the original full prefix check (aliases, reports, earlier
+    # opportunities) has actually succeeded. Any pending() above removed
+    # readiness so a gap-only closure cannot override a hard new failure.
+    if opinion.first_gap_ready:
+        opinion.finding.status = "verified"
+        opinion.finding.reason = opinion.first_gap_reason
+        opinion.finding.direction_proof = opinion.first_gap_direction
+        opinion.first_gap_ready = False
+        opinion.first_gap_reason = ""
+        opinion.first_gap_direction = None
     await session.record(
         "dependency",
         "prefix." + opinion.finding.id,

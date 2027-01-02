@@ -238,7 +238,7 @@ async def verify_replacements(session, scope, ruling, inputs, rows, receipt, tar
     pairs = []
     for index, candidate in enumerate(candidates, 1):
         identity = f"correction.{receipt['id']}.{index}"
-        item = bind(identity, lane.route, candidate, core, sources, scope.gaps, session.request)
+        item = bind(identity, lane.route, candidate, core, sources, scope.gaps, session.request, permit_gap_admission=False)
         pairs.append((item, candidate))
     material = {
         "core": [s.visible() for s in core],

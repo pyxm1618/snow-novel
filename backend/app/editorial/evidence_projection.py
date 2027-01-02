@@ -108,6 +108,10 @@ def checked_projection(audit, candidates, visible):
             "verdict": check.verdict,
             "semantic": None,
         }
+        if check.gap_reviews:
+            row["gap_reviews"] = [
+                review.model_dump(mode="json") for review in check.gap_reviews
+            ]
         if check.semantic:
             review = check.semantic
             fields = [
