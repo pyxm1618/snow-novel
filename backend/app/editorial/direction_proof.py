@@ -10,6 +10,7 @@ from pydantic import Field, StrictBool, StringConstraints, ValidationError
 
 from .check_identity import EvidenceId, evidence_id
 from .contracts import Contract, Index
+from .intake import canonical_json
 from .intent import advice, opposite_direction
 from .policy import digest
 
@@ -174,11 +175,13 @@ def build_proof(finding, review):
     if not review_valid(review, finding.id, finding.kind, values, evidence):
         return None
     return {
-        "version": 1,
+        "version": 2,
         "id": finding.id,
         "kind": finding.kind,
         "field_hashes": {name: digest(values[name]) for name in FIELDS},
-        "evidence_hashes": [digest(item) for item in evidence],
+        # Structural identity survives PostgreSQL JSONB key reordering;
+        # raw independent response hashes remain byte-exact elsewhere.
+        "evidence_hashes": [digest(canonical_json(item)) for item in evidence],
         "review": review.model_dump(mode="json"),
     }
 
@@ -189,14 +192,14 @@ def verified_proof(finding):
         return False
     try:
         if (
-            type(proof["version"]) is not int or proof["version"] != 1 or proof["id"] != finding["id"]
+            type(proof["version"]) is not int or proof["version"] != 2 or proof["id"] != finding["id"]
             or proof["kind"] != finding["kind"]
             or proof["field_hashes"] != {name: digest(finding[name]) for name in FIELDS}
             or not 1 <= len(proof["evidence_hashes"]) <= len(finding["evidence"])
         ):
             return False
         evidence = finding["evidence"][:len(proof["evidence_hashes"])]
-        if [digest(item) for item in evidence] != proof["evidence_hashes"]:
+        if [digest(canonical_json(item)) for item in evidence] != proof["evidence_hashes"]:
             return False
         return review_valid(
             DirectionReview.model_validate(proof["review"]),

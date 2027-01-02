@@ -4,6 +4,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from .author_prose import unsafe_prose
 from .first_read import LookupPurpose, Short
+from .intake import canonical_json
 from .policy import digest
 from .reading import Locator, ScopeError, citation
 
@@ -131,7 +132,7 @@ def checked_projection(audit, candidates, visible):
             row["semantic"] = {
                 "fields": fields,
                 "advice_consistent": review.advice_consistent,
-                **({"direction_review_hash": digest(review.direction_review.model_dump(mode="json"))}
+                **({"direction_review_hash": digest(canonical_json(review.direction_review.model_dump(mode="json")))}
                    if review.direction_review else {}),
                 "local_scope": {
                     "field": local.field,

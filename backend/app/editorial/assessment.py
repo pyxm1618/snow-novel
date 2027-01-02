@@ -430,7 +430,7 @@ def admit_checks(audit, packets, visible):
                         row.update(
                             disposition="received", issue=None,
                             original_evidence=[
-                                {"id": name, "source_hash": digest(source.model_dump(mode="json"))}
+                                {"id": name, "source_hash": digest(canonical_json(source.model_dump(mode="json")))}
                                 for name, source in zip(names["evidence_ids"], bound[:len(packet["evidence"])], strict=True)
                             ],
                         )

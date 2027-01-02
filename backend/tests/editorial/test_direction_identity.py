@@ -3,11 +3,12 @@ from copy import deepcopy
 
 import pytest
 from test_bounded_protocol import captured, fixture_candidate, locator
-from test_revisions import edit
+from test_revisions import edit, trigger
 
 from app.editorial.author_prose import opposite_direction
 from app.editorial.check_identity import source_id
 from app.editorial.direction_proof import verified_proof
+from app.editorial.intake import canonical_json
 from benchmarks.review.m2_check_controls import source_table_control
 
 P1 = "石门槛上有一道水痕。"
@@ -145,6 +146,12 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                     check["reason"] = OPPOSITE
                 if arm == "extent-hold":
                     check["checked_extent"] = "whole"
+        if name == "Ruling" and arm == "negative":
+            # Real author objection without independently confirmed cause
+            # for a reversal: retain the already checked finding and score.
+            reply.update(decision="withdraw", basis="none", replacement=None,
+                         evidence=[locator(payload["core"], 0)], reason="作者希望再核对此项。",
+                         common="以实际门槛为限", difference="读法仍可不同")
         if name == "Grading":
             for grade in reply["assessments"]:
                 grade["reason"] = OPPOSITE if arm == "new-grade" and payload["verified"][0]["id"].startswith("commercial.") else "细节为阅读留下余韵。"
@@ -168,6 +175,11 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         assert (finding["id"] in report["first_screen"]) == positive
         if positive:
             assert verified_proof(finding)
+            assert verified_proof(canonical_json(finding))
+            moved = deepcopy(finding)
+            moved["evidence"][0]["start"] += 1
+            moved["evidence"][0]["end"] += 1
+            assert not verified_proof(moved)
             amended = deepcopy(finding)
             amended["direction"] += "修改"
             assert not verified_proof(amended)
@@ -177,6 +189,16 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
             assert finding["reason"] != "意见标签与明确的取舍建议相反，暂不作定论，请复核"
     assert all((g["score"] is not None) == (positive and arm != "new-grade") for g in report["assessments"] if g["route"] == "commercial")
     assert trace["reports"][0]["first_screen"] == report["first_screen"]
+    if arm == "negative":
+        revised = await trigger(current, report, target_id=commercial[0]["id"],
+                                kind="challenge", message="请重新核对原判断。")
+        assert revised["status"] == "complete", revised.get("error")
+        assert revised["verdict"]["decision"] == "unknown"
+        surviving = next(f for f in revised["findings"] if f["id"] == commercial[0]["id"])
+        assert surviving["direction_proof"] == commercial[0]["direction_proof"]
+        assert verified_proof(surviving)
+        assert revised["first_screen"] == report["first_screen"]
+        assert revised["assessments"] == report["assessments"]
 
 
 @pytest.mark.parametrize("arm", [
