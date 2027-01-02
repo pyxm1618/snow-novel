@@ -458,6 +458,18 @@ def finalize_interaction(out, summary, browser_rc):
         for name, value in seal["artifacts"].items()
     )
     assert summary == blind.read(out / "first-summary.json")
+    # The M2 harness supplies the separate task-bound raw seal. Historic M1
+    # captures retain their original measurement contract.
+    m2_capture = None
+    captured_trace = blind.read(out / "capture.json")["trace"]
+    # A missing/deleted M2 seal must not downgrade a current capture to the
+    # historic M1 finalizer contract, even if copied summary fields are removed.
+    if (out / "raw-first-seal.json").is_file() or "task_identity" in seal or "first_task_sha256" in summary or any(
+        row.get("stage") == "read_reviewed" for row in captured_trace["seals"]
+    ):
+        from benchmarks.review.m2_task_identity import verify_final_browser_identity
+
+        m2_capture = verify_final_browser_identity(out, binding, seal, summary)
     if "optical" in summary["D"]:
         assert (
             verify_paint_artifacts(out, blind.read(out / "viewport.json"))
@@ -488,6 +500,10 @@ def finalize_interaction(out, summary, browser_rc):
         and check["save_http"] == 200
     )
     status = check["status"]
+    if m2_capture is not None:
+        from benchmarks.review.m2_task_identity import verify_interaction_target
+
+        verify_interaction_target(m2_capture, check)
     if status == "complete":
         assert browser_rc == 0 and check["stage"] == "completed"
         assert check["verdict"]["target_id"] == check["clicked_id"]

@@ -36,6 +36,7 @@ from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review import blind
 from benchmarks.review.m2_read_replay import verify_diagnostic_product, verify_product
+from benchmarks.review.m2_task_identity import verify_task_identity
 from benchmarks.review.trace import audit_front as m1_audit_front
 from benchmarks.review.trace import check_original, exchanges
 
@@ -58,6 +59,7 @@ def expected_check_packet(identity, route, candidate, extent):
 
 class EvidenceAudit:
     def __init__(self, chapter, report, trace, wire):
+        verify_task_identity(None, {"report": report, "trace": trace, "wire": wire}, chapter)
         self.chapter = chapter
         self.report = report
         self.request = ReviewRequest.model_validate(report["request"])
@@ -453,7 +455,7 @@ def independent(plan, capture, arm, ticket, used):
         blind.product_text = original
 
 
-def audit_front(chapter, report, trace, wire, assigned, *, plan=None):
+def audit_front(chapter, report, trace, wire, assigned, *, plan=None, catalog=None):
     """Check local dispositions and the complete diagnostic first report.
 
     This is not anonymous sample admission. The optional plan is the actual
@@ -478,5 +480,8 @@ def audit_front(chapter, report, trace, wire, assigned, *, plan=None):
             max_tokens=report["request"]["max_tokens"],
             input_cny_per_million="1", output_cny_per_million="4",
         )
-    verify_diagnostic_product(plan, {"report": report, "trace": trace, "wire": wire}, chapter)
+    capture = {"report": report, "trace": trace, "wire": wire}
+    if catalog is not None:
+        capture["catalog"] = catalog
+    verify_diagnostic_product(plan, capture, chapter)
     return preserved

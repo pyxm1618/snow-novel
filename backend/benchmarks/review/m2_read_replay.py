@@ -19,6 +19,7 @@ from app.editorial.preflight import fixed_budget_report
 from app.editorial.resource_planning import exact_requests, known_sequence_need, plan_record
 from app.editorial.session import admit_answer, instruction
 from benchmarks.exercise import require
+from benchmarks.review.m2_task_identity import verify_task_identity
 from benchmarks.review.replay import Replay, held_task, same, task
 
 
@@ -140,6 +141,7 @@ def verify_diagnostic_product(plan, capture, chapter):
 
 def _verify_first_report(plan, capture, chapter, *, diagnostic):
     try:
+        identity = verify_task_identity(plan, capture, chapter, require_assignment=not diagnostic)
         partial = diagnostic and capture["report"]["status"] == "partial"
         req, catalog, scope = (held_task if partial else task)(plan, capture, chapter)
         trace = capture["trace"]
@@ -155,5 +157,6 @@ def _verify_first_report(plan, capture, chapter, *, diagnostic):
             {k: v for k, v in expected.items() if k in Review.model_fields},
             "public output",
         )
+        return identity
     except (ModelBlocked, ModelFailure, UnknownUsage, HTTPException) as exc:
         raise RuntimeError(f"Product replay rejected ({type(exc).__name__})") from None

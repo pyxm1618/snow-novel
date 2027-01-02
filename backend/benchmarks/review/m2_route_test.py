@@ -31,6 +31,11 @@ from benchmarks.review.m2_check_controls import source_table_control
 from benchmarks.review.m2_evidence import EvidenceAudit, audit_front
 from benchmarks.review.m2_read_controls import synthetic_read_checks
 from benchmarks.review.m2_read_replay import ReadReplay
+from benchmarks.review.m2_task_identity import (
+    browser_binding,
+    browser_task_plan,
+    verify_task_identity,
+)
 from benchmarks.review.stimuli import BAR, SOUND
 
 # These arms alter only the explicitly synthetic provider response. The
@@ -377,7 +382,7 @@ def verify_placement_capture(capture, arm):
     return independent
 
 
-def seal_first(out, wire, plan, control, _):
+def seal_first(out, wire, plan, control, _, *, created_book_id=None):
     api = blind.read(out / "api-first.json")
     report, trace, chapter = (api[k] for k in ("report", "trace", "chapter"))
     capture = {**api, "wire": list(wire)}
@@ -385,20 +390,18 @@ def seal_first(out, wire, plan, control, _):
     arm = os.environ.get("SNOW_M2_ROUTE_CONTROL", "normal")
     screen = blind.read(out / "viewport.json")
     optical = verify_paint_artifacts(out, screen)
-    assert screen["run_id"] == report["run_id"] and screen["report_revision"] == 1
-    assert screen["scroll_y"] == screen["panel_scroll"] == 0
-    binding = blind.read(out / "first-binding.json")
-    assert (
-        binding["run_id"] == report["run_id"]
-        and binding["chapter_version"] == chapter["version"]
-        and binding["original_reads_equal"]
-        and binding["report_revision"] == 1
-    )
+    controls = {"interaction_control": os.environ.get("SNOW_M1_INTERACTION_CONTROL"),
+                "browser_fault": control and control["fault"]}
+    binding = browser_binding(capture, screen, blind.read(out / "first-binding.json"), **controls)
+    plan = browser_task_plan(plan, chapter, created_book_id=created_book_id)
+    identity = verify_task_identity(plan, capture, chapter, require_assignment=True)
+    identity["controls"] = controls
     m1.save(out / "capture.json", capture)
     m1.save(
         out / "raw-first-seal.json",
         {
             **binding,
+            "task_identity": identity,
             "artifacts": {
                 name: sha256((out / name).read_bytes()).hexdigest()
                 for name in (
@@ -424,7 +427,7 @@ def seal_first(out, wire, plan, control, _):
     }
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
-    preserved = audit_front(chapter, report, trace, wire, expected, plan=plan)
+    preserved = audit_front(chapter, report, trace, wire, expected, plan=plan, catalog=api["catalog"])
     if arm in MIXED:
         lit = next(f for f in report["findings"] if f["route"] == "literary")
         com = next(f for f in report["findings"] if f["route"] == "commercial")
@@ -569,7 +572,6 @@ def seal_first(out, wire, plan, control, _):
         if arm == "hold-placement":
             assert all(g["score"] == 7 for g in report["assessments"])
             assert any("排序理由" in gap for gap in report["gaps"])
-        plan.chapter_version = chapter["version"]
         req, catalog, scope = product_replay.held_task(plan, capture, chapter)
         session = ReadReplay(plan, capture, req, catalog)
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -596,7 +598,6 @@ def seal_first(out, wire, plan, control, _):
         "augment-evidence",
         "augment-multi-source",
     }:
-        plan.chapter_version = chapter["version"]
         text = m2_evidence.product_text(plan, capture)
         if arm in {"augment-evidence", "augment-multi-source"}:
             checks = {}
@@ -687,11 +688,13 @@ def seal_first(out, wire, plan, control, _):
         "product_replay": replay,
         "placement_check_receipts": [row["placement_receipt"] for row in placement],
     }
+    summary["first_task_sha256"] = digest(identity)
     m1.save(out / "first-summary.json", summary)
     m1.save(
         out / "first-seal.json",
         {
             **binding,
+            "task_identity": identity,
             "artifacts": {
                 name: sha256((out / name).read_bytes()).hexdigest() for name in m1.FIRST_ARTIFACTS
             },
@@ -705,18 +708,20 @@ async def test_m2_candidate_author_route(tmp_path, monkeypatch):
 
     def record_failure(out, *args):
         try:
-            return seal_first(out, *args)
+            # The browser registered the synthetic account/book and the
+            # actual grant only after reading this independently created ID.
+            created = blind.read(tmp_path / "identity.json")
+            return seal_first(out, *args, created_book_id=created["book_id"])
         except Exception as exc:
-            if (out / "raw-first-seal.json").is_file():
-                m1.save(
-                    out / "first-validation-failure.json",
-                    {
-                        "status": "failed",
-                        "anonymous_admission": False,
-                        "raw_first_sealed": True,
-                        "error_type": type(exc).__name__,
-                    },
-                )
+            m1.save(
+                out / "first-validation-failure.json",
+                {
+                    "status": "failed",
+                    "anonymous_admission": False,
+                    "raw_first_sealed": (out / "raw-first-seal.json").is_file(),
+                    "error_type": type(exc).__name__,
+                },
+            )
             raise
 
     monkeypatch.setattr(m1, "seal_first", record_failure)
