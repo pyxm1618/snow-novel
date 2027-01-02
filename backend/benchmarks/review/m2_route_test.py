@@ -382,10 +382,49 @@ def verify_placement_capture(capture, arm):
     return independent
 
 
-def seal_first(out, wire, plan, control, _, *, created_book_id=None):
+def seal_first(out, wire, plan, control, _, *, created_book_id=None, on_identity_verified=None):
+    """Official collector entry: preserve failure, never infer trust from a file."""
+    trusted_raw_written = False
+
+    def mark_identity_verified():
+        nonlocal trusted_raw_written
+        trusted_raw_written = True
+        if on_identity_verified is not None:
+            on_identity_verified()
+
+    try:
+        return _seal_first(out, wire, plan, control, created_book_id, mark_identity_verified)
+    except Exception as exc:
+        m1.save(
+            out / "first-validation-failure.json",
+            {
+                "status": "failed",
+                "anonymous_admission": False,
+                "raw_first_sealed": trusted_raw_written,
+                "raw_evidence_saved": (out / "raw-first-observation.json").is_file(),
+                "identity_status": "exact_request_receipt_replay" if trusted_raw_written else "unverified_raw_only",
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise
+
+
+def _seal_first(out, wire, plan, control, created_book_id, on_identity_verified):
     api = blind.read(out / "api-first.json")
     report, trace, chapter = (api[k] for k in ("report", "trace", "chapter"))
     capture = {**api, "wire": list(wire)}
+    # Acquisition and verification are separate. Preserve original evidence
+    # before attempting any identity or product assertion. This acquisition
+    # record can never authorize a follow-up, even if all hashes are valid.
+    m1.save(out / "capture.json", capture)
+    names = ("capture.json", "api-first.json", "viewport.json", "first-screen.png", "first-binding.json")
+    observation = {
+        "scope": "unverified_raw_diagnostic_only", "identity_verified": False,
+        "artifacts": {name: sha256((out / name).read_bytes()).hexdigest() for name in names
+                      if (out / name).is_file()},
+        "missing": [name for name in names if not (out / name).is_file()],
+    }
+    m1.save(out / "raw-first-observation.json", observation)
     seen, hashes = validate_first_evidence(capture)
     arm = os.environ.get("SNOW_M2_ROUTE_CONTROL", "normal")
     screen = blind.read(out / "viewport.json")
@@ -394,9 +433,12 @@ def seal_first(out, wire, plan, control, _, *, created_book_id=None):
                 "browser_fault": control and control["fault"]}
     binding = browser_binding(capture, screen, blind.read(out / "first-binding.json"), **controls)
     plan = browser_task_plan(plan, chapter, created_book_id=created_book_id)
+    # Exact request/receipt reconstruction (including actual assignments,
+    # raw response bytes and the real first publication) precedes any trusted
+    # seal. A coherent plan/API metadata pair alone is never sufficient.
     identity = verify_task_identity(plan, capture, chapter, require_assignment=True)
+    assert identity["scope"] == "assigned_task" and identity["verification"] == "exact_request_receipt_replay"
     identity["controls"] = controls
-    m1.save(out / "capture.json", capture)
     m1.save(
         out / "raw-first-seal.json",
         {
@@ -410,11 +452,14 @@ def seal_first(out, wire, plan, control, _, *, created_book_id=None):
                     "viewport.json",
                     "first-screen.png",
                     "first-binding.json",
+                    "raw-first-observation.json",
                 )
             },
-            "scope": "identity-bound raw first evidence, not expected behaviour or anonymous admission",
+            "scope": "identity-bound exact request/receipt replay, not expected behaviour or anonymous admission",
         },
     )
+    if on_identity_verified is not None:
+        on_identity_verified()
     for row in capture["wire"]:
         schema, inputs, system, answer = unpack(row)
         assert answer == candidate_reply(schema, inputs, system, arm)
@@ -707,22 +752,11 @@ async def test_m2_candidate_author_route(tmp_path, monkeypatch):
     monkeypatch.setattr(m1, "offline_gateway", offline_gateway)
 
     def record_failure(out, *args):
-        try:
-            # The browser registered the synthetic account/book and the
-            # actual grant only after reading this independently created ID.
-            created = blind.read(tmp_path / "identity.json")
-            return seal_first(out, *args, created_book_id=created["book_id"])
-        except Exception as exc:
-            m1.save(
-                out / "first-validation-failure.json",
-                {
-                    "status": "failed",
-                    "anonymous_admission": False,
-                    "raw_first_sealed": (out / "raw-first-seal.json").is_file(),
-                    "error_type": type(exc).__name__,
-                },
-            )
-            raise
+        # The browser's actual locally registered book was authorized only
+        # after the independent creation readback. The collector owns both
+        # acquisition and any failure receipt, including direct replay.
+        created = blind.read(tmp_path / "identity.json")
+        return seal_first(out, *args, created_book_id=created["book_id"])
 
     monkeypatch.setattr(m1, "seal_first", record_failure)
     await m1.test_m1_public_author_route(tmp_path, monkeypatch)

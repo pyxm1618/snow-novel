@@ -78,12 +78,12 @@ def _scope(chapter, request):
     return assemble(request, {"chapters": [edition]}, [edition], {})
 
 
-def verify_task_identity(plan, capture, chapter, *, require_assignment=False):
-    """Bind actual raw exchanges and edition first, then any external plan.
+def _inspect_task_metadata(plan, capture, chapter, *, require_assignment=False):
+    """Check metadata and original bytes, never confer trusted task identity.
 
-    A legacy call with only the protocol/rate fields can attest internal
-    consistency, not the independent assignment. Return the distinction for
-    callers that issue a seal; the anonymous gate imposes its own full result.
+    Mutually matching plan/API/trace metadata can describe the wrong task
+    while the original wire belongs to another. Only exact protocol replay
+    may promote this explicitly unverified inspection.
     """
     report, trace, wire = (capture[k] for k in ("report", "trace", "wire"))
     req = ReviewRequest.model_validate(report["request"])
@@ -177,6 +177,11 @@ def verify_task_identity(plan, capture, chapter, *, require_assignment=False):
                 )
             assigned["thinking"] = plan.thinking
         same(plan.max_tokens, request["max_tokens"], "assigned token budget")
+        # Keep the supplied protocol rate for exact later replay. These
+        # synthetic values are not evidence of actual supplier billing.
+        for name in ("input_cny_per_million", "output_cny_per_million"):
+            if hasattr(plan, name):
+                assigned[name] = getattr(plan, name)
         for name in REQUEST_FIELDS:
             if hasattr(plan, name):
                 same(getattr(plan, name), request.get(name), "assigned request: " + name)
@@ -235,12 +240,14 @@ def verify_task_identity(plan, capture, chapter, *, require_assignment=False):
     if "visible" in assigned:
         assigned["visible_sha256"] = digest(assigned.pop("visible"))
     return {
-        "scope": "assigned_task" if complete else "internal_consistency_only",
+        "scope": "metadata_consistency_only",
+        "verification": "unverified_metadata_only",
+        "assignment_fields_complete": complete,
         "assignment": assigned,
         "chapter_id": chapter["id"],
         "chapter_version": chapter["version"],
         "book_id": catalog["id"] if catalog is not None else None,
-        "book_scope": "assigned"
+        "book_scope": "specified_metadata_only"
         if "book_id" in assigned
         else "observed_only"
         if catalog
@@ -252,6 +259,33 @@ def verify_task_identity(plan, capture, chapter, *, require_assignment=False):
         "edition_sha256": digest(visible),
         "request_sha256": digest(request),
     }
+
+
+def internal_diagnostic_plan(capture):
+    """An internal replay may use the recorded protocol, not infer assignment."""
+    request = json.loads(capture["wire"][0]["request"])
+    return SimpleNamespace(
+        model=request["model"],
+        thinking=request["thinking"]["type"] == "enabled",
+        max_tokens=capture["report"]["request"]["max_tokens"],
+        input_cny_per_million="1",
+        output_cny_per_million="4",
+    )
+
+
+def verify_task_identity(plan, capture, chapter, *, require_assignment=False):
+    """Return verified identity only after actual request and receipt replay.
+
+    The low-level metadata inspection cannot bless a stale but well-hashed
+    wire. Public diagnostics, browser seals and finalization use this exact
+    replay path, including for legitimate partial first reports.
+    """
+    from benchmarks.review.m2_read_replay import verify_diagnostic_product
+
+    if plan is None:
+        require(not require_assignment, "Missing independent first-report assignment")
+        plan = internal_diagnostic_plan(capture)
+    return verify_diagnostic_product(plan, capture, chapter, require_assignment=require_assignment)
 
 
 def browser_task_plan(plan, chapter, *, created_book_id=None):
@@ -316,7 +350,9 @@ def verify_final_browser_identity(out, binding, seal, summary):
     expected = seal["task_identity"]
     same(raw["task_identity"], expected, "raw/final task identity")
     require(
-        expected["scope"] == "assigned_task" and summary["first_task_sha256"] == digest(expected),
+        expected["scope"] == "assigned_task"
+        and expected["verification"] == "exact_request_receipt_replay"
+        and summary["first_task_sha256"] == digest(expected),
         "First task assignment was not sealed",
     )
     assigned = expected["assignment"]
@@ -347,6 +383,19 @@ def verify_final_browser_identity(out, binding, seal, summary):
         "first-screen.png",
         "first-binding.json",
     }
+    observation = read("raw-first-observation.json")
+    require(
+        observation["scope"] == "unverified_raw_diagnostic_only"
+        and observation["identity_verified"] is False
+        and observation["missing"] == [],
+        "Invalid raw observation status",
+    )
+    same(
+        observation["artifacts"],
+        {name: raw["artifacts"][name] for name in names},
+        "raw observation artifact binding",
+    )
+    names.add("raw-first-observation.json")
     require(
         set(raw["artifacts"]) == names
         and all(

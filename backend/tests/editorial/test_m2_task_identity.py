@@ -11,6 +11,7 @@ from app.editorial.contracts import ReviewRequest
 from app.editorial.policy import digest
 from app.editorial.reading import assemble
 from benchmarks.review.m2_task_identity import (
+    _inspect_task_metadata,
     browser_binding,
     browser_task_plan,
     verify_task_identity,
@@ -171,11 +172,25 @@ def identity_fixture():
 
 def test_identity_without_assignment_is_explicitly_internal_only():
     plan, cap, _, _ = identity_fixture()
-    assert verify_task_identity(None, cap, cap["chapter"])["scope"] == "internal_consistency_only"
+    inspection = _inspect_task_metadata(None, cap, cap["chapter"])
+    assert inspection["scope"] == "metadata_consistency_only"
+    assert inspection["verification"] == "unverified_metadata_only"
+    assert not inspection["assignment_fields_complete"]
     with pytest.raises(RuntimeError, match="Missing independent"):
         verify_task_identity(None, cap, cap["chapter"], require_assignment=True)
-    matched = verify_task_identity(plan, cap, cap["chapter"], require_assignment=True)
-    assert matched["scope"] == "assigned_task" and matched["book_scope"] == "assigned"
+    matched = _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+    assert (
+        matched["scope"] == "metadata_consistency_only"
+        and matched["book_scope"] == "specified_metadata_only"
+    )
+    assert (
+        matched["assignment_fields_complete"]
+        and matched["verification"] == "unverified_metadata_only"
+    )
+    # Metadata-only unit fixtures have no actual complete protocol or report.
+    # A matching metadata inspection cannot promote them to assigned_task.
+    with pytest.raises((RuntimeError, ValueError, KeyError)):
+        verify_task_identity(plan, cap, cap["chapter"], require_assignment=True)
 
 
 @pytest.mark.parametrize(
@@ -243,3 +258,54 @@ def test_only_created_local_edition_can_fill_missing_version_and_plan_never_muta
         browser_task_plan(plan, cap["chapter"])
     generated = browser_task_plan(plan, cap["chapter"], created_book_id=cap["catalog"]["id"])
     assert generated.chapter_version == 2 and not hasattr(plan, "chapter_version")
+
+
+def test_coherent_new_goal_metadata_with_old_wire_stays_unverified():
+    plan, cap, _, _ = identity_fixture()
+    old_goal = plan.goal
+    # The structurally consistent request hash belongs to a previous goal.
+    # A low-level matching header cannot establish actual product replay.
+    body = json.loads(cap["wire"][0]["request"])
+    body["messages"][1]["content"] = json.dumps({"goal": old_goal}, ensure_ascii=False)
+    cap["wire"][0]["request"] = json.dumps(body, ensure_ascii=False)
+    cap["trace"]["calls"][0]["input_hash"] = digest(cap["wire"][0]["request"].encode())
+    plan.goal = "另一项合成任务"
+    cap["report"]["request"]["goal"] = plan.goal
+    cap["report"]["settings"]["goal"] = plan.goal
+    cap["trace"]["reports"][0]["settings"]["goal"] = plan.goal
+    inspection = _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+    assert inspection["assignment_fields_complete"]
+    assert inspection["verification"] == "unverified_metadata_only"
+    assert inspection["scope"] != "assigned_task"
+    # This identity-only fixture deliberately lacks the real product chain.
+    # Public verification must never promote it just because the headers match.
+    with pytest.raises((RuntimeError, ValueError, KeyError)):
+        verify_task_identity(plan, cap, cap["chapter"], require_assignment=True)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_collector_uses_this_replays_verification_not_raw_file_presence(
+    tmp_path, monkeypatch, trusted
+):
+    """Unit test of collector state, separate from true archived replay tests."""
+    from benchmarks.review import m2_route_test as route
+
+    def simulate_failure(out, wire, plan, control, created_book_id, mark_identity_verified):
+        (out / "raw-first-observation.json").write_text("{}")
+        # Both arms contain a raw file. Only the second represents a verified
+        # identity followed by a later measurement assertion error.
+        (out / "raw-first-seal.json").write_text("{}")
+        if trusted:
+            mark_identity_verified()
+        raise RuntimeError("synthetic collector sequencing failure")
+
+    monkeypatch.setattr(route, "_seal_first", simulate_failure)
+    with pytest.raises(RuntimeError, match="collector sequencing failure"):
+        route.seal_first(tmp_path, [], None, None, None)
+    failure = json.loads((tmp_path / "first-validation-failure.json").read_text())
+    assert failure["raw_evidence_saved"] and failure["raw_first_sealed"] is trusted
+    assert failure["identity_status"] == (
+        "exact_request_receipt_replay" if trusted else "unverified_raw_only"
+    )
+    assert failure["anonymous_admission"] is False
+    assert (tmp_path / "raw-first-observation.json").is_file()

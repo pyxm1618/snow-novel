@@ -19,7 +19,7 @@ from app.editorial.preflight import fixed_budget_report
 from app.editorial.resource_planning import exact_requests, known_sequence_need, plan_record
 from app.editorial.session import admit_answer, instruction
 from benchmarks.exercise import require
-from benchmarks.review.m2_task_identity import verify_task_identity
+from benchmarks.review.m2_task_identity import _inspect_task_metadata
 from benchmarks.review.replay import Replay, held_task, same, task
 
 
@@ -127,21 +127,21 @@ class ReadReplay(Replay):
 
 
 def verify_product(plan, capture, chapter):
-    return _verify_first_report(plan, capture, chapter, diagnostic=False)
+    return _verify_first_report(plan, capture, chapter, diagnostic=False, require_assignment=True)
 
 
-def verify_diagnostic_product(plan, capture, chapter):
+def verify_diagnostic_product(plan, capture, chapter, *, require_assignment=False):
     """Rebuild a real first report, including its honest local holds.
 
     Only diagnostic measurement may take this path. Full anonymous intake
     still uses verify_product() and its complete first-report requirements.
     """
-    return _verify_first_report(plan, capture, chapter, diagnostic=True)
+    return _verify_first_report(plan, capture, chapter, diagnostic=True, require_assignment=require_assignment)
 
 
-def _verify_first_report(plan, capture, chapter, *, diagnostic):
+def _verify_first_report(plan, capture, chapter, *, diagnostic, require_assignment):
     try:
-        identity = verify_task_identity(plan, capture, chapter, require_assignment=not diagnostic)
+        identity = _inspect_task_metadata(plan, capture, chapter, require_assignment=require_assignment)
         partial = diagnostic and capture["report"]["status"] == "partial"
         req, catalog, scope = (held_task if partial else task)(plan, capture, chapter)
         trace = capture["trace"]
@@ -157,6 +157,18 @@ def _verify_first_report(plan, capture, chapter, *, diagnostic):
             {k: v for k, v in expected.items() if k in Review.model_fields},
             "public output",
         )
+        # No earlier metadata inspection can claim that assignment. Every
+        # actual serialized request, raw receipt, seal and public result has
+        # now been reconstructed without dispatching a new model request.
+        identity["scope"] = "assigned_task" if identity["assignment_fields_complete"] else "internal_consistency_only"
+        identity["verification"] = "exact_request_receipt_replay"
+        if "book_id" in identity["assignment"]:
+            identity["book_scope"] = "assigned"
+        identity["replay_inputs"] = {
+            "wire_sha256": digest(capture["wire"]),
+            "report_sha256": digest(public),
+            "trace_sha256": digest(trace),
+        }
         return identity
     except (ModelBlocked, ModelFailure, UnknownUsage, HTTPException) as exc:
         raise RuntimeError(f"Product replay rejected ({type(exc).__name__})") from None

@@ -464,7 +464,7 @@ def finalize_interaction(out, summary, browser_rc):
     captured_trace = blind.read(out / "capture.json")["trace"]
     # A missing/deleted M2 seal must not downgrade a current capture to the
     # historic M1 finalizer contract, even if copied summary fields are removed.
-    if (out / "raw-first-seal.json").is_file() or "task_identity" in seal or "first_task_sha256" in summary or any(
+    if (out / "raw-first-seal.json").is_file() or (out / "raw-first-observation.json").is_file() or "task_identity" in seal or "first_task_sha256" in summary or any(
         row.get("stage") == "read_reviewed" for row in captured_trace["seals"]
     ):
         from benchmarks.review.m2_task_identity import verify_final_browser_identity
