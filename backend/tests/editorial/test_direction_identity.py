@@ -7,7 +7,11 @@ from test_revisions import edit, trigger
 
 from app.editorial.author_prose import opposite_direction
 from app.editorial.check_identity import source_id
-from app.editorial.direction_proof import unique_ordered_indices, verified_proof
+from app.editorial.direction_proof import (
+    exact_argument_overlap,
+    unique_ordered_indices,
+    verified_proof,
+)
 from app.editorial.intake import canonical_json
 from benchmarks.review.m2_check_controls import source_table_control
 
@@ -350,3 +354,13 @@ def test_whole_field_inventory_requires_unique_ordered_original_spans():
     assert unique_ordered_indices(["keep", "remove", "remove"], ["keep", "remove"]) is None
     assert unique_ordered_indices(["remove", "keep"], ["keep", "remove"]) is None
     assert unique_ordered_indices(["remove"], []) == []
+
+
+def test_literal_argument_overlap_requires_actual_maximal_unique_binding():
+    # No vocabulary/semantics in these geometry controls. The full argument
+    # stays the identity when its unique literal refers to original source.
+    assert exact_argument_overlap("abcdXYZ", "abcd", "0abcd.", 1)
+    assert not exact_argument_overlap("abcdXYZ", "ab", "0abcd.", 1)
+    assert not exact_argument_overlap("abcdXYZ", "abcd", "0abcd.Z", 1)
+    assert not exact_argument_overlap("abcdXYZ", "abcd", "0abcd.abcd", 1)
+    assert exact_argument_overlap("headingend", "end", "literalend", 7)

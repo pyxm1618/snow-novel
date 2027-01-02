@@ -198,7 +198,47 @@ def one_action(action, segment):
     )
 
 
-def literal_argument(action, reading):
+def source_literal(anchor, identity, evidence):
+    ids = [evidence_id(identity, i) for i in range(len(evidence))]
+    if anchor.evidence_id not in ids:
+        return None
+    quote = evidence[ids.index(anchor.evidence_id)]["quote"]
+    start = locate(quote, anchor.quote, anchor.start)
+    if start is None:
+        return None
+    return compact(quote), len(compact(quote[:start]))
+
+
+def exact_argument_overlap(argument, literal, source, source_start):
+    # Maximum *actual* shared span, at the declared unique occurrence.
+    # No inferred synonym or invented object. A non-terminal span can
+    # name a nominalized manuscript action (its editorial description is
+    # not itself manuscript text), but cannot displace another literal
+    # object at the end of the argument or any competing equal overlap.
+    start = locate(argument, literal)
+    size = len(literal)
+    if start is None or not size or source[source_start:source_start + size] != literal:
+        return False
+    if start and source_start and argument[start - 1] == source[source_start - 1]:
+        return False
+    end, source_end = start + size, source_start + size
+    if end < len(argument) and source_end < len(source) and argument[end] == source[source_end]:
+        return False
+    if end == len(argument):
+        return True
+    if argument[-1] in source:
+        return False
+    for i in range(len(argument) - size + 1):
+        fragment = argument[i:i + size]
+        j = source.find(fragment)
+        if j < 0:
+            continue
+        if (i, j) != (start, source_start) or source.find(fragment, j + 1) >= 0:
+            return False
+    return True
+
+
+def literal_argument(action, reading, source):
     """Corroborate the identified manuscript object in the *actual action*.
 
     A real E quotation is not enough: the action must literally identify
@@ -224,10 +264,10 @@ def literal_argument(action, reading):
     referent, actual = compact(reading.target), compact(anchor)
     if not actual:
         return None
-    # A known argument must contain the exact literal object at its nominal
-    # end, not an arbitrary nearby mention/modifier. The whole argument is
-    # retained below for same-object/overlapping-object checking.
-    if referent and referent.endswith(actual):
+    # A known argument must corroborate the exact source literal at its
+    # actual object position. The complete argument remains authoritative
+    # below, never a narrowed substitute invented by the anchor.
+    if referent and exact_argument_overlap(referent, actual, *source):
         return referent
     # The established grammar can return a postposed polarity predicate as
     # an apparent argument. That is not an object. Only the independently
@@ -281,7 +321,7 @@ def unique_ordered_indices(tokens, required):
     return first if first == last else None
 
 
-def whole_field_inventory(text, segments):
+def whole_field_inventory(text, segments, identity, evidence):
     """Use the immutable entire field, not a model's chosen cut boundaries.
 
     All recognized operative recommendations must have one ordered exact
@@ -310,10 +350,13 @@ def whole_field_inventory(text, segments):
                 return None
             used.add(span)
             if action.role in {"advice", "conditional"}:
-                local = literal_argument(action, next(advice(action.statement)))
+                source = source_literal(action.target, identity, evidence)
+                if source is None:
+                    return None
+                local = literal_argument(action, next(advice(action.statement)), source)
                 if local is None:
                     return None
-                active.append((i, action, local, span))
+                active.append((i, action, local, span, source))
         elif any(advice(segment.text)):
             return None
         offset += len(segment.text)
@@ -323,11 +366,11 @@ def whole_field_inventory(text, segments):
     )
     if indices is None or [
         (tokens[i].start(), tokens[i].end(), tokens[i].lastgroup) for i in indices
-    ] != [span for _, _, _, span in active]:
+    ] != [span for _, _, _, span, _ in active]:
         return None
     objects = {}
-    for (i, action, local, _), reading in zip(active, entire, strict=True):
-        actual = literal_argument(action, reading)
+    for (i, action, local, _, source), reading in zip(active, entire, strict=True):
+        actual = literal_argument(action, reading, source)
         if actual is None:
             return None
         objects[i] = {local, actual, compact(action.target.quote)}
@@ -360,7 +403,7 @@ def review_valid(review, identity, kind, fields, evidence):
     commitments = []
     primary_names = {compact(review.primary.quote)}
     for name, field in by_name.items():
-        objects = whole_field_inventory(fields[name], field.segments)
+        objects = whole_field_inventory(fields[name], field.segments, identity, evidence)
         if objects is None:
             return False
         for i, segment in enumerate(field.segments):
