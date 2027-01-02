@@ -177,6 +177,8 @@ class OfflineEditor:
         self.supported_criteria = set()
 
     def answer(self, name, payload, system):
+        if name == "OmissionProposal":
+            return {"route": None, "hypothesis": None, "candidate": None}
         if name in {"Read", "Impression"}:
             row = payload["core"][0]
             source = {"ref": row["ref"], "start": row["start"], "quote": row["text"][:5]}

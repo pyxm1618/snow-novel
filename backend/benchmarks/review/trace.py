@@ -123,7 +123,7 @@ def check_original(finding, item):
         )
 
 
-def audit_front(chapter, report, trace, wire, assigned, *, accepted_revisions=None):
+def audit_front(chapter, report, trace, wire, assigned, *, accepted_revisions=None, accepted_omissions=None):
     """Trace each injected candidate. This checks preservation, not literary merit."""
     decisions = {d["id"]: d for d in trace["decisions"]}
     findings = {f["id"]: f for f in report["findings"]}
@@ -186,6 +186,22 @@ def audit_front(chapter, report, trace, wire, assigned, *, accepted_revisions=No
                         "Misplaced quotation",
                     )
             require(public["quote"] == finding["evidence"][0]["quote"], "Wrong front quote")
+    # Omission attempts stay outside the original active-discovery denominator.
+    # Only the source-audited, independently admitted addition is another final ID.
+    for identity, item in (accepted_omissions or {}).items():
+        require(identity not in expected_ids and identity in findings and identity in decisions,
+                "Supplement reused or lost an original identity")
+        expected_ids.add(identity)
+        finding, decision = findings[identity], decisions[identity]
+        check_original(finding, item)
+        require(decision["status"] in {"kept", "pending", "withdrawn"}, "Illegal supplemental disposition")
+        if identity in front:
+            require(finding["status"] == "verified" and decision["where"] == "first",
+                    "Unverified supplement reached first screen")
+            for key in ("judgment", "condition", "priority_reason", "effect", "cost"):
+                require(finding[key] == front[identity][key], f"Supplement first screen changed {key}")
+            require(front[identity]["quote"] == finding["evidence"][0]["quote"], "Wrong supplement quote")
+            kept.add(identity)
     require(
         observed == assigned
         and set(decisions) == expected_ids

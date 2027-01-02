@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from pydantic import ValidationError
 
+from app.editorial.anchors import adjoining_text
 from app.editorial.assessment import (
     Candidate,
     Check,
@@ -84,6 +85,7 @@ class EvidenceAudit:
         self.revision_checks = {}
         self.revision_ledgers = {}
         self.effective_revisions = {}
+        self.omission_ids = set()
         self.exchanges = exchanges(report, trace, wire)
         for call, item in zip(trace["calls"], wire, strict=True):
             content = item["reply"]["choices"][0]["message"]["content"]
@@ -101,7 +103,32 @@ class EvidenceAudit:
                     identity = f"{call['route']}.{call['id']}.{n}"
                     require(identity not in self.drafts, "Duplicate draft identity")
                     self.drafts[identity] = (call, inputs, row, [*draft.gaps, *draft.gap_requests])
-            elif call["stage"] in {"check", "cut_check", "first_revision_check"}:
+            elif call["stage"] == "omission":
+                results = [s for s in trace["seals"] if s.get("stage") == "first_omission"
+                           and s.get("proposal_receipt") == call["id"]]
+                require(len(results) == 1, "Missing omission disposition")
+                result = results[0]
+                identity = result.get("candidate_id")
+                actual_checks = [c for c, packet, _ in self.exchanges
+                                 if c["stage"] in {"omission_check", "omission_cut_check"}
+                                 and any(row["id"] == identity for row in packet["candidates"])]
+                if actual_checks:
+                    require(len(actual_checks) == 1 and isinstance(answer.get("candidate"), dict)
+                            and answer.get("route") in {"literary", "commercial", "free"}
+                            and identity == f"{answer['route']}.{call['id']}.1",
+                            "Invalid supplemental candidate identity")
+                    core = self.spans(inputs["core"], core=True)
+                    _, boundaries = adjoining_text(self.scope, core)
+                    task = {"core": inputs["core"], "sources": inputs["sources"],
+                            "task": inputs["task"][answer["route"]], "gaps": self.scope.gaps,
+                            "observations": {"boundaries": boundaries, "reread_turns": []}}
+                    self.drafts[identity] = (
+                        {**call, "route": answer["route"], "stage": "omission_draft"},
+                        task, answer["candidate"], [])
+                if result["status"] == "retained":
+                    require(identity in self.drafts, "Supplement without independent request")
+                    self.omission_ids.add(identity)
+            elif call["stage"] in {"check", "cut_check", "first_revision_check", "omission_check", "omission_cut_check"}:
                 self.record_check_receipt(call, inputs, answer)
         # Every actual request is checked, including a subsequently isolated
         # candidate that has no author-visible finding to call verify() on.
@@ -125,13 +152,16 @@ class EvidenceAudit:
             s
             for s in self.trace["seals"]
             if s.get("receipt") == call["id"]
-            and s.get("stage") in {"checked", "cut_checked", "first_revision_checked"}
+            and s.get("stage") in {"checked", "cut_checked", "first_revision_checked",
+                                   "omission_checked", "omission_cut_checked"}
         ]
         require(
             len(seals) == 1
             and seals[0]["route"] == call["route"]
             and seals[0]["stage"] == (
-                "first_revision_checked" if revision else "cut_checked" if call["stage"] == "cut_check" else "checked"
+                {"first_revision_check": "first_revision_checked", "cut_check": "cut_checked",
+                 "omission_check": "omission_checked", "omission_cut_check": "omission_cut_checked"}.get(
+                     call["stage"], "checked")
             )
             and seals[0]["checks"] == proof
             and seals[0]["raw_answer_hash"] == call["answer_hash"],
@@ -265,7 +295,8 @@ class EvidenceAudit:
         expected_packet = expected_check_packet(identity, route, candidate, opinion.extent)
         checked_inputs = inputs
         visible = [*core, *sources]
-        stage = "check"
+        supplement = call["stage"] == "omission_draft" if "stage" in call else False
+        stage = "omission_check" if supplement else "check"
         if opinion.extent == "first":
             limited = cut_inputs(
                 opinion, candidate, core, sources, inputs["observations"], inputs["task"]
@@ -274,7 +305,7 @@ class EvidenceAudit:
                 require(identity not in self.checks, "Unexpected receipt for unestablished cutoff")
                 return first, opinion, core, visible, checked_inputs, None, None
             checked_inputs, visible = limited
-            stage = "cut_check"
+            stage = "omission_cut_check" if supplement else "cut_check"
         audited = self.checks.get(identity)
         require(audited is not None, "Missing actual candidate check receipt")
         checked_call, actual, packet, check = audited
@@ -315,9 +346,10 @@ class EvidenceAudit:
                 checked_inputs["observations"],
                 visible,
                 self.request.mode == "focused",
-                core if stage == "check" else (),
-                self.scope.target if stage == "check" and self.drafts[identity][0]["stage"] != "cross_draft" else (),
-                bounded_target=self.scope.target if stage == "check" else (),
+                core if stage in {"check", "omission_check"} else (),
+                self.scope.target if stage in {"check", "omission_check"}
+                    and self.drafts[identity][0]["stage"] != "cross_draft" else (),
+                bounded_target=self.scope.target if stage in {"check", "omission_check"} else (),
                 comparison_context=self.scope.context,
             )
         require(
@@ -404,12 +436,13 @@ class EvidenceAudit:
         audit = self
         route = opinion.finding.route
         identity = opinion.finding.id
+        phase = "omission" if self.drafts[identity][0]["stage"] == "omission_draft" else None
+        earlier = "omission_earlier" if phase else "earlier"
         remaining = {
             c["id"]: (c, payload, answer)
             for c, payload, answer in self.exchanges
-            if c["stage"] == "earlier"
-            and c["route"] == route
-            and c["key"].startswith(f"{route}.earlier.{identity}.")
+            if c["stage"] == earlier and c["route"] == route
+            and c["key"].startswith(f"{route}.{earlier}.{identity}.")
         }
         proof = [
             d
@@ -447,7 +480,7 @@ class EvidenceAudit:
                 proof.clear()
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            executor.submit(asyncio.run, check_prefix(PrefixReplay(), self.scope, opinion)).result()
+            executor.submit(asyncio.run, check_prefix(PrefixReplay(), self.scope, opinion, phase=phase)).result()
         require(not remaining and not proof, "Unconsumed first-proof evidence")
 
     def verify(self, finding, item=None):
@@ -555,8 +588,10 @@ def audit_front(chapter, report, trace, wire, assigned, *, plan=None, catalog=No
         audit.verify(finding, original)
         finding["evidence"] = finding["evidence"][: len(original["evidence"])]
         finding["counter"] = finding["counter"][: len(original["counter"])]
-    preserved = m1_audit_front(chapter, projected, trace, wire, assigned,
-                              accepted_revisions=audit.effective_revisions)
+    preserved = m1_audit_front(
+        chapter, projected, trace, wire, assigned, accepted_revisions=audit.effective_revisions,
+        accepted_omissions={i: audit.drafts[i][2] for i in audit.omission_ids},
+    )
     capture = {"report": report, "trace": trace, "wire": wire}
     if plan is None:
         plan = internal_diagnostic_plan(capture)

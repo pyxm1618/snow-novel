@@ -133,7 +133,7 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
     }, allowed
 
 
-async def check_prefix(session, scope, opinion):
+async def check_prefix(session, scope, opinion, *, phase=None):
     """After the neutral read is sealed, search all earlier text for counterexamples."""
     cut = opinion.cut
     if opinion.first_gap_ready and (scope.missing_prefix or scope.missing_target):
@@ -158,7 +158,7 @@ async def check_prefix(session, scope, opinion):
     for i, batch in enumerate(batches):
         check, call = await session.invoke(
             opinion.finding.route,
-            "earlier",
+            "omission_earlier" if phase == "omission" else "earlier",
             f"{opinion.finding.id}.{i}",
             "核实这项已封存的当时判断。仅依据此前实际原文，查更早的明示、别名、转述和信息取得渠道。"
             "若已知，逐字提供证据。不能排除时填 unknown。不要推测未来或参考书级资料。",
@@ -245,7 +245,7 @@ def opportunities(reading):
     return items
 
 
-async def check_whole(session, reading, opinion, incomplete):
+async def check_whole(session, reading, opinion, incomplete, *, phase=None):
     all_rows = opportunities(reading)
     reviewed = []
     chapters = set()
@@ -256,7 +256,7 @@ async def check_whole(session, reading, opinion, incomplete):
             continue
         verdict, call = await session.invoke(
             reading.route,
-            "opportunity",
+            "omission_opportunity" if phase == "omission" else "opportunity",
             f"{opinion.finding.id}.{identity}",
             "只查给定命题在本场景是否有适用机会。逐字指出成立依据或最强反例，核对别名、角色、"
             "行动顺序、决定者和执行者。无机会用 none，也须举证。不能判定用 unknown。",

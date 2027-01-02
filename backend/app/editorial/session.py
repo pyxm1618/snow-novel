@@ -69,6 +69,9 @@ def admit_answer(stage, schema, payload, answer):
     """One actual execution/replay contract; private receipt is not admission."""
     validated = schema.model_validate(answer)
     deferred = {"candidates", "gap_requests", "not_proposed"}
+    if schema.__name__ == "OmissionProposal":
+        # The candidate is untrusted until the product binds its actual source.
+        deferred.add("candidate")
     if stage == "verdict":
         if validated.decision == "modify":
             deferred.update({"replacement", "additional_replacements"})

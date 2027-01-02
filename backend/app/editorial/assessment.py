@@ -551,6 +551,9 @@ class ReviewLane:
     collect_revisions: bool = False
     revision_tasks: dict = field(default_factory=dict)
     revision_dispositions: dict = field(default_factory=dict)
+    original_catalog: dict = field(default_factory=dict)
+    omission_attempted: bool = False
+    omission_ids: set = field(default_factory=set)
 
 
 def independent_sides(facts, evidence):
@@ -872,6 +875,8 @@ async def judge_batch(
     numbered_links = []
     for ordinal, raw in enumerate(draft.candidates, 1):
         identity = f"{route}.{receipt['id']}.{ordinal}"
+        if lane.collect_revisions:
+            lane.original_catalog[identity] = None
         try:
             candidate = Candidate.model_validate(raw)
             numbered_links.append((identity, candidate.source_units))
@@ -890,6 +895,8 @@ async def judge_batch(
             fail_candidate(lane, identity, str(exc))
         else:
             candidates.append((bound, candidate))
+            if lane.collect_revisions:
+                lane.original_catalog[identity] = candidate.model_dump(mode="json")
     await session.record(
         "seal",
         f"{route}.candidates.{key}",
@@ -1052,11 +1059,12 @@ async def check_candidates(
                 if op.first_gap_dependencies:
                     prompt += GAP_CHECK
                 payload = {**limited, "candidates": [packet]}
+                cut_stage = "omission_cut_check" if phase == "omission" else "cut_check"
                 if planner := getattr(session, "plan_resources", None):
                     await planner(route, "cut." + op.finding.id,
-                                  [("cut_check", op.finding.id, prompt, payload, Checks)])
+                                  [(cut_stage, op.finding.id, prompt, payload, Checks)])
                 audit, call = await session.invoke(
-                    route, "cut_check", op.finding.id, prompt, payload, Checks,
+                    route, cut_stage, op.finding.id, prompt, payload, Checks,
                 )
                 checks, ledger = admit_checks(audit, [packet], allowed)
                 record_check_gaps(lane, ledger)
@@ -1064,7 +1072,7 @@ async def check_candidates(
                     "seal",
                     "cut_check." + op.finding.id,
                     {
-                        "stage": "cut_checked",
+                        "stage": "omission_cut_checked" if phase == "omission" else "cut_checked",
                         "route": route,
                         "receipt": call["id"],
                         "cut": op.cut,
@@ -1088,8 +1096,8 @@ async def check_candidates(
         session.rate, instruction(CHECK, Checks), inputs,
         groups(packets, session.rate.input_limit // 4),
     ))
-    stage = "first_revision_check" if phase == "first_revision" else (
-        "correction_check" if key == "correction" else "check"
+    stage = {"first_revision": "first_revision_check", "omission": "omission_check"}.get(
+        phase, "correction_check" if key == "correction" else "check"
     )
     if planned and (planner := getattr(session, "plan_resources", None)):
         await planner(route, "checks." + key, [
@@ -1106,7 +1114,8 @@ async def check_candidates(
             f"{route}.checks.{key}.{i}",
             {
                 "route": route,
-                "stage": "first_revision_checked" if phase == "first_revision" else "checked",
+                "stage": {"first_revision": "first_revision_checked",
+                          "omission": "omission_checked"}.get(phase, "checked"),
                 "receipt": call["id"],
                 "raw_answer_hash": call["answer_hash"],
                 "checks": checked_projection(audit, group, [*core, *sources]),

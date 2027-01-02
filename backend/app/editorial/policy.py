@@ -15,8 +15,9 @@ from .contracts import Contract
 
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 TEMPLATE = "editorial-2"
-REVIEW_TEMPLATE = "editorial-28"
-ONCE_STAGES = {"first_revision_check", "first_revision_diff", "omission", "omission_check", "omission_dedup"}
+REVIEW_TEMPLATE = "editorial-29"
+ONCE_STAGES = {"first_revision_check", "first_revision_diff", "omission", "omission_check", "omission_dedup",
+               "omission_cut_check", "omission_earlier", "omission_opportunity"}
 
 
 def once_step(step):
