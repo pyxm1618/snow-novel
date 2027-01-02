@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import StrictBool, StringConstraints, ValidationError
 
 from .contracts import Contract, Index, Text
-from .policy import digest
+from .policy import ReturnedAnswerRejected, digest
 from .reading import ScopeError, citation
 
 FIELD = Literal["judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"]
@@ -196,35 +196,42 @@ async def apply_revisions(session, lane):
         except ScopeError:
             revised = None
         result = "held"
-        if revised:
-            # The actual independent Check sees only the new complete opinion,
-            # raw authorized inputs and original objective review standards.
-            material = {"core": [r.visible() for r in action.core],
-                        "sources": [r.visible() for r in action.sources],
-                        "task": action.task,
-                        "observations": {"boundaries": action.boundaries}, "gaps": []}
-            key = "first_revision." + digest(origin)[:24]
-            session.last_step = f"{lane.route}.first_revision_check.{key}.0"
-            await check_candidates(
-                session, selected, key, action.core, action.sources, material,
-                [(revised, action.revised)], full_target=action.target,
-                comparison_context=action.context, phase="first_revision",
-            )
-            if len(selected.opinions) == 1 and not selected.failures and revised.finding.status == "verified":
-                payload = {"before": before, "after": after, "before_hash": before_hash, "after_hash": after_hash,
-                           "task": action.task, "core": material["core"], "sources": material["sources"]}
-                session.last_step = f"{lane.route}.first_revision_diff.{key}"
-                if planner := getattr(session, "plan_resources", None):
-                    await planner(lane.route, key + ".diff", [
-                        ("first_revision_diff", key, DIFF, payload, RepairDifference)])
-                delta, receipt = await session.invoke(
-                    lane.route, "first_revision_diff", key, DIFF, payload, RepairDifference,
+        try:
+            if revised:
+                # The actual independent Check sees only the new complete opinion,
+                # raw authorized inputs and original objective review standards.
+                material = {"core": [r.visible() for r in action.core],
+                            "sources": [r.visible() for r in action.sources],
+                            "task": action.task,
+                            "observations": {"boundaries": action.boundaries}, "gaps": []}
+                key = "first_revision." + digest(origin)[:24]
+                session.last_step = f"{lane.route}.first_revision_check.{key}.0"
+                await check_candidates(
+                    session, selected, key, action.core, action.sources, material,
+                    [(revised, action.revised)], full_target=action.target,
+                    comparison_context=action.context, phase="first_revision",
                 )
-                event["difference_receipt"] = receipt["id"]
-                event["difference_hash"] = digest(delta.model_dump(mode="json"))
-                if difference_approved(delta, before_hash, after_hash):
-                    lane.opinions[index] = revised
-                    result = "retained"
+                if len(selected.opinions) == 1 and not selected.failures and revised.finding.status == "verified":
+                    payload = {"before": before, "after": after, "before_hash": before_hash, "after_hash": after_hash,
+                               "task": action.task, "core": material["core"], "sources": material["sources"]}
+                    session.last_step = f"{lane.route}.first_revision_diff.{key}"
+                    if planner := getattr(session, "plan_resources", None):
+                        await planner(lane.route, key + ".diff", [
+                            ("first_revision_diff", key, DIFF, payload, RepairDifference)])
+                    delta, receipt = await session.invoke(
+                        lane.route, "first_revision_diff", key, DIFF, payload, RepairDifference,
+                    )
+                    event["difference_receipt"] = receipt["id"]
+                    event["difference_hash"] = digest(delta.model_dump(mode="json"))
+                    if difference_approved(delta, before_hash, after_hash):
+                        lane.opinions[index] = revised
+                        result = "retained"
+        except ReturnedAnswerRejected as exc:
+            # This response has a known final receipt. Only this attempt
+            # fails; global budget, authorization, identity and uncertainty
+            # exceptions must escape. The original candidate stays unchanged.
+            event["rejected_return"] = exc.proof
+            lane.gaps.append(f"{origin} · 首评修订答卷未通过核验，本次修订结束")
         await session.record("seal", "first_revision.result." + origin,
                              {"stage": "first_revision_result", **event, "status": result})
         lane.revision_dispositions[origin] = result

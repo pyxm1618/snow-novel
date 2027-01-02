@@ -15,7 +15,7 @@ from .contracts import Contract
 
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 TEMPLATE = "editorial-2"
-REVIEW_TEMPLATE = "editorial-29"
+REVIEW_TEMPLATE = "editorial-30"
 ONCE_STAGES = {"first_revision_check", "first_revision_diff", "omission", "omission_check", "omission_dedup",
                "omission_cut_check", "omission_earlier", "omission_opportunity"}
 
@@ -33,6 +33,20 @@ class ModelBlocked(Exception):
 
 class ModelFailure(Exception):
     """A response was rejected or the run failed a local invariant."""
+
+
+class AnswerContentRejected(ModelFailure):
+    """A known reply failed the pure, local answer-admission rule."""
+
+
+class ReturnedAnswerRejected(ModelFailure):
+    """An already accounted, identified reply was unusable; never an unknown call."""
+
+    def __init__(self, receipt, kind, message):
+        super().__init__(message)
+        self.proof = {"receipt": receipt["id"], "key": receipt["key"], "kind": kind,
+                      "answer_hash": receipt["answer_hash"],
+                      "raw_wire_sha256": receipt.get("raw_wire_sha256")}
 
 
 def packed(value) -> bytes:

@@ -10,11 +10,21 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from app.editorial.contracts import Assessment, Review
 from app.editorial.evidence_projection import grade_submission
 from app.editorial.gateway import UnknownUsage, parse_receipt, serialize
-from app.editorial.policy import REVIEW_TEMPLATE, ModelBlocked, ModelFailure, digest, packed
+from app.editorial.policy import (
+    REVIEW_TEMPLATE,
+    AnswerContentRejected,
+    ModelBlocked,
+    ModelFailure,
+    ReturnedAnswerRejected,
+    digest,
+    once_step,
+    packed,
+)
 from app.editorial.preflight import fixed_budget_report
 from app.editorial.resource_planning import exact_requests, known_sequence_need, plan_record
 from app.editorial.session import admit_answer, instruction
@@ -74,14 +84,32 @@ class ReadReplay(Replay):
         meta, answer = parse_receipt(
             packed(item["reply"]), self.rate, len(raw) + 1024, minimum, capture=original
         )
+        # Reproduce the gateway's final schema gate, not an assumed valid
+        # answer. A returned optional failure consumes its actual budget and
+        # remains a real immutable receipt; an unbound/unknown call never does.
+        if answer is not None:
+            try:
+                schema.model_validate(answer)
+            except ValidationError:
+                answer = None
+                meta["status"] = "invalid"
         require(
-            answer and call["stop"] == meta["stop"] == "stop"
-            and call["answer_hash"] == original["answer_hash"]
-            and call["raw_wire_sha256"] == original["wire_sha256"],
+            call["status"] == meta["status"] and call["stop"] == meta["stop"]
+            and call["answer_hash"] == meta["answer_hash"]
+            and call.get("raw_wire_sha256") == original.get("wire_sha256")
+            and call["input_tokens"] == meta["input_tokens"]
+            and call["output_tokens"] == meta["output_tokens"],
             "Invalid or unbound original reply",
         )
         self.remaining -= meta["input_tokens"] + meta["output_tokens"]
-        return admit_answer(stage, schema, payload, answer), call
+        if answer is None:
+            raise ReturnedAnswerRejected(call, "invalid_return", "无有效答卷")
+        try:
+            return admit_answer(stage, schema, payload, answer), call
+        except (ValidationError, AnswerContentRejected):
+            if once_step(key):
+                raise ReturnedAnswerRejected(call, "admission_rejected", "无有效答卷") from None
+            raise
 
     async def record(self, kind, key, payload):
         if kind == "read_projection":

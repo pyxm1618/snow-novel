@@ -22,6 +22,7 @@ from .policy import (
     ModelBlocked,
     ModelFailure,
     Rate,
+    ReturnedAnswerRejected,
     api_key,
     authorize,
     check_sources,
@@ -315,6 +316,8 @@ async def ask(
                         raise ModelFailure("原始答卷私有回执缺失，禁止自动重发")
                     return restore_original(original.payload, old.payload, cached.payload)
                 return cached.payload
+            if old.payload["status"] == "invalid" and old.payload.get("provider_id"):
+                raise ReturnedAnswerRejected(old.payload, "invalid_return", "已收到的答卷无效，禁止自动重发")
             raise ModelFailure("已收到的答卷无效，禁止自动重发")
         await account(ctx, run_id, permit, max_tokens, token_cap, cost_cap)
         await append(ctx, run_id, "call", entry, key)
@@ -406,5 +409,5 @@ async def ask(
     if final["status"] == "revision_changed":
         raise ModelBlocked("已按回执记账，运行中模型修订号变化，须另建审阅")
     if not answer:
-        raise ModelFailure("模型输出中断、重复字段或 JSON 结构无效，未计入覆盖")
+        raise ReturnedAnswerRejected(final, "invalid_return", "模型输出中断、重复字段或 JSON 结构无效，未计入覆盖")
     return answer

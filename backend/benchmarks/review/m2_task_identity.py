@@ -14,7 +14,7 @@ from app.editorial.policy import digest
 from app.editorial.reading import assemble
 from benchmarks.exercise import require
 from benchmarks.review.replay import evidence_time, first_publication, same
-from benchmarks.review.trace import exchanges
+from benchmarks.review.trace import exchanges, response_content
 
 # An external plan may explicitly constrain any of these actual request fields.
 REQUEST_FIELDS = (
@@ -143,7 +143,7 @@ def _inspect_task_metadata(plan, capture, chapter, *, require_assignment=False):
         same(catalog["chapters"][0]["version"], chapter["version"], "catalog chapter version")
         for name in ("revision", "memory_version", "catalog_version", "profile_version"):
             same(catalog[name], trace[name], "catalog/trace snapshot: " + name)
-    seen = exchanges(report, trace, wire)
+    seen = exchanges(report, trace, wire, allow_optional_rejections=True)
     same(
         [call["id"] for call, _, _ in seen],
         [call["id"] for call in trace["calls"]],
@@ -151,11 +151,11 @@ def _inspect_task_metadata(plan, capture, chapter, *, require_assignment=False):
     )
     at = evidence_time(report["created_at"])
     for (call, _, _), item in zip(seen, wire, strict=True):
-        raw = item["reply"]["choices"][0]["message"]["content"]
+        raw = response_content(item["reply"])
         require(
             _uuid(call["id"])
             and call["model"] == report["model"]
-            and call["raw_wire_sha256"] == digest(raw.encode())
+            and call.get("raw_wire_sha256") == (digest(raw.encode()) if raw is not None else None)
             and at
             <= evidence_time(call["started_at"])
             <= evidence_time(call["finished_at"])

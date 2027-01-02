@@ -10,7 +10,17 @@ from app.platform import Job, Stale
 from . import gateway
 from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract, ReviewRequest
-from .policy import ModelBlocked, ModelFailure, Rate, digest, once_step, packed, settings_ref
+from .policy import (
+    AnswerContentRejected,
+    ModelBlocked,
+    ModelFailure,
+    Rate,
+    ReturnedAnswerRejected,
+    digest,
+    once_step,
+    packed,
+    settings_ref,
+)
 from .runs import change, lookup, purpose_for
 from .store import append, latest, now
 
@@ -114,7 +124,7 @@ def admit_answer(stage, schema, payload, answer):
                          len(set(row["ids"])) == len(row["ids"]) and set(row["ids"]) <= entries.keys()
                      ) else []
             if unsafe_prose(row, evidence_literals(bound)):
-                raise ModelFailure(UNSAFE)
+                raise AnswerContentRejected(UNSAFE)
         scan.pop("placements", None)
         scan.pop("disputes", None)
     if schema.__name__ == "Grounding":
@@ -125,10 +135,10 @@ def admit_answer(stage, schema, payload, answer):
     if schema.__name__ == "Alignment":
         actual = payload["finding"]
         if unsafe_prose(scan, tuple(actual["quotes"]) + tuple(actual["counter"])):
-            raise ModelFailure(UNSAFE)
+            raise AnswerContentRejected(UNSAFE)
         return validated
     if unsafe_prose(scan):
-        raise ModelFailure(UNSAFE)
+        raise AnswerContentRejected(UNSAFE)
     return validated
 
 
@@ -300,6 +310,10 @@ class Session:
         try:
             validated = admit_answer(stage, schema, payload, answer)
         except ValidationError:
+            if once_step(self.last_step):
+                raise ReturnedAnswerRejected(
+                    receipt, "admission_rejected", "模型答卷未通过结构核验，已保留失败记录",
+                ) from None
             count = (
                 len(answer["candidates"]) if isinstance(answer.get("candidates"), list) else None
             )
@@ -315,6 +329,10 @@ class Session:
                 },
             )
             raise ModelFailure("模型答卷未通过结构核验，已保留失败记录") from None
+        except AnswerContentRejected as exc:
+            if once_step(self.last_step):
+                raise ReturnedAnswerRejected(receipt, "admission_rejected", str(exc)) from None
+            raise
         return validated, receipt
 
 

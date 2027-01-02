@@ -40,7 +40,7 @@ from benchmarks.review import blind
 from benchmarks.review.m2_read_replay import verify_diagnostic_product, verify_product
 from benchmarks.review.m2_task_identity import _inspect_task_metadata, internal_diagnostic_plan
 from benchmarks.review.trace import audit_front as m1_audit_front
-from benchmarks.review.trace import check_original, exchanges
+from benchmarks.review.trace import check_original, exchanges, optional_rejections, response_content
 
 _BASE_PRODUCT_TEXT = blind.product_text
 
@@ -86,16 +86,20 @@ class EvidenceAudit:
         self.revision_ledgers = {}
         self.effective_revisions = {}
         self.omission_ids = set()
-        self.exchanges = exchanges(report, trace, wire)
+        self.exchanges = exchanges(report, trace, wire, allow_optional_rejections=True)
+        self.rejected = optional_rejections(trace)
         for call, item in zip(trace["calls"], wire, strict=True):
-            content = item["reply"]["choices"][0]["message"]["content"]
-            require(call["raw_wire_sha256"] == digest(content.encode()), "Unbound raw reply bytes")
+            content = response_content(item["reply"])
+            require(call.get("raw_wire_sha256") == (digest(content.encode()) if content is not None else None),
+                    "Unbound raw reply bytes")
         self.systems = {
             item["reply"]["id"]: json.loads(item["request"])["messages"][0]["content"]
             for item in wire
         }
         receipts = {call["id"]: (call, inputs, answer) for call, inputs, answer in self.exchanges}
         for call, inputs, answer in self.exchanges:
+            if call["id"] in self.rejected:
+                continue
             if call["stage"] in {"draft", "cross_draft"}:
                 draft = Draft.model_validate(answer)
                 self.verify_draft_lineage(call, inputs, draft, receipts)
@@ -111,6 +115,7 @@ class EvidenceAudit:
                 identity = result.get("candidate_id")
                 actual_checks = [c for c, packet, _ in self.exchanges
                                  if c["stage"] in {"omission_check", "omission_cut_check"}
+                                 and c["id"] not in self.rejected
                                  and any(row["id"] == identity for row in packet["candidates"])]
                 if actual_checks:
                     require(len(actual_checks) == 1 and isinstance(answer.get("candidate"), dict)
@@ -392,43 +397,68 @@ class EvidenceAudit:
             new = None
         status = "held"
         result = None
+        rejection = event.get("rejected_return")
+        rejected = None
+        if rejection:
+            require(self.rejected.get(rejection["receipt"]) == rejection,
+                    "Unbound revision rejection")
+            failed = [(c, p) for c, p, _ in self.exchanges if c["id"] == rejection["receipt"]]
+            require(len(failed) == 1, "Missing actual rejected revision receipt")
+            rejected = failed[0]
+            require(rejected[0]["route"] == original.finding.route
+                    and rejected[0]["stage"] in {"first_revision_check", "first_revision_diff"},
+                    "Rejected receipt targets a different stage")
+            base["rejected_return"] = rejection
         if new is not None:
-            receipt = self.revision_checks.get(identity)
-            require(receipt is not None, "Missing independent revision check")
-            call, inputs, packet, check = receipt
             expected = {"core": [r.visible() for r in action.core], "sources": [r.visible() for r in action.sources],
                         "task": action.task, "observations": {"boundaries": action.boundaries}, "gaps": []}
-            require(
-                packet == expected_check_packet(identity, original.finding.route, action.revised, new.extent)
-                and {k: v for k, v in inputs.items() if k != "candidates"} == expected,
-                "Independent revised check saw different sources, earlier result or candidate",
-            )
-            lane = ReviewLane(original.finding.route, [])
-            if check is None:
-                retain_unchecked(lane, new, self.revision_ledgers[identity])
+            packet = expected_check_packet(identity, original.finding.route, action.revised, new.extent)
+            if rejected and rejected[0]["stage"] == "first_revision_check":
+                require(identity not in self.revision_checks and rejected[1] == {**expected, "candidates": [packet]},
+                        "Rejected check did not bind the revised candidate")
             else:
-                retain_checked(lane, new, Check.model_validate(check), action.task,
-                               {"boundaries": action.boundaries}, [*action.core, *action.sources], False,
-                               action.core, action.target, comparison_context=action.context)
-            if not lane.failures and lane.opinions == [new] and new.finding.status == "verified":
-                found = [(c, p, a) for c, p, a in self.exchanges if c["id"] == event.get("difference_receipt")]
-                require(len(found) == 1, "Missing independent difference audit")
-                d, payload, answer = found[0]
+                receipt = self.revision_checks.get(identity)
+                require(receipt is not None, "Missing independent revision check")
+                call, inputs, actual_packet, check = receipt
                 require(
-                    d["stage"] == "first_revision_diff" and d["route"] == call["route"]
-                    and d["started_at"] >= call["finished_at"]
-                    and payload == {"before": before, "after": after, "before_hash": base["before_hash"],
-                                    "after_hash": base["after_hash"], "task": action.task,
-                                    "core": expected["core"], "sources": expected["sources"]},
-                    "Unbound independent difference audit",
+                    actual_packet == packet and {k: v for k, v in inputs.items() if k != "candidates"} == expected,
+                    "Independent revised check saw different sources, earlier result or candidate",
                 )
-                delta = RepairDifference.model_validate(answer)
-                base["difference_receipt"] = d["id"]
-                base["difference_hash"] = digest(delta.model_dump(mode="json"))
-                if difference_approved(delta, base["before_hash"], base["after_hash"]):
-                    status, result = "retained", new
+                lane = ReviewLane(original.finding.route, [])
+                if check is None:
+                    retain_unchecked(lane, new, self.revision_ledgers[identity])
+                else:
+                    retain_checked(lane, new, Check.model_validate(check), action.task,
+                                   {"boundaries": action.boundaries}, [*action.core, *action.sources], False,
+                                   action.core, action.target, comparison_context=action.context)
+                if not lane.failures and lane.opinions == [new] and new.finding.status == "verified":
+                    want = {"before": before, "after": after, "before_hash": base["before_hash"],
+                            "after_hash": base["after_hash"], "task": action.task,
+                            "core": expected["core"], "sources": expected["sources"]}
+                    if rejected:
+                        require(
+                            rejected[0]["stage"] == "first_revision_diff"
+                            and rejected[0]["started_at"] >= call["finished_at"] and rejected[1] == want,
+                            "Rejected difference did not bind the revised candidate",
+                        )
+                    else:
+                        found = [(c, p, a) for c, p, a in self.exchanges if c["id"] == event.get("difference_receipt")]
+                        require(len(found) == 1, "Missing independent difference audit")
+                        d, payload, answer = found[0]
+                        require(
+                            d["stage"] == "first_revision_diff" and d["route"] == call["route"]
+                            and d["started_at"] >= call["finished_at"] and payload == want,
+                            "Unbound independent difference audit",
+                        )
+                        delta = RepairDifference.model_validate(answer)
+                        base["difference_receipt"] = d["id"]
+                        base["difference_hash"] = digest(delta.model_dump(mode="json"))
+                        if difference_approved(delta, base["before_hash"], base["after_hash"]):
+                            status, result = "retained", new
+                else:
+                    require(not rejected, "Unexpected rejection after the revised check failed")
         else:
-            require(identity not in self.revision_checks, "Invalid revised draft received a check")
+            require(identity not in self.revision_checks and not rejected, "Invalid revised draft received a check")
         require({k: v for k, v in event.items() if k != "recorded_at"}
                 == {"stage": "first_revision_result", **base, "status": status},
                 "Revision outcome differs from evidence")
@@ -594,6 +624,7 @@ def audit_front(chapter, report, trace, wire, assigned, *, plan=None, catalog=No
     preserved = m1_audit_front(
         chapter, projected, trace, wire, assigned, accepted_revisions=audit.effective_revisions,
         accepted_omissions={i: audit.drafts[i][2] for i in audit.omission_ids},
+        allow_optional_rejections=True,
     )
     capture = {"report": report, "trace": trace, "wire": wire}
     if plan is None:

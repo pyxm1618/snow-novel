@@ -6,7 +6,7 @@ from pydantic import Field, StrictBool, StringConstraints, ValidationError
 from .anchors import adjoining_text, partition
 from .contracts import Contract
 from .hypothesis_lineage import HypothesisRef, draft_hypotheses
-from .policy import ModelBlocked, digest, packed
+from .policy import ModelBlocked, ReturnedAnswerRejected, digest, packed
 from .reading import Locator, ScopeError, citation
 
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
@@ -32,12 +32,12 @@ class OmissionDifference(Contract):
     reviews: list[DistinctReview] = Field(max_length=4096)
 
 
-PROPOSE = """核对本次已独立核证的初读线索与全部原始及修订审稿意见。仅当存在足以改变作者对关键亮点或主要障碍、实际阅读效果及取舍理解的新发现时，最多返回一条本次 Candidate，并指明有效 hypothesis 和实际路别，否则 route/hypothesis/candidate 全为 null。初读仍是待独立核验的假设，不是事实。待核、撤回、修改前后都算已提过的观点，换词、换路别或换引文不是新增。不得根据卡片数量、分数、期待结果补意见。完整回答原路标准、基于实际可见正文，不修改/代写作者文字。"""
-DEDUP = """独立核对新增提议是否真有原目录尚未表达的关键编辑价值。逐项原样返回 origin，针对原案及其改案整体核实所评对象、命题、阅读效果和作者取舍，完全不同才 distinct；重复或不确定分别标 duplicate/uncertain。同一句原文不同判断只有实际新增价值才可区别。不得把待核/撤回旧意见换词再次提议；没有真正新增填 valuable=false。回传两个原样摘要。本步骤不替代后续完整原文核验。"""
+PROPOSE = """核对本次已独立核证的初读线索与全部原始及修订审稿意见。仅当存在足以改变作者对关键亮点或主要障碍、实际阅读效果及取舍理解的新发现时，最多返回一条本次 Candidate，并指明有效 hypothesis 和实际路别，否则 route/hypothesis/candidate 全为 null。初读仍是待独立核验的假设，不是事实。待核、撤回、修改前后（包括失败的改案）都算已提过的观点，换词、换路别或换引文不是新增。不得根据卡片数量、分数、期待结果补意见。完整回答原路标准、基于实际可见正文，不修改/代写作者文字。"""
+DEDUP = """独立核对新增提议是否真有原目录尚未表达的关键编辑价值。逐项原样返回 origin，针对原案及其改案整体核实所评对象、命题、阅读效果和作者取舍，完全不同才 distinct；重复或不确定分别标 duplicate/uncertain。同一句原文不同判断只有实际新增价值才可区别。不得把待核/撤回旧意见或失败改案换词再次提议；没有真正新增填 valuable=false。回传两个原样摘要。本步骤不替代后续完整原文核验。"""
 
 
 def collect_catalog(lanes):
-    """Include original, held/withdrawn, and actually retained revisions once.
+    """Include original, held/withdrawn, and all completed revision attempts once.
 
     An unbound raw unit cannot safely be represented in the dedup application.
     Do not issue a supplementary nomination if the original catalogue is incomplete.
@@ -49,7 +49,7 @@ def collect_catalog(lanes):
         for identity, raw in lane.original_catalog.items():
             action = lane.revision_tasks.get(identity)
             revised = (action.revised.model_dump(mode="json")
-                       if action and lane.revision_dispositions.get(identity) == "retained" else None)
+                       if action and lane.revision_dispositions.get(identity) in {"retained", "held"} else None)
             catalog.append({"origin": identity, "route": lane.route, "original": raw, "revised": revised})
     return catalog
 
@@ -140,98 +140,103 @@ async def apply_omission(session, scope, readings, lanes):
         await finish("scope_over_window")
         return
 
-    await session.record("seal", "first_omission.begin", {**event, "status": "planned"})
-    session.last_step = "joint.omission.first"
-    if planner := getattr(session, "plan_resources", None):
-        await planner("joint", "first_omission", [("omission", "first", PROPOSE, payload, OmissionProposal)])
-    proposal, receipt = await session.invoke("joint", "omission", "first", PROPOSE, payload, OmissionProposal)
-    event["proposal_receipt"] = receipt["id"]
-    event["proposal_hash"] = digest(proposal.model_dump(mode="json"))
-    if proposal.candidate is None:
-        await finish("none" if proposal.route is None and proposal.hypothesis is None else "invalid")
-        return
-    selected = next((l for l in lanes if l.route == proposal.route), None)
-    hypothesis = hypotheses.get(proposal.hypothesis)
-    if selected is None or hypothesis is None or hypothesis["route"] != proposal.route:
-        await finish("invalid")
-        return
     try:
-        candidate = Candidate.model_validate(proposal.candidate)
-        references = [HypothesisRef.model_validate(u) for u in candidate.source_units]
-        links = {(u.id, u.content_hash) for u in references}
-        if len(links) != len(references):
+        await session.record("seal", "first_omission.begin", {**event, "status": "planned"})
+        session.last_step = "joint.omission.first"
+        if planner := getattr(session, "plan_resources", None):
+            await planner("joint", "first_omission", [("omission", "first", PROPOSE, payload, OmissionProposal)])
+        proposal, receipt = await session.invoke("joint", "omission", "first", PROPOSE, payload, OmissionProposal)
+        event["proposal_receipt"] = receipt["id"]
+        event["proposal_hash"] = digest(proposal.model_dump(mode="json"))
+        if proposal.candidate is None:
+            await finish("none" if proposal.route is None and proposal.hypothesis is None else "invalid")
+            return
+        selected = next((l for l in lanes if l.route == proposal.route), None)
+        hypothesis = hypotheses.get(proposal.hypothesis)
+        if selected is None or hypothesis is None or hypothesis["route"] != proposal.route:
             await finish("invalid")
             return
-        if (hypothesis["id"], hypothesis["content_hash"]) not in links:
+        try:
+            candidate = Candidate.model_validate(proposal.candidate)
+            references = [HypothesisRef.model_validate(u) for u in candidate.source_units]
+            links = {(u.id, u.content_hash) for u in references}
+            if len(links) != len(references):
+                await finish("invalid")
+                return
+            if (hypothesis["id"], hypothesis["content_hash"]) not in links:
+                await finish("invalid")
+                return
+            allowed_links = {(u["id"], u["content_hash"]) for u in hypotheses.values()
+                             if u["route"] == selected.route}
+            if not links <= allowed_links:
+                await finish("invalid")
+                return
+            identity = f"{selected.route}.{receipt['id']}.1"
+            opinion = bind(identity, selected.route, candidate, core, sources, scope.gaps,
+                           session.request, permit_gap_admission=False)
+            if not overlaps(opinion.finding.evidence, hypothesis, visible):
+                await finish("invalid")
+                return
+        except (ValidationError, ScopeError, AttributeError):
             await finish("invalid")
             return
-        allowed_links = {(u["id"], u["content_hash"]) for u in hypotheses.values()
-                         if u["route"] == selected.route}
-        if not links <= allowed_links:
-            await finish("invalid")
+        raw = candidate.model_dump(mode="json")
+        event.update(candidate_id=identity, candidate_hash=digest(raw), hypothesis=proposal.hypothesis)
+        # Exact same substantive original fields are never 'novel' by changing
+        # evidence or route. Non-exact semantic comparisons require independent audit.
+        fields = ("judgment", "effect", "condition", "direction", "cost")
+        if any(all(raw[k] == prev[k] for k in fields)
+               for entry in catalog for prev in (entry["original"], entry["revised"]) if prev):
+            await finish("duplicate")
             return
-        identity = f"{selected.route}.{receipt['id']}.1"
-        opinion = bind(identity, selected.route, candidate, core, sources, scope.gaps,
-                       session.request, permit_gap_admission=False)
-        if not overlaps(opinion.finding.evidence, hypothesis, visible):
-            await finish("invalid")
+        delta_payload = {"candidate": raw, "candidate_hash": event["candidate_hash"],
+                         "original_catalog": catalog, "original_catalog_hash": event["catalog_hash"],
+                         "task": task, **material}
+        session.last_step = "joint.omission_dedup.first"
+        if planner := getattr(session, "plan_resources", None):
+            await planner("joint", "omission_dedup", [
+                ("omission_dedup", "first", DEDUP, delta_payload, OmissionDifference)])
+        difference, checked = await session.invoke("joint", "omission_dedup", "first", DEDUP,
+                                                   delta_payload, OmissionDifference)
+        event["dedup_receipt"] = checked["id"]
+        event["dedup_hash"] = digest(difference.model_dump(mode="json"))
+        if not distinct_approved(difference, catalog, event["candidate_hash"]):
+            await finish("duplicate_or_uncertain")
             return
-    except (ValidationError, ScopeError, AttributeError):
-        await finish("invalid")
-        return
-    raw = candidate.model_dump(mode="json")
-    event.update(candidate_id=identity, candidate_hash=digest(raw), hypothesis=proposal.hypothesis)
-    # Exact same substantive original fields are never 'novel' by changing
-    # evidence or route. Non-exact semantic comparisons require independent audit.
-    fields = ("judgment", "effect", "condition", "direction", "cost")
-    if any(all(raw[k] == prev[k] for k in fields)
-           for entry in catalog for prev in (entry["original"], entry["revised"]) if prev):
-        await finish("duplicate")
-        return
-    delta_payload = {"candidate": raw, "candidate_hash": event["candidate_hash"],
-                     "original_catalog": catalog, "original_catalog_hash": event["catalog_hash"],
-                     "task": task, **material}
-    session.last_step = "joint.omission_dedup.first"
-    if planner := getattr(session, "plan_resources", None):
-        await planner("joint", "omission_dedup", [
-            ("omission_dedup", "first", DEDUP, delta_payload, OmissionDifference)])
-    difference, checked = await session.invoke("joint", "omission_dedup", "first", DEDUP,
-                                               delta_payload, OmissionDifference)
-    event["dedup_receipt"] = checked["id"]
-    event["dedup_hash"] = digest(difference.model_dump(mode="json"))
-    if not distinct_approved(difference, catalog, event["candidate_hash"]):
-        await finish("duplicate_or_uncertain")
-        return
-    lane = ReviewLane(selected.route, [])
-    _, boundaries = adjoining_text(scope, core)
-    # Same full independent candidate gate; it does not receive original
-    # decisions, candidate catalog or the expected deduction conclusion.
-    inputs = {**material, "task": task[selected.route], "gaps": scope.gaps,
-              "observations": {"boundaries": boundaries, "reread_turns": []}}
-    key = "first_omission"
-    session.last_step = f"{selected.route}.omission_check.{key}.0"
-    await check_candidates(session, lane, key, core, sources, inputs, [(opinion, candidate)],
-                           full_target=scope.target, comparison_context=scope.context, phase="omission")
-    if first_proof_ready(opinion):
-        await check_prefix(session, scope, opinion, phase="omission")
-    if opinion.extent == "whole" and session.request.scope == "book":
-        reading = next(r for r in readings if r.route == selected.route)
-        await check_whole(session, reading, opinion, bool(scope.gaps or reading.gaps), phase="omission")
-    if lane.failures or lane.opinions != [opinion] or opinion.finding.status != "verified":
-        await finish("check_held")
-        return
-    others = [item for l in lanes for item in l.opinions if item.finding.status == "verified"]
-    if conflicting_facts([*others, opinion]):
-        await finish("competing_verified_facts")
-        return
-    # Do not turn a formerly complete scoring input into a reduction solely
-    # to make space for a supplemental candidate.
-    eligible = [item for item in selected.opinions if item.finding.status == "verified"]
-    if len(packed([item.packet() for item in [*eligible, opinion]])) > session.rate.input_limit // 2:
-        await finish("would_reduce_existing")
-        return
-    selected.opinions.append(opinion)
-    selected.count += 1
-    selected.omission_ids.add(identity)
-    event["new_count"] = 1
-    await finish("retained")
+        lane = ReviewLane(selected.route, [])
+        _, boundaries = adjoining_text(scope, core)
+        # Same full independent candidate gate; it does not receive original
+        # decisions, candidate catalog or the expected deduction conclusion.
+        inputs = {**material, "task": task[selected.route], "gaps": scope.gaps,
+                  "observations": {"boundaries": boundaries, "reread_turns": []}}
+        key = "first_omission"
+        session.last_step = f"{selected.route}.omission_check.{key}.0"
+        await check_candidates(session, lane, key, core, sources, inputs, [(opinion, candidate)],
+                               full_target=scope.target, comparison_context=scope.context, phase="omission")
+        if first_proof_ready(opinion):
+            await check_prefix(session, scope, opinion, phase="omission")
+        if opinion.extent == "whole" and session.request.scope == "book":
+            reading = next(r for r in readings if r.route == selected.route)
+            await check_whole(session, reading, opinion, bool(scope.gaps or reading.gaps), phase="omission")
+        if lane.failures or lane.opinions != [opinion] or opinion.finding.status != "verified":
+            await finish("check_held")
+            return
+        others = [item for l in lanes for item in l.opinions if item.finding.status == "verified"]
+        if conflicting_facts([*others, opinion]):
+            await finish("competing_verified_facts")
+            return
+        # Do not turn a formerly complete scoring input into a reduction solely
+        # to make space for a supplemental candidate.
+        eligible = [item for item in selected.opinions if item.finding.status == "verified"]
+        if len(packed([item.packet() for item in [*eligible, opinion]])) > session.rate.input_limit // 2:
+            await finish("would_reduce_existing")
+            return
+        selected.opinions.append(opinion)
+        selected.count += 1
+        selected.omission_ids.add(identity)
+        event["new_count"] = 1
+        await finish("retained")
+    except ReturnedAnswerRejected as exc:
+        event["rejected_return"] = exc.proof
+        lanes[0].gaps.append("首评遗漏独立核查答卷未通过，本次补查结束")
+        await finish("reply_rejected")

@@ -7,14 +7,16 @@ from conftest import OfflineEditor
 from app.editorial.assessment import Candidate, ReviewLane, bind, check_candidates
 from app.editorial.contracts import ReviewRequest
 from app.editorial.first_revision import apply_revisions
-from app.editorial.policy import digest
+from app.editorial.policy import ModelBlocked, ModelFailure, ReturnedAnswerRejected, digest
 from app.editorial.reading import Span
+from app.platform import ExternalUncertain
 
 
 @pytest.mark.parametrize("arm", [
     "baseline", "eligible", "core_unresolved", "core_contradiction", "local_impact",
     "nonseparable", "wrong_span", "whole", "new_check_pending", "diff_reject",
     "diff_identity", "no_repair",
+    "check_rejected", "diff_rejected", "blocked", "invariant", "unknown",
 ])
 async def test_one_first_revision_actual_independent_requests(arm):
     book = "7257bfd3-eb13-4cf6-bd38-f43de0f059b1"
@@ -52,6 +54,15 @@ async def test_one_first_revision_actual_independent_requests(arm):
 
         async def invoke(self, route, stage, part, prompt, payload, schema):
             calls.append((stage, payload))
+            if stage == "first_revision_check" and arm in {"blocked", "invariant", "unknown"}:
+                raise {"blocked": ModelBlocked, "invariant": ModelFailure,
+                       "unknown": ExternalUncertain}[arm]("synthetic hard stop")
+            if (stage, arm) in {("first_revision_check", "check_rejected"), ("first_revision_diff", "diff_rejected")}:
+                raise ReturnedAnswerRejected(
+                    {"id": f"receipt-{len(calls)}", "key": f"{route}.{stage}.{part}",
+                     "answer_hash": digest("{}"), "raw_wire_sha256": digest(b"{}")},
+                    "invalid_return", "known returned rejection",
+                )
             if stage in {"check", "first_revision_check"}:
                 answer = OfflineEditor().answer("Checks", payload, prompt)
                 packet = payload["candidates"][0]
@@ -104,6 +115,13 @@ async def test_one_first_revision_actual_independent_requests(arm):
         [(opinion, original)], full_target=core, comparison_context=core,
     )
     assert len(lane.opinions) == 1 and lane.opinions[0].finding.status == "pending"
+    if arm in {"blocked", "invariant", "unknown"}:
+        with pytest.raises({"blocked": ModelBlocked, "invariant": ModelFailure, "unknown": ExternalUncertain}[arm]):
+            await apply_revisions(session, lane)
+        assert [stage for stage, _ in calls] == ["check", "first_revision_check"]
+        assert not any(s.get("stage") == "first_revision_result" for _, _, s in seals)
+        assert lane.opinions[0].finding.status == "pending"
+        return
     await apply_revisions(session, lane)
     await apply_revisions(session, lane)  # cannot draw another check in the same report
     result = lane.opinions[0]
@@ -111,11 +129,16 @@ async def test_one_first_revision_actual_independent_requests(arm):
     assert result.finding.status == ("verified" if arm == "eligible" else "pending")
     assert result.finding.effect == ("图案后显形成辨认。" if arm == "eligible" else original.effect)
     expected = ["check"]
-    if arm in {"eligible", "new_check_pending", "diff_reject", "diff_identity"}:
+    if arm in {"eligible", "new_check_pending", "diff_reject", "diff_identity", "check_rejected", "diff_rejected"}:
         expected += ["first_revision_check"]
-        if arm != "new_check_pending":
+        if arm not in {"new_check_pending", "check_rejected"}:
             expected += ["first_revision_diff"]
     assert [stage for stage, _ in calls] == expected
+    if arm in {"check_rejected", "diff_rejected"}:
+        event = next(v for _, _, v in seals if v.get("stage") == "first_revision_result")
+        assert event["status"] == "held" and event["rejected_return"]["kind"] == "invalid_return"
+        assert len([v for _, _, v in seals if v.get("stage") == "first_revision_result"]) == 1
+        assert lane.revision_dispositions[origin] == "held" and lane.opinions[0] is opinion
     if arm == "eligible":
         event = next(v for _, _, v in seals if v.get("stage") == "first_revision_result")
         assert event["original_status"] == "pending" and event["status"] == "retained"

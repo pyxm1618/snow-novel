@@ -1,9 +1,11 @@
 """Public synthetic PostgreSQL / HTTP / actual worker / exact-replay comparisons."""
 from copy import deepcopy
 
+import httpx
 import pytest
 from test_bounded_protocol import captured
 from test_revisions import edit
+from test_worker import begin
 
 from app.editorial.check_identity import source_id
 
@@ -101,7 +103,12 @@ async def test_public_comparison_range_net_effect(manuscript, provider, monkeypa
     assert not [s for s in trace["seals"] if s.get("stage") == "first_revision_result"]
 
 
-@pytest.mark.parametrize("policy", ["revision_baseline", "revision_approved", "omission_approved"])
+@pytest.mark.parametrize("policy", [
+    "revision_baseline", "revision_approved", "omission_approved",
+    "revision_retained_exact", "revision_held_exact", "revision_held_new",
+    "revision_check_invalid", "revision_diff_invalid", "revision_check_unknown",
+    "omission_proposal_invalid", "omission_dedup_invalid", "omission_check_invalid",
+])
 async def test_public_refinement_and_omission_separate_net_effect(
     manuscript, provider, monkeypatch, tmp_path, policy,
 ):
@@ -112,11 +119,29 @@ async def test_public_refinement_and_omission_separate_net_effect(
 
     def answer(name, payload, system):
         if name == "RepairDifference":
+            if policy == "revision_diff_invalid":
+                return {}
             return {"before_hash": payload["before_hash"], "after_hash": payload["after_hash"],
                     "same_subject": True, "same_core_effect": True, "same_direction": True,
                     "conditions_preserved": True, "cost_preserved": True, "no_new_claim": True,
-                    "separable_only": True, "valuable": True, "reason": "原核心仍保留"}
-        if name == "OmissionProposal" and policy == "omission_approved":
+                    "separable_only": policy not in {"revision_held_exact", "revision_held_new"},
+                    "valuable": True, "reason": "原核心仍保留"}
+        if name == "OmissionProposal" and policy == "omission_proposal_invalid":
+            return {}
+        if name == "OmissionProposal" and policy in {"revision_retained_exact", "revision_held_exact"}:
+            h = next(h for h in payload["source_hypotheses"] if h["route"] == "commercial"
+                     and any(w["ref"] == "p1" for w in h["original_anchors"] + h["supporting_context"]))
+            item = next(row for row in payload["original_catalog"] if row["route"] == "commercial")
+            # The exact attempted change, disguised only with new lineage.
+            # This is independent of whether the original attempt was retained.
+            seed = deepcopy(item["original"])
+            seed["effect"] = seed["effect"].removesuffix(removed)
+            assert item["revised"]["effect"] == seed["effect"]
+            seed["source_units"] = [{"id": h["id"], "content_hash": h["content_hash"]}]
+            return {"route": "commercial", "hypothesis": h["hypothesis"], "candidate": seed}
+        if name == "OmissionProposal" and policy in {
+            "omission_approved", "revision_held_new", "omission_dedup_invalid", "omission_check_invalid",
+        }:
             # The only supplemental idea is an independently admitted source
             # from the real free-lane Read, not an oracle sent to the product.
             h = next(h for h in payload["source_hypotheses"] if h["route"] == "free"
@@ -128,6 +153,8 @@ async def test_public_refinement_and_omission_separate_net_effect(
                                  source_units=[{"id": h["id"], "content_hash": h["content_hash"]}])
             return {"route": "free", "hypothesis": h["hypothesis"], "candidate": new}
         if name == "OmissionDifference":
+            if policy == "omission_dedup_invalid":
+                return {}
             return {"candidate_hash": payload["candidate_hash"],
                     "original_catalog_hash": payload["original_catalog_hash"],
                     "valuable": True, "complete": True,
@@ -135,7 +162,10 @@ async def test_public_refinement_and_omission_separate_net_effect(
         reply = normal_score(name, base(name, payload, system))
         if name == "Read":
             q = locator(payload["core"], 2)
-            reply.update(note="封套位置改变", note_sources=[q], effects=[{"source": q, "effect": "辨认位置改变"}],
+            if policy in {"revision_retained_exact", "revision_held_exact"}:
+                q = locator(payload["core"], 0)
+            note = "座签位置改变" if policy in {"revision_retained_exact", "revision_held_exact"} else "封套位置改变"
+            reply.update(note=note, note_sources=[q], effects=[{"source": q, "effect": "辨认位置改变"}],
                          queries=[])
         if name == "Draft":
             for row in reply["candidates"]:
@@ -147,8 +177,12 @@ async def test_public_refinement_and_omission_separate_net_effect(
         if name == "Checks":
             for item, check in zip(payload["candidates"], reply["checks"], strict=True):
                 check["premises"] = []
+                if policy == "omission_check_invalid" and item["judgment"] == "封套合并后位置线索变弱":
+                    return {}
                 if item["judgment"] != "顾禾翻过座签，随后展示图案":
                     continue
+                if policy == "revision_check_invalid" and removed not in item["effect"]:
+                    return {}
                 fields = {f["field"]: f for f in check["semantic"]["fields"]}
                 fact = {"subject": "顾禾", "predicate": "翻过来", "object": "座签",
                         "time": "此刻", "channel": "objective", "positive": True}
@@ -166,18 +200,67 @@ async def test_public_refinement_and_omission_separate_net_effect(
         return reply
 
     provider.answer = answer
+    if policy == "revision_check_unknown":
+        async def fail_unknown():
+            name, payload, _ = provider.calls[-1]
+            if name == "Checks" and payload["candidates"][0]["judgment"] == "顾禾翻过座签，随后展示图案" and removed not in payload["candidates"][0]["effect"]:
+                raise httpx.ReadTimeout("synthetic unknown optional call")
+
+        provider.hook = fail_unknown
+        report = await begin(current)
+        client, path, chapter = current
+        trace = (await client.get(path + "/reviews/" + report["run_id"] + "/trace")).raise_for_status().json()
+        import json
+        import os
+        from pathlib import Path
+        if target := os.environ.get("SNOW_BOUNDED_EVIDENCE"):
+            with (Path(target) / (policy + ".json")).open("x") as out:
+                json.dump({"chapter": chapter, "report": report, "trace": trace}, out, ensure_ascii=False)
+        assert report["status"] == "uncertain" and report["usage"]["unknown"] == 1
+        assert not report["first_screen"] and report["report_revision"] == 0
+        assert trace["calls"][-1]["stage"] == "first_revision_check"
+        assert trace["calls"][-1]["status"] == "reserved"
+        assert not [s for s in trace["seals"] if s.get("stage") == "first_revision_result"]
+        return
     report, trace = await captured(current, provider, monkeypatch, tmp_path, policy, verify_measurement=True)
+    held = policy in {"revision_baseline", "revision_held_exact", "revision_held_new",
+                      "revision_check_invalid", "revision_diff_invalid"}
+    extra = policy in {"omission_approved", "revision_held_new"}
     commercial = next(f for f in report["findings"] if f["route"] == "commercial")
-    assert commercial["status"] == ("pending" if policy == "revision_baseline" else "verified")
-    assert commercial["effect"] == ("图案后显形成辨认。" + removed
-                                    if policy == "revision_baseline" else "图案后显形成辨认。")
+    assert commercial["status"] == ("pending" if held else "verified")
+    assert commercial["effect"] == ("图案后显形成辨认。" + removed if held else "图案后显形成辨认。")
     original = [s for s in trace["seals"] if s.get("stage") == "numbered"]
     assert sum(s["count"] for s in original) == 2
     rev = [s for s in trace["seals"] if s.get("stage") == "first_revision_result"]
     assert len(rev) == int(policy != "revision_baseline")
     if rev:
-        assert rev[0]["original_status"] == "pending" and rev[0]["status"] == "retained"
+        assert rev[0]["original_status"] == "pending"
+        assert rev[0]["status"] == ("held" if held else "retained")
+        if policy in {"revision_check_invalid", "revision_diff_invalid"}:
+            rejected = rev[0]["rejected_return"]
+            exact = next(c for c in trace["calls"] if c["id"] == rejected["receipt"])
+            expected = "first_revision_check" if policy == "revision_check_invalid" else "first_revision_diff"
+            assert exact["status"] == "invalid" and exact["stage"] == expected
+            assert exact["answer_hash"] == rejected["answer_hash"] and exact["raw_wire_sha256"] == rejected["raw_wire_sha256"]
+            assert sum(c["stage"] == expected for c in trace["calls"]) == 1
     omission = next(s for s in trace["seals"] if s.get("stage") == "first_omission" and s["status"] != "planned")
-    assert omission["new_count"] == int(policy == "omission_approved")
-    assert len(report["findings"]) == 2 + int(policy == "omission_approved")
+    assert omission["new_count"] == int(extra)
+    if policy in {"revision_retained_exact", "revision_held_exact"}:
+        assert omission["status"] == "duplicate"
+        assert not [c for c in trace["calls"] if c["stage"].startswith("omission_")]
+    if policy.startswith("omission_") and policy.endswith("_invalid"):
+        assert omission["status"] == "reply_rejected"
+        expected = {"omission_proposal_invalid": "omission", "omission_dedup_invalid": "omission_dedup",
+                    "omission_check_invalid": "omission_check"}[policy]
+        rejected = omission["rejected_return"]
+        exact = next(c for c in trace["calls"] if c["id"] == rejected["receipt"])
+        assert exact["stage"] == expected and exact["status"] == "invalid"
+        assert sum(c["stage"] == expected for c in trace["calls"]) == 1
+        assert report["status"] == "partial"
+    assert len(report["findings"]) == 2 + int(extra)
     assert all(f["status"] == "verified" for f in report["findings"] if f["route"] != "commercial")
+    literary = next(f for f in report["findings"] if f["route"] == "literary")
+    assert literary["id"] in report["first_screen"]
+    assert (commercial["id"] in report["first_screen"]) != held
+    assert [a["score"] for a in report["assessments"] if a["route"] == "literary"] == [7]
+    assert [a["score"] for a in report["assessments"] if a["route"] == "commercial"] == [None if held else 7]

@@ -17,6 +17,7 @@ from app.editorial.reading import Scope, Span
     "missed_strength", "missed_weakness", "covered", "paraphrase", "old_pending",
     "none", "missing_dedup_identity", "uncertain", "new_check_held", "unbound_hypothesis",
     "incomplete_catalog", "no_bound_hypothesis",
+    "revision_retained_exact", "revision_held_exact", "revision_held_paraphrase", "revision_held_new",
 ])
 async def test_omission_once_real_dedup_and_check(arm):
     chapter = "0b7011b5-6399-49df-837f-0a927f74a2e6"
@@ -41,14 +42,26 @@ async def test_omission_once_real_dedup_and_check(arm):
     if arm in {"paraphrase", "old_pending"}:
         original = candidate(judgment="封套的位置线索需要留意", effect="读者需要区分两只封套",
                              evidence=[locs[1]], direction="核对封套位置的区分")
+    revised = candidate(judgment="信封汇合后位置区分变弱", effect="读者需重新识别封套",
+                        kind="revisit", direction="核对新的识别线索", evidence=[locs[2]])
+    if arm.startswith("revision_"):
+        original = dict(revised, effect=revised["effect"] + "而且必定意味着门外有人。")
     existing = Candidate.model_validate(original)
     old = bind("literary.original.1", "literary", existing, rows, [], [], req)
-    if arm == "old_pending":
+    if arm == "old_pending" or arm.startswith("revision_held"):
         old.finding.status = "pending"
         old.finding.reason = "待核"
     lanes = [ReviewLane("literary", [], opinions=[old], count=1, collect_revisions=True),
              ReviewLane("commercial", [], collect_revisions=True), ReviewLane("free", [], collect_revisions=True)]
     lanes[0].original_catalog[old.finding.id] = existing.model_dump(mode="json") if arm != "incomplete_catalog" else None
+    if arm.startswith("revision_"):
+        action = Candidate.model_validate(revised)
+        lanes[0].revision_tasks[old.finding.id] = SimpleNamespace(revised=action)
+        lanes[0].revision_dispositions[old.finding.id] = (
+            "retained" if arm == "revision_retained_exact" else "held")
+        if arm == "revision_retained_exact":
+            old = bind(old.finding.id, "literary", action, rows, [], [], req)
+            lanes[0].opinions[0] = old
     h = {"id": "effects.0", "content_hash": "a"*64, "disposition": "admitted",
          # Match actual independent Read projection, which intentionally has no UUID/version.
          "projected_path": "effects.0", "confirmed_anchors": [
@@ -75,6 +88,10 @@ async def test_omission_once_real_dedup_and_check(arm):
             if stage == "omission":
                 assert "scores" not in payload and "first_screen" not in payload
                 assert len(payload["original_catalog"]) == 1
+                if arm.startswith("revision_"):
+                    # Failed revisions are previous attempts too. Neither
+                    # their changed route/evidence nor a new ID entitles a retry.
+                    assert payload["original_catalog"][0]["revised"] == action.model_dump(mode="json")
                 key = payload["source_hypotheses"][0]["hypothesis"]
                 if arm == "none":
                     answer = {"route": None, "hypothesis": None, "candidate": None}
@@ -85,6 +102,12 @@ async def test_omission_once_real_dedup_and_check(arm):
                         if arm != "missed_strength" else candidate(
                             judgment="合并动作带来意外变化", effect="并置形成对照", evidence=[locs[2]])
                     )
+                    if arm in {"revision_retained_exact", "revision_held_exact", "revision_held_paraphrase"}:
+                        new = deepcopy(revised)
+                        if arm == "revision_held_paraphrase":
+                            new["judgment"] = "两只封套的位置变得难以区分"
+                    if arm == "revision_held_new":
+                        new = candidate(judgment="合并动作带来意外变化", effect="并置形成对照", evidence=[locs[2]])
                     if arm == "covered":
                         new = deepcopy(original)
                         new["evidence"] = [locs[2]]
@@ -92,12 +115,14 @@ async def test_omission_once_real_dedup_and_check(arm):
                                             if arm != "unbound_hypothesis" else "b"*64}]
                     answer = {"route": "free", "hypothesis": key, "candidate": new}
             elif stage == "omission_dedup":
+                if arm.startswith("revision_"):
+                    assert payload["original_catalog"][0]["revised"] == action.model_dump(mode="json")
                 answer = {"candidate_hash": payload["candidate_hash"],
                           "original_catalog_hash": payload["original_catalog_hash"],
                           "valuable": True, "complete": True,
                           "reviews": [] if arm == "missing_dedup_identity" else [
                               {"origin": row["origin"], "relation":
-                               "duplicate" if arm in {"paraphrase", "old_pending"} else
+                               "duplicate" if arm in {"paraphrase", "old_pending", "revision_held_paraphrase"} else
                                "uncertain" if arm == "uncertain" else "distinct"}
                               for row in payload["original_catalog"]
                           ]}
@@ -115,7 +140,7 @@ async def test_omission_once_real_dedup_and_check(arm):
     await apply_omission(session, scope, [reading], lanes)
     await apply_omission(session, scope, [reading], lanes)
     result = next(s for _, _, s in seals if s.get("stage") == "first_omission" and s["status"] != "planned")
-    positive = arm in {"missed_strength", "missed_weakness"}
+    positive = arm in {"missed_strength", "missed_weakness", "revision_held_new"}
     assert result["new_count"] == int(positive)
     assert sum(l.count for l in lanes) == 1 + int(positive)
     assert lanes[0].opinions == [old] and lanes[0].original_catalog[old.finding.id] == (
@@ -126,9 +151,13 @@ async def test_omission_once_real_dedup_and_check(arm):
         assert [stage for stage, _ in calls] == ["omission", "omission_dedup", "omission_check"]
     elif arm in {"incomplete_catalog", "no_bound_hypothesis"}:
         assert not calls
-    elif arm in {"covered", "none", "unbound_hypothesis"}:
+    elif arm in {"covered", "none", "unbound_hypothesis", "revision_retained_exact", "revision_held_exact"}:
         assert [stage for stage, _ in calls] == ["omission"]
     elif arm == "new_check_held":
         assert [stage for stage, _ in calls] == ["omission", "omission_dedup", "omission_check"]
     else:
         assert [stage for stage, _ in calls] == ["omission", "omission_dedup"]
+
+    if arm.startswith("revision_held"):
+        assert old.finding.status == "pending"
+        assert lanes[0].revision_dispositions[old.finding.id] == "held"
