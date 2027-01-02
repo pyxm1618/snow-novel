@@ -570,6 +570,7 @@ async def test_anonymous_alternate_readings(manuscript, provider, wire, tmp_path
 def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     """The paired values used by the legacy comparison may both be wrong."""
     original = blind.read(folder / "current.json")
+    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
 
     def check(mutated, expected):
         with pytest.raises(RuntimeError, match=expected):
@@ -577,7 +578,9 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
 
     mutated = deepcopy(original)
     mutated["trace"]["calls"][0]["raw_wire_sha256"] = "0" * 64
-    check(mutated, "Invalid or unbound original reply")
+    # The exact first-report identity preflight now rejects a false raw
+    # response-byte digest before the full product replay can consume it.
+    check(mutated, "First-report receipt identity, original bytes or timing mismatch")
 
     mutated = deepcopy(original)
     raw = mutated["wire"][0]["reply"]["choices"][0]["message"]
@@ -586,10 +589,14 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     mutated["trace"]["calls"][0]["raw_wire_sha256"] = digest(raw["content"].encode())
     check(mutated, "Inconsistent seal")
 
-    for bad_event in (None, "published", {"stage": "published"}):
+    for bad_event, expected in (
+        (None, "Missing or malformed publication evidence"),
+        ("published", "Missing or malformed publication evidence"),
+        ({"stage": "published"}, "Inconsistent first publication"),
+    ):
         mutated = deepcopy(original)
         mutated["trace"]["events"][-1] = bad_event
-        check(mutated, "stage event|timestamp")
+        check(mutated, expected)
 
     for kind in ("decisions", "seals", "events", "dependencies"):
         for duplicate in (False, True):
@@ -657,13 +664,13 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     mutated = deepcopy(original)
     for section in ("report", "trace"):
         mutated[section]["revision"] += 1
-    check(mutated, "edition")
+    check(mutated, "Inconsistent report/request identity: revision")
     mutated = deepcopy(original)
     mutated["report"]["gaps"] = ["尚有一处未核"]
-    check(mutated, "complete")
+    check(mutated, "Inconsistent first publication: gaps")
     mutated = deepcopy(original)
     mutated["report"]["assessments"] = []
-    check(mutated, "public output")
+    check(mutated, "Inconsistent first publication: assessments")
     mutated = deepcopy(original)
     for report in [mutated["report"], mutated["trace"]["reports"][0]]:
         report["first_screen"].pop()
@@ -713,8 +720,15 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     mutated["trace"]["calls"][-1]["input_hash"] = digest(item["request"].encode())
     check(mutated, "Wire input")
     mutated = deepcopy(original)
-    mutated["trace"]["calls"].pop()
+    missing = mutated["trace"]["calls"].pop()
     mutated["wire"].pop()
+    check(mutated, "Run identity or receipt count mismatch")
+    # Even with the capture counts made internally consistent, the omitted
+    # mandatory original request must still fail the actual ordered replay.
+    usage = mutated["report"]["usage"]
+    usage["calls"] -= 1
+    for key in ("input_tokens", "output_tokens"):
+        usage[key] -= missing[key]
     check(mutated, "Missing product call")
 
     used = set()
@@ -722,6 +736,7 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     check_replay = dict(original, build=plan.candidate)
     with pytest.raises(RuntimeError, match="Reused run"):
         blind.independent(plan, check_replay, "candidate", ticket, used)
+    assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
 
 
 def assert_linked_scores_reconciled(folder, plan, ticket):
