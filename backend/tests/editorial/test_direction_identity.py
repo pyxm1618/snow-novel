@@ -40,7 +40,7 @@ def segment(text, statement, action, affirmative, target, role="advice", context
     "new-reason", "new-grade", "new-placement", "embedded-opposite", "false-context",
     "missing-anchor", "quotation", "polarity-missing", "polarity-overlap",
     "ordinary-cue", "action-mismatch", "two-actions-one-statement", "double-negation",
-    "unrelated-clause", "object-negation", "unsafe",
+    "unrelated-clause", "object-negation", "false-hypothesis-role", "unsafe",
 ])
 async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
     quote_line = "纸边批注写着删去水痕。" if arm == "quotation" else P3
@@ -54,6 +54,7 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         "ordinary-cue": OPPOSITE,
         "action-mismatch": OPPOSITE,
         "two-actions-one-statement": "请保留水痕。随后必须删去水痕。",
+        "false-hypothesis-role": "请保留水痕。随后必须删去水痕。",
         "double-negation": "我不希望作者不删去水痕。",
         "unrelated-clause": "我不想喝水，作者应该删去水痕。",
         "object-negation": "作者应删去不明显的水痕。",
@@ -132,6 +133,12 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                 if arm == "two-actions-one-statement":
                     fields[0]["segments"] = [segment(text, text, "keep", True, primary)]
                     fields[0]["segments"][0]["action"]["operation_text"] = "保留"
+                if arm == "false-hypothesis-role":
+                    fields[0]["segments"] = [
+                        segment("请保留水痕。", "请保留水痕。", "keep", True, primary),
+                        segment("随后必须删去水痕。", "必须删去水痕。", "remove", True, primary,
+                                "hypothesis", "随后"),
+                    ]
                 if arm == "double-negation":
                     fields[0]["segments"][0]["action"]["polarity_text"] = "不希望"
                 if arm == "unrelated-clause":

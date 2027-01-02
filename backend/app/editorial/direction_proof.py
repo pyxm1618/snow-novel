@@ -151,6 +151,12 @@ def one_action(action, segment):
         return False
 
     readings = list(advice(action.statement))
+    # A non-operative role cannot hide a positively identified actual
+    # recommendation in the complete original segment. Quoted literal
+    # words and genuine hypothetical contexts are already excluded by the
+    # existing grammar; an ambiguous role remains held.
+    if action.role in {"hypothesis", "quotation"} and any(advice(segment)):
+        return False
     if action.role in {"advice", "conditional"} and (
         len(readings) != 1 or readings[0].action != action.operation
     ):
