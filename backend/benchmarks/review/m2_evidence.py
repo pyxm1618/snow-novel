@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
 
+from pydantic import ValidationError
+
 from app.editorial.assessment import (
     Candidate,
     Check,
@@ -23,8 +25,11 @@ from app.editorial.assessment import (
 from app.editorial.check_identity import typed_packet
 from app.editorial.contracts import ReviewRequest
 from app.editorial.evidence_projection import checked_projection
+from app.editorial.first_read import ReadIntake
+from app.editorial.hypothesis_lineage import draft_hypotheses, source_lineage
 from app.editorial.policy import digest
 from app.editorial.proofs import check_prefix, cut_inputs, first_proof_ready
+from app.editorial.read_guard import ReadDiscovery, project_read, read_units
 from app.editorial.reading import assemble
 from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
@@ -34,6 +39,20 @@ from benchmarks.review.trace import audit_front as m1_audit_front
 from benchmarks.review.trace import check_original, exchanges
 
 _BASE_PRODUCT_TEXT = blind.product_text
+
+
+def expected_check_packet(identity, route, candidate, extent):
+    """Reconstruct exactly the public-to-check projection of the private draft.
+
+    Source-unit lineage is a private declaration, not independent evidence.
+    The independent route's topic label is likewise private metadata. The
+    actual packet is compared with every remaining field, including all
+    source identities, below; extra leaked private fields never compare equal.
+    """
+    hidden = {"source_units"}
+    if route == "independent":
+        hidden.add("dimension")
+    return typed_packet({"id": identity, **candidate.model_dump(mode="json", exclude=hidden), "extent": extent})
 
 
 class EvidenceAudit:
@@ -65,12 +84,14 @@ class EvidenceAudit:
             item["reply"]["id"]: json.loads(item["request"])["messages"][0]["content"]
             for item in wire
         }
+        receipts = {call["id"]: (call, inputs, answer) for call, inputs, answer in self.exchanges}
         for call, inputs, answer in self.exchanges:
             if call["stage"] in {"draft", "cross_draft"}:
+                draft = Draft.model_validate(answer)
+                self.verify_draft_lineage(call, inputs, draft, receipts)
                 for n, row in enumerate(answer["candidates"], 1):
                     identity = f"{call['route']}.{call['id']}.{n}"
                     require(identity not in self.drafts, "Duplicate draft identity")
-                    draft = Draft.model_validate(answer)
                     self.drafts[identity] = (call, inputs, row, [*draft.gaps, *draft.gap_requests])
             elif call["stage"] in {"check", "cut_check"}:
                 audit = Checks.model_validate(answer)
@@ -102,6 +123,72 @@ class EvidenceAudit:
                     ident = check["id"]
                     require(ident not in self.checks, "Duplicate semantic receipt")
                     self.checks[ident] = (call, inputs, packets[ident], check)
+
+    def verify_draft_lineage(self, call, inputs, draft, receipts):
+        """Check the recorded private link, without making it a publication gate.
+
+        The actual read and independent discovery receipts, not a draft's
+        self-described identifiers, establish the available hypotheses. The
+        numbered seal must account for valid, conflicting and invalid links
+        as the product did; an invalid optional link is not an invalid finding.
+        """
+        route, identity = call["route"], call["id"]
+        hypotheses = []
+        if call["stage"] == "draft":
+            reviewed = [s for s in self.trace["seals"] if s["stage"] == "read_reviewed"
+                        and s["route"] == route and call["key"] == f"{route}.draft.part.{s['index']}"]
+            require(len(reviewed) == 1, "Missing or duplicate original read review for draft")
+            seal = reviewed[0]
+            require(seal["read_receipt"] in receipts and seal["receipt"] in receipts,
+                    "Unbound read review receipt")
+            reading, original, read_answer = receipts[seal["read_receipt"]]
+            review, discovery, review_answer = receipts[seal["receipt"]]
+            require(
+                reading["route"] == review["route"] == route
+                and reading["stage"] == "read" and review["stage"] == "discover"
+                and reading["key"] == f"{route}.read.{seal['index']}"
+                and review["key"] == f"{route}.discover.{seal['index']}"
+                and reading["finished_at"] <= review["started_at"]
+                and review["finished_at"] <= call["started_at"]
+                and discovery["read_receipt"] == reading["id"]
+                and discovery["core"] == original["core"] and discovery["carry"] == original["carry"]
+                and inputs["core"] == original["core"],
+                "Read/discovery identity or source scope mismatch",
+            )
+            raw = ReadIntake.model_validate(read_answer)
+            audited = ReadDiscovery.model_validate(review_answer)
+            core, carry = self.spans(original["core"], core=True), self.spans(original["carry"])
+            require(discovery["read_units"] == read_units(raw, carry), "Unbound original read unit")
+            projected, _, ledger, gaps = project_read(raw, audited, core, carry)
+            require(
+                seal["input_ref"] == review["input_hash"]
+                and seal["review_answer_hash"] == review["answer_hash"]
+                and seal["review_check_count"] == len(audited.read_checks)
+                and seal["projection_hash"] == digest(projected.model_dump(mode="json"))
+                and seal["units"] == ledger and seal["gaps"] == gaps,
+                "Read hypothesis review seal mismatch",
+            )
+            visible = [*core, *self.spans(inputs["sources"])]
+            hypotheses = draft_hypotheses(ledger, reading["id"], visible)
+        require(inputs["observations"].get("read_hypotheses", []) == hypotheses,
+                "Draft hypothesis identity or source projection mismatch")
+        ordinals = [f"{route}.{identity}.{n}" for n in range(1, len(draft.candidates) + 1)]
+        links = []
+        for ident, raw in zip(ordinals, draft.candidates, strict=True):
+            try:
+                candidate = Candidate.model_validate(raw)
+            except ValidationError:
+                continue
+            links.append((ident, candidate.source_units))
+        numbered = [s for s in self.trace["seals"]
+                    if s["stage"] == "numbered" and s["receipt"] == identity]
+        require(
+            len(numbered) == 1 and numbered[0]["route"] == route
+            and numbered[0]["count"] == len(ordinals) and numbered[0]["ordinals"] == ordinals
+            and numbered[0]["raw_answer_hash"] == call["answer_hash"]
+            and numbered[0]["hypothesis_lineage"] == source_lineage(hypotheses, links, draft.not_proposed),
+            "Draft private hypothesis lineage seal mismatch",
+        )
 
     def spans(self, rows, *, core=False):
         # Match the actual transmitted ref, text and extent against the
@@ -144,12 +231,7 @@ class EvidenceAudit:
             self.request,
         )
         first = opinion.finding.model_dump(mode="json")
-        expected_packet = {
-            "id": identity,
-            **candidate.model_dump(mode="json"),
-            "extent": opinion.extent,
-        }
-        expected_packet = typed_packet(expected_packet)
+        expected_packet = expected_check_packet(identity, route, candidate, opinion.extent)
         checked_inputs = inputs
         visible = [*core, *sources]
         stage = "check"

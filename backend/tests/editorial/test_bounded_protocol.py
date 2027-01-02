@@ -40,7 +40,7 @@ def fixture_candidate(item, rows):
                 cost="删掉会失去比较线索", priority_reason="保留具体取舍")
 
 
-async def captured(manuscript, provider, monkeypatch, tmp_path, label, **opts):
+async def captured(manuscript, provider, monkeypatch, tmp_path, label, *, verify_measurement=False, **opts):
     sent = []
 
     async def respond(request):
@@ -66,6 +66,11 @@ async def captured(manuscript, provider, monkeypatch, tmp_path, label, **opts):
     expected = await replay.rebuild_report(trace, assemble(req, catalog, [edition], {}))
     assert not replay.projections
     same(trace["reports"], [expected], "actual first report")
+    if verify_measurement:
+        from benchmarks.review.m2_evidence import EvidenceAudit
+        audit = EvidenceAudit(chapter, report, trace, sent)
+        for finding in report["findings"]:
+            audit.verify(finding)
     # Preserve full synthetic original wire and exact report in the utility's
     # test output, not in the author's public trace or actual production data.
     import os
@@ -172,7 +177,8 @@ async def test_initial_anchor_and_context_are_independently_bound(
         return reply
 
     provider.answer = answer
-    report, trace = await captured(current, provider, monkeypatch, tmp_path, "read-" + arm, goal="保留量值和不同记录的区分")
+    report, trace = await captured(current, provider, monkeypatch, tmp_path, "read-" + arm,
+                                   verify_measurement=True, goal="保留量值和不同记录的区分")
     gate = next(x for x in trace["seals"] if x["stage"] == "read_reviewed" and x["route"] == "free")
     units = {u["id"]: u for u in gate["units"]}
     unit = units["note"]
