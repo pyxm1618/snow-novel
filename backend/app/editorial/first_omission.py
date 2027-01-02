@@ -1,7 +1,7 @@
 """One optional, independently deduplicated addition to a full first report."""
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictBool, StringConstraints, ValidationError
+from pydantic import Field, StrictBool, StringConstraints, TypeAdapter, ValidationError
 
 from .anchors import adjoining_text, partition
 from .contracts import Contract
@@ -11,6 +11,12 @@ from .reading import Locator, ScopeError, citation
 
 Hash = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
 Route = Literal["literary", "commercial", "free"]
+
+# Original drafts deliberately retain raw source metadata for later lineage
+# measurement. A supplement, by contrast, must establish its actual source
+# relationship before it can be considered: enforce the advertised maxItems
+# and strict JSON array shape here, not on original Draft intake.
+OMISSION_SOURCE_UNITS = TypeAdapter(Annotated[list[HypothesisRef], Field(min_length=1, max_length=12, strict=True)])
 
 
 class OmissionProposal(Contract):
@@ -158,23 +164,32 @@ async def apply_omission(session, scope, readings, lanes):
             return
         try:
             candidate = Candidate.model_validate(proposal.candidate)
-            references = [HypothesisRef.model_validate(u) for u in candidate.source_units]
+            try:
+                references = OMISSION_SOURCE_UNITS.validate_python(candidate.source_units)
+            except ValidationError:
+                event["reason"] = "invalid_source_units"
+                await finish("invalid")
+                return
             links = {(u.id, u.content_hash) for u in references}
             if len(links) != len(references):
+                event["reason"] = "duplicate_source_units"
                 await finish("invalid")
                 return
             if (hypothesis["id"], hypothesis["content_hash"]) not in links:
+                event["reason"] = "selected_hypothesis_not_linked"
                 await finish("invalid")
                 return
             allowed_links = {(u["id"], u["content_hash"]) for u in hypotheses.values()
                              if u["route"] == selected.route}
             if not links <= allowed_links:
+                event["reason"] = "unbound_source_units"
                 await finish("invalid")
                 return
             identity = f"{selected.route}.{receipt['id']}.1"
             opinion = bind(identity, selected.route, candidate, core, sources, scope.gaps,
                            session.request, permit_gap_admission=False)
             if not overlaps(opinion.finding.evidence, hypothesis, visible):
+                event["reason"] = "hypothesis_not_bound_to_evidence"
                 await finish("invalid")
                 return
         except (ValidationError, ScopeError, AttributeError):
