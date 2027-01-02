@@ -1,11 +1,16 @@
 """Private natural questions nominate retrieval, never publish model-derived prose."""
 
+import base64
 import json
 from copy import deepcopy
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from first_review_contract import (
+    assert_first_report_without_supplement,
+    assert_missing_free_discovery_stops_before_score,
+)
 from test_worker import begin
 
 from app.db import bind_scope, sessions
@@ -86,7 +91,7 @@ async def test_raw_lookup_cannot_escape_checked_source_projection(manuscript, pr
     assert len(report["first_screen"]) == 2 and len(report["assessments"]) == 3
     client, path, chapter = manuscript
     trace = (await client.get(path + "/reviews/" + report["run_id"] + "/trace")).json()
-    assert len(trace["reports"]) == 1 and len(trace["calls"]) == len(provider.calls) == 14
+    assert_first_report_without_supplement(trace, provider)
     lookup = next(d for d in trace["dependencies"] if d.get("route") == "free" and d["stage"] == "lookup")
     gate = next(s for s in trace["seals"] if s["stage"] == "read_reviewed" and s["route"] == "free")
     assert lookup["review_receipt"] == gate["receipt"]
@@ -118,7 +123,7 @@ async def test_raw_lookup_cannot_escape_checked_source_projection(manuscript, pr
         unmatched = next(q for q in lookup["queries"] if q["purpose"] == "counterexample")
         assert unmatched["status"] == "no_visible_witness" and unmatched["matches"] == []
         assert any("查证问题受守门限制" in gap for gap in gate["gaps"])
-    later = [p for n, p, _ in provider.calls if n in {"Draft", "Checks", "Grading", "Selection"}]
+    later = [p for n, p, _ in provider.calls if n in {"Draft", "Checks", "OmissionProposal", "Grading", "Selection"}]
     for surface in [trace, report, *later]:
         encoded = json.dumps(surface, ensure_ascii=False)
         assert all(
@@ -197,11 +202,27 @@ async def test_required_outer_check_list_not_fabricated(manuscript, provider, mo
     call = next(c for c in trace["calls"] if c["key"] == "free.discover.0")
     if mode == "missing":
         assert not gate and not trace["reports"] and call["status"] == "invalid"
-        assert len(provider.calls) == 12
+        assert_missing_free_discovery_stops_before_score(trace, provider)
+        assert report["report_revision"] == 0
+        assert not report["first_screen"] and not report["findings"] and not report["assessments"]
+        owner = UUID((await client.get("auth/me")).json()["id"])
+        book = UUID(path.split("/")[-1])
+        async with sessions().begin() as db:
+            await bind_scope(db, owner, book)
+            ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
+            run = UUID(report["run_id"])
+            assert await latest(ctx, run, "preview") is None
+            assert await latest(ctx, run, "answer", "free.discover.0") is None
+            wire = await latest(ctx, run, "answer_wire", "free.discover.0")
+            content = base64.b64decode(wire.payload["content_b64"])
+            assert wire.payload["wire_sha256"] == call["raw_wire_sha256"] == digest(content)
+            assert wire.payload["answer_hash"] == call["answer_hash"] == digest(content.decode("utf-8"))
+            assert "read_checks" not in json.loads(content)
     else:
         assert len(gate) == 1 and gate[0]["review_check_count"] == 0
         assert all(u["disposition"] == "held" for u in gate[0]["units"])
-        assert call["status"] == "received" and len(provider.calls) == 14 and len(trace["reports"]) == 1
+        assert call["status"] == "received"
+        assert_first_report_without_supplement(trace, provider)
 
 
 def test_omitted_search_hit_is_not_a_visible_witness():

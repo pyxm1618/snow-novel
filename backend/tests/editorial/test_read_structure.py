@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from first_review_contract import assert_first_report_without_supplement
 from test_worker import begin
 
 from app.editorial.policy import digest
@@ -101,7 +102,7 @@ async def test_private_read_units_require_independent_bound_disposition(
     assert unit["used_original"] == (expected == "admitted")
     # The true forbidden words never leave the private intake. The independently
     # stated claim may be considered only when bound, and is still not a finding.
-    later = [p for name, p, _ in provider.calls if name in {"Draft", "Checks", "Grading", "Selection"}]
+    later = [p for name, p, _ in provider.calls if name in {"Draft", "Checks", "OmissionProposal", "Grading", "Selection"}]
     if expected != "admitted":
         assert all(original not in str(p) for p in later)
     if expected == "restated":
@@ -110,7 +111,7 @@ async def test_private_read_units_require_independent_bound_disposition(
         assert any(RESTATED in str(p) for p in later)
     if expected == "held":
         assert unit["projected_hash"] is None and report["gaps"]
-    assert len(trace["calls"]) == len(provider.calls) == 14
+    assert_first_report_without_supplement(trace, provider)
 
 
 async def test_invalid_raw_source_is_locally_held_even_if_independent_response_claims_valid(

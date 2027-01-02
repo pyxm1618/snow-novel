@@ -8,6 +8,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from first_review_contract import assert_first_report_without_supplement
 from test_worker import begin
 
 from app.db import bind_scope, sessions
@@ -108,10 +109,10 @@ async def test_original_and_projection_are_separate(manuscript, provider, monkey
     }
     assert report["status"] == ("partial" if expected_partial else "complete"), report.get("gaps")
     assert len(report["first_screen"]) == 2 and len(trace["reports"]) == 1
-    assert len(trace["calls"]) == (16 if arm.startswith("cut-") else 14)
+    assert_first_report_without_supplement(trace, provider, cut=arm.startswith("cut-"))
     assert UNBOUND not in json.dumps(trace, ensure_ascii=False)
     assert UNBOUND not in json.dumps(report, ensure_ascii=False)
-    assert all(UNBOUND not in str(p) for n, p, _ in provider.calls if n in {"AtCut", "Draft", "Checks", "Grading", "Selection"})
+    assert all(UNBOUND not in str(p) for n, p, _ in provider.calls if n in {"AtCut", "Draft", "Checks", "OmissionProposal", "Grading", "Selection"})
     calls = {c["key"]: c for c in trace["calls"]}
     owner = UUID((await client.get("auth/me")).json()["id"])
     book = UUID(path.split("/")[-1])

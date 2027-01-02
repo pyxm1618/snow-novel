@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from first_review_contract import assert_first_report_without_supplement
 from pydantic import ValidationError
 from test_worker import begin
 
@@ -93,7 +94,7 @@ async def test_raw_json_children_preserve_valid_siblings(
     assert len(report["assessments"]) == 3 and len(captured) == 1
     client, path, _ = manuscript
     trace = (await client.get(path + "/reviews/" + report["run_id"] + "/trace")).json()
-    assert len(trace["reports"]) == 1 and len(trace["calls"]) == len(provider.calls) == 14
+    assert_first_report_without_supplement(trace, provider)
     assert [n for n, _, _ in provider.calls[:3]] == ["Read"] * 3
     assert all("营造等待感" not in str(p) for _, p, _ in provider.calls[:3])
     gate = next(s for s in trace["seals"] if s["stage"] == "read_reviewed" and s["route"] == "free")
@@ -128,7 +129,7 @@ async def test_raw_json_children_preserve_valid_siblings(
     assert RAW_MARK not in json.dumps(report, ensure_ascii=False)
     assert all(
         RAW_MARK not in str(p) for n, p, _ in provider.calls
-        if n in {"Draft", "Checks", "Grading", "Selection"}
+        if n in {"Draft", "Checks", "OmissionProposal", "Grading", "Selection"}
     )
 
 
