@@ -829,6 +829,7 @@ async def judge_batch(
     *,
     cross=False,
     full_target=(),
+    bounded_target=(),
 ):
     route = lane.route
     prompt = draft_instruction(session, route, cross)
@@ -890,12 +891,14 @@ async def judge_batch(
         },
     )
     await check_candidates(
-        session, lane, key, core, sources, inputs, candidates, full_target=full_target
+        session, lane, key, core, sources, inputs, candidates,
+        full_target=full_target, bounded_target=bounded_target,
     )
 
 
 def retain_checked(
-    lane, opinion, check, background, observations, visible, focused, core=(), full_target=()
+    lane, opinion, check, background, observations, visible, focused, core=(), full_target=(),
+    *, bounded_target=(),
 ):
     """Every candidate must pass the same gates, including cut and corrected ones."""
     proof = check.semantic.local_scope if check.semantic else None
@@ -909,7 +912,9 @@ def retain_checked(
     structured = bool(opinion.comparison_occurrences or (proof and (proof.occurrences or proof.counterexamples)))
     bounded_issue, extra_counter = (None, [])
     if structured:
-        bounded_issue, extra_counter = bounded_witness(opinion, check, core, full_target)
+        bounded_issue, extra_counter = bounded_witness(
+            opinion, check, core, bounded_target or full_target
+        )
         if (not bounded_issue and opinion.extent == "recurring"
                 and opinion.finding.status == "pending"
                 and opinion.finding.reason == BOUNDED_HOLD):
@@ -1001,7 +1006,7 @@ def record_check_gaps(lane, ledger):
 
 
 async def check_candidates(
-    session, lane, key, core, sources, inputs, candidates, *, full_target=()
+    session, lane, key, core, sources, inputs, candidates, *, full_target=(), bounded_target=()
 ):
     if not candidates:
         return
@@ -1098,6 +1103,7 @@ async def check_candidates(
                 session.request.mode == "focused",
                 core,
                 full_target,
+                bounded_target=bounded_target,
             )
             if opinion.finding.checked_support:
                 # Preserve the draft's citations and fact indices, including on replay.
@@ -1290,7 +1296,9 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
                 task,
                 limits,
                 cross=True,
-                full_target=scope.target,
+                # Preserve the frozen interior for structured comparisons,
+                # without enabling ordinary scope recovery in this path.
+                bounded_target=scope.target,
             )
             await session.progress("compare." + route, i + 1)
     for opinion in lane.opinions:

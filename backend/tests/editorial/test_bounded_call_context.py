@@ -174,3 +174,67 @@ async def test_correction_uses_the_existing_cut_not_the_uncut_target():
     )
     assert result[0].finding.status == "verified"
     assert session.check_core[0][-1]["text"] == clipped.target[-1].text
+
+
+class PlainDispatch(SyntheticDispatch):
+    """Reviewer's actual unstructured recovery control; not a new policy."""
+
+    @staticmethod
+    def candidate():
+        value = SyntheticDispatch.candidate().model_dump(mode="json")
+        value.update(extent="whole", comparison_occurrences=[])
+        return Candidate.model_validate(value)
+
+    async def invoke(self, route, stage, part, prompt, payload, schema):
+        if schema.__name__ == "Opportunity":
+            self.calls.append((stage, part))
+            answer = {"status": "unknown", "evidence": [], "reason": "本观察机会尚未核全"}
+            return schema.model_validate(answer), {
+                "id": f"synthetic-{len(self.calls)}", "answer_hash": digest(answer),
+            }
+        if schema.__name__ != "Checks":
+            return await super().invoke(route, stage, part, prompt, payload, schema)
+        self.calls.append((stage, part))
+        answer = self.mock.answer("Checks", payload, prompt)
+        unit = answer["checks"][0]
+        unit["premises"] = []
+        unit["checked_extent"] = "local"
+        visible = payload["core"]
+        self.checked.append([r["ref"] for r in visible])
+        unit["semantic"]["local_scope"] = {
+            "field": "judgment", "boundary": "这两处记录",
+            "sources": [{"ref": r["ref"], "start": r["start"], "quote": r["text"]}
+                        for r in visible],
+        }
+        return schema.model_validate(answer), {
+            "id": f"synthetic-{len(self.calls)}", "answer_hash": digest(answer),
+        }
+
+
+async def test_cross_scene_does_not_enable_unstructured_scope_recovery(monkeypatch):
+    scope, reading, chosen = frozen_sample(True)
+    scope.gaps.append("尚有未核的场景")
+    session = PlainDispatch()
+
+    async def presupposed_read(*args):
+        return {0: [], 1: []}
+
+    monkeypatch.setattr(assessment, "certify_readings", presupposed_read)
+    lane = await assessment.evaluate(session, scope, reading)
+    assert not lane.failures and len(lane.opinions) == 1
+    assert session.checked == [[r.ref for r in chosen]]
+    assert lane.opinions[0].finding.status == "pending"
+    assert lane.opinions[0].extent == "whole"
+
+
+async def test_correction_does_not_enable_unstructured_scope_recovery():
+    scope, _, chosen = frozen_sample(True)
+    scope.gaps.append("尚有未核的场景")
+    session = PlainDispatch()
+    ruling = SimpleNamespace(replacement=session.candidate(), additional_replacements=[])
+    with pytest.raises(ModelFailure, match="旧结论未更改"):
+        await verify_replacements(
+            session, scope, ruling, {"task": {"scope": "book", "standards": [], "reread_turns": []}},
+            chosen, {"id": "revision"}, {"route": "free"}, {},
+        )
+    assert session.checked == [[r.ref for r in chosen]]
