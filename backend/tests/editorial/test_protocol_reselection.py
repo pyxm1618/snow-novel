@@ -9,7 +9,7 @@ from app.db import bind_scope, sessions
 from app.editorial.store import append, latest
 
 
-async def mark_legacy(manuscript, report):
+async def mark_legacy(manuscript, report, template="editorial-21"):
     """Controlled test transition: an older persisted immutable state, not actual old user data."""
     client, path, _ = manuscript
     owner = UUID((await client.get("auth/me")).json()["id"])
@@ -19,14 +19,15 @@ async def mark_legacy(manuscript, report):
         await bind_scope(db, owner, book)
         ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
         prior = await latest(ctx, identity, "state")
-        assert prior.payload["template"] == "editorial-24"
-        await append(ctx, identity, "state", {**prior.payload, "template": "editorial-21"}, rev=prior.rev+1)
+        assert prior.payload["template"] == "editorial-25"
+        await append(ctx, identity, "state", {**prior.payload, "template": template}, rev=prior.rev+1)
 
 
-async def test_legacy_report_is_readable_but_current_adjudication_requires_fresh_review(manuscript, provider):
+@pytest.mark.parametrize("legacy_template", ["editorial-21", "editorial-24"])
+async def test_legacy_report_is_readable_but_current_adjudication_requires_fresh_review(manuscript, provider, legacy_template):
     client, path, _ = manuscript
     report = await begin(manuscript)
-    await mark_legacy(manuscript, report)
+    await mark_legacy(manuscript, report, legacy_template)
     url = path + "/reviews/" + report["run_id"]
     original = (await client.get(url)).raise_for_status().json()
     assert original["findings"] == report["findings"] and original["report_revision"] == 1

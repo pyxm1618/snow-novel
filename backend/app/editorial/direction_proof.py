@@ -14,9 +14,11 @@ from .intake import canonical_json
 from .intent import (
     ACTION,
     BOUNDARY,
+    CONDITION,
     CURRENT,
     MAIN_CLAUSE,
     OPERATOR,
+    QUOTED,
     STANCE,
     advice,
     compact,
@@ -321,6 +323,55 @@ def unique_ordered_indices(tokens, required):
     return first if first == last else None
 
 
+def fixed_ranges(text, boundary, begin, end):
+    """Normalized original ranges; never infer a boundary from a Check row."""
+    start = begin
+    for mark in boundary.finditer(text, begin, end):
+        if start < mark.start():
+            yield start, mark.start(), mark.end()
+        start = mark.end()
+    if start < end:
+        yield start, end, end
+
+
+def immutable_scopes(text, actions):
+    """Original operation scopes with no model-chosen cut points.
+
+    Keep a whole original sentence if it identifies a single operative
+    action. Use the established main-clause boundary only for an explicit
+    condition (whose original prefix is also required) or independently
+    separable actions with exactly one operative verb in every clause.
+    Ambiguous/incomplete scope cannot authorize an override. Mask quoted
+    delimiters at equal length so they cannot change the actual coordinates.
+
+    Returns the required statement start/core end/optional separator end
+    and the complete original conditional prefix, if any, for each verb.
+    """
+    masked = QUOTED.sub(lambda m: " " * len(m[0]), text)
+    scopes = {}
+    for start, end, tail in fixed_ranges(masked, BOUNDARY, 0, len(masked)):
+        verbs = [span for span in actions if start <= span[0] and span[1] <= end]
+        if not verbs:
+            continue
+        if CONDITION.match(text[start:end]):
+            main = MAIN_CLAUSE.search(masked, start, end)
+            if len(verbs) != 1 or main is None or not main.end() <= verbs[0][0]:
+                return None
+            scopes[verbs[0]] = (main.end(), end, tail, (start, main.end()))
+            continue
+        if len(verbs) == 1:
+            scopes[verbs[0]] = (start, end, tail, None)
+            continue
+        # Distinct real actions remain possible in a compound sentence.
+        # No unassigned clause or arbitrary cut can supply/remove context.
+        for lo, hi, sep in fixed_ranges(masked, MAIN_CLAUSE, start, end):
+            contained = [span for span in verbs if lo <= span[0] and span[1] <= hi]
+            if len(contained) != 1:
+                return None
+            scopes[contained[0]] = (lo, hi, tail if hi == end else sep, None)
+    return scopes if set(scopes) == set(actions) else None
+
+
 def whole_field_inventory(text, segments, identity, evidence):
     """Use the immutable entire field, not a model's chosen cut boundaries.
 
@@ -335,7 +386,7 @@ def whole_field_inventory(text, segments, identity, evidence):
     full = compact(text)
     tokens = list(ACTION.finditer(full))
     spans = {(m.start(), m.end(), m.lastgroup) for m in tokens}
-    offset, used, active = 0, set(), []
+    offset, used, active, declared = 0, set(), [], {}
     for i, segment in enumerate(segments):
         action = segment.action
         if action is not None:
@@ -357,6 +408,18 @@ def whole_field_inventory(text, segments, identity, evidence):
                 if local is None:
                     return None
                 active.append((i, action, local, span, source))
+                begin, end = (
+                    len(compact(text[:offset + spot])),
+                    len(compact(text[:offset + spot + len(action.statement)])),
+                )
+                context = locate(segment.text, action.context) if action.context is not None else None
+                declared[span] = (
+                    begin, end,
+                    None if context is None else (
+                        len(compact(text[:offset + context])),
+                        len(compact(text[:offset + context + len(action.context)])),
+                    ),
+                )
         elif any(advice(segment.text)):
             return None
         offset += len(segment.text)
@@ -368,8 +431,23 @@ def whole_field_inventory(text, segments, identity, evidence):
         (tokens[i].start(), tokens[i].end(), tokens[i].lastgroup) for i in indices
     ] != [span for _, _, _, span, _ in active]:
         return None
+    scopes = immutable_scopes(full, [span for _, _, _, span, _ in active])
+    if scopes is None:
+        return None
     objects = {}
-    for (i, action, local, _, source), reading in zip(active, entire, strict=True):
+    for (i, action, local, span, source), reading in zip(active, entire, strict=True):
+        start, end, tail, prefix = scopes[span]
+        a, b, context = declared[span]
+        if (
+            a != start or b not in {end, tail} or context != prefix
+            or (prefix is not None) != (action.role == "conditional")
+            # A definite negative in the original field cannot be erased
+            # by a local affirmative label. Conversely a complete original
+            # scope with a corroborated explicit negative operator may
+            # resolve the older grammar's incomplete negative reading.
+            or (not reading.affirmative and action.affirmative)
+        ):
+            return None
         actual = literal_argument(action, reading, source)
         if actual is None:
             return None
@@ -454,7 +532,7 @@ def build_proof(finding, review):
     if not review_valid(review, finding.id, finding.kind, values, evidence):
         return None
     return {
-        "version": 4,
+        "version": 5,
         "id": finding.id,
         "kind": finding.kind,
         "field_hashes": {name: digest(values[name]) for name in FIELDS},
@@ -471,7 +549,7 @@ def verified_proof(finding):
         return False
     try:
         if (
-            type(proof["version"]) is not int or proof["version"] != 4 or proof["id"] != finding["id"]
+            type(proof["version"]) is not int or proof["version"] != 5 or proof["id"] != finding["id"]
             or proof["kind"] != finding["kind"]
             or proof["field_hashes"] != {name: digest(finding[name]) for name in FIELDS}
             or not 1 <= len(proof["evidence_hashes"]) <= len(finding["evidence"])

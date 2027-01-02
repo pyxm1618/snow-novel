@@ -9,6 +9,7 @@ from app.editorial.author_prose import opposite_direction
 from app.editorial.check_identity import source_id
 from app.editorial.direction_proof import (
     exact_argument_overlap,
+    immutable_scopes,
     unique_ordered_indices,
     verified_proof,
 )
@@ -46,6 +47,7 @@ def segment(text, statement, action, affirmative, target, role="advice", context
     "ordinary-cue", "action-mismatch", "two-actions-one-statement", "double-negation",
     "unrelated-clause", "object-negation", "false-hypothesis-role",
     "retarget-unrelated", "false-field-split", "repeated-target-other-position", "unbound-object-alias", "unsafe",
+    "n10-no-proof", "n10-truthful", "n10-cut-prefix", "n10-cut-statement", "n10-cut-larger-prefix",
 ])
 async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
     quote_line = "纸边批注写着删去水痕。" if arm in {"quotation", "repeated-target-other-position"} else P3
@@ -55,6 +57,11 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         "negative-other-form": "把水痕删掉并不可取。",
         "different-object": TWO,
         "opposite": OPPOSITE,
+        "n10-no-proof": "不要保留水痕。",
+        "n10-truthful": "不要保留水痕。",
+        "n10-cut-prefix": "不要保留水痕。",
+        "n10-cut-statement": "不要保留水痕。",
+        "n10-cut-larger-prefix": "我不希望作者保留水痕。",
         "embedded-opposite": NEG + OPPOSITE,
         "ordinary-cue": OPPOSITE,
         "action-mismatch": OPPOSITE,
@@ -71,7 +78,7 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         "conditional": "若仍要借水痕制造暗示，我不希望作者删去水痕。",
     }.get(arm, NEG)
     # Independently generated controls known to trigger the old lexical stop.
-    assert opposite_direction("keep", text) == (arm != "double-negation")
+    assert opposite_direction("keep", text) == (arm not in {"double-negation", "n10-cut-larger-prefix"})
     positive = arm in {"negative", "negative-other-form", "different-object", "hypothesis", "conditional", "quotation", "new-grade"}
 
     def answer(name, payload, system):
@@ -104,13 +111,25 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
             for item, check in zip(payload["candidates"], reply["checks"], strict=True):
                 check["premises"] = []
                 check["reason"] = "原文本次已独立对照"
-                if not item["id"].startswith("commercial.") or arm == "missing-proof":
+                if not item["id"].startswith("commercial.") or arm in {"missing-proof", "n10-no-proof"}:
                     continue
                 primary = anchor(item, 0, "水痕")
                 secondary = anchor(item, 1, "注释")
                 fields = [{"field": "direction", "segments": [
                     segment(text, text, "remove", arm == "opposite", primary)
                 ]}]
+                if arm == "n10-truthful":
+                    fields[0]["segments"] = [segment(text, text, "keep", False, primary)]
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "不要"
+                if arm in {"n10-cut-prefix", "n10-cut-larger-prefix", "n10-cut-statement"}:
+                    statement = "保留水痕。"
+                    fields[0]["segments"] = (
+                        [segment(text, statement, "keep", True, primary)]
+                        if arm == "n10-cut-statement" else [
+                            {"text": text[:-len(statement)], "action": None},
+                            segment(statement, statement, "keep", True, primary),
+                        ]
+                    )
                 if arm in {"different-object", "unbound-object-alias"}:
                     fields[0]["segments"] = [
                         segment("水痕最好保留，", "水痕最好保留", "keep", True, primary),
@@ -364,3 +383,17 @@ def test_literal_argument_overlap_requires_actual_maximal_unique_binding():
     assert not exact_argument_overlap("abcdXYZ", "abcd", "0abcd.Z", 1)
     assert not exact_argument_overlap("abcdXYZ", "abcd", "0abcd.abcd", 1)
     assert exact_argument_overlap("headingend", "end", "literalend", 7)
+
+
+def test_operation_scopes_are_original_boundaries_not_review_segments():
+    # Structural coordinates, independent of any particular language.
+    a, b = (2, 3, "keep"), (6, 7, "remove")
+    assert immutable_scopes("abcdefghi.", [a]) == {a: (0, 10, 10, None)}
+    assert immutable_scopes("abcdefghi.", [a, b]) is None
+    assert immutable_scopes("abcd,efghi.", [a, b]) == {
+        a: (0, 4, 5, None), b: (5, 11, 11, None),
+    }
+    assert immutable_scopes('a"b,c"de,fg', [(6, 7, "keep")]) == {
+        (6, 7, "keep"): (0, 11, 11, None),
+    }
+    assert immutable_scopes("abcd,x,efghi.", [a, (8, 9, "remove")]) is None
