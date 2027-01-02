@@ -123,7 +123,7 @@ def check_original(finding, item):
         )
 
 
-def audit_front(chapter, report, trace, wire, assigned):
+def audit_front(chapter, report, trace, wire, assigned, *, accepted_revisions=None):
     """Trace each injected candidate. This checks preservation, not literary merit."""
     decisions = {d["id"]: d for d in trace["decisions"]}
     findings = {f["id"]: f for f in report["findings"]}
@@ -166,7 +166,7 @@ def audit_front(chapter, report, trace, wire, assigned):
             )
             kept.add(identity)
             public = front[identity]
-            check_original(finding, item)
+            check_original(finding, (accepted_revisions or {}).get(identity, item))
             for key in ("judgment", "condition", "priority_reason", "effect", "cost"):
                 require(
                     finding[key] == public[key],

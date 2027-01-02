@@ -13,6 +13,7 @@ from .contracts import Review, ReviewRequest
 from .discussion import adjudicate, compare_editions
 from .editions import public_front
 from .first_read import plan, read_route, revisit_turns, simulate
+from .first_review import first_review_lanes
 from .policy import (
     REVIEW_TEMPLATE,
     ModelBlocked,
@@ -20,6 +21,7 @@ from .policy import (
     authorize,
     check_sources,
     digest,
+    once_step,
     settings_ref,
 )
 from .preflight import preflight
@@ -109,14 +111,20 @@ async def review(session, scope):
     if routes == ["reader"]:
         simulation = await simulate(session, readings[0])
         return {**EMPTY_REPORT, "simulation": simulation, "gaps": [*scope.gaps, *readings[0].gaps]}
-    lanes = []
-    for reading in readings:
-        await revisit_turns(session, scope, reading)
-        lane = await evaluate(session, scope, reading)
-        await score(session, lane, await shortlist(session, lane))
-        lanes.append(lane)
-        if len(lanes) < len(routes):
+    if session.state["kind"] == "review" and session.request.mode == "full":
+        async def first_preview(lanes):
             await session.preview(preview(lanes))
+
+        lanes = await first_review_lanes(session, scope, readings, preview_sink=first_preview)
+    else:
+        lanes = []
+        for reading in readings:
+            await revisit_turns(session, scope, reading)
+            lane = await evaluate(session, scope, reading)
+            await score(session, lane, await shortlist(session, lane))
+            lanes.append(lane)
+            if len(lanes) < len(routes):
+                await session.preview(preview(lanes))
     report = await publish(session, lanes, routes)
     if session.state["kind"] == "verify":
         await session.record(
@@ -294,7 +302,7 @@ async def run(job: Job):
         raise
     except (ModelFailure, ModelBlocked, ScopeError) as exc:
         blocked = isinstance(exc, ModelBlocked)
-        step = session.last_step if session and not blocked else None
+        step = session.last_step if session and (not blocked or once_step(session.last_step)) else None
         message = str(exc)
         if session and session.last_step:
             message += f"。续查点 {session.last_step}"

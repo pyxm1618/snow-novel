@@ -136,6 +136,7 @@ class Replay:
         self.request, self.catalog = request, catalog
         # This replay cannot query other editions. Check any stability entry separately below.
         self.state = {"kind": "replay", "settings": trace["reports"][0]["settings"]}
+        self.first_review = capture["report"].get("kind") == "review" and request.mode == "full"
         budget = trace["budget"]
         self.rate = Rate(
             alias=plan.model,
@@ -255,12 +256,17 @@ class Replay:
             budget = forecast(scope, batches, routes)
         same(trace["budget"], budget, "preflight")
         readings = [await first_read.read_route(self, scope, batches, route) for route in routes]
-        lanes = []
-        for reading in readings:
-            await first_read.revisit_turns(self, scope, reading)
-            lane = await assessment.evaluate(self, scope, reading)
-            await assessment.score(self, lane, await publication.shortlist(self, lane))
-            lanes.append(lane)
+        if self.first_review:
+            from app.editorial.first_review import first_review_lanes
+
+            lanes = await first_review_lanes(self, scope, readings)
+        else:
+            lanes = []
+            for reading in readings:
+                await first_read.revisit_turns(self, scope, reading)
+                lane = await assessment.evaluate(self, scope, reading)
+                await assessment.score(self, lane, await publication.shortlist(self, lane))
+                lanes.append(lane)
         result = await publication.publish(self, lanes, routes)
         self.event("published", report_revision=1)
         require(

@@ -10,7 +10,15 @@ from app.platform import Job, chapter, enqueue, manifest
 
 from .contracts import Feedback, Followup, Grant, ReviewRequest
 from .editions import effective_task
-from .policy import REVIEW_TEMPLATE, ModelBlocked, authorize, check_sources, digest, settings_ref
+from .policy import (
+    REVIEW_TEMPLATE,
+    ModelBlocked,
+    authorize,
+    check_sources,
+    digest,
+    once_step,
+    settings_ref,
+)
 from .reading import ScopeError, select_chapters, selection_bounds
 from .store import append, latest, now, records
 from .verification import blind_focus
@@ -273,6 +281,8 @@ async def schedule(ctx, run_id, state, grant: Grant):
     if state.get("failed_step"):
         retries = dict(state.get("retries", {}))
         step = state["failed_step"]
+        if once_step(step):
+            raise HTTPException(409, "首评附加核查已经停止，不允许重抽")
         if retries.get(step, 0) >= 2:
             raise HTTPException(409, "该步骤已两次重新核查，须另建运行")
         retries[step] = retries.get(step, 0) + 1

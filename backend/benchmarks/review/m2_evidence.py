@@ -27,6 +27,7 @@ from app.editorial.check_identity import typed_packet
 from app.editorial.contracts import ReviewRequest
 from app.editorial.evidence_projection import checked_projection
 from app.editorial.first_read import ReadIntake
+from app.editorial.first_revision import RepairDifference, difference_approved, eligible_revision
 from app.editorial.hypothesis_lineage import draft_hypotheses, source_lineage
 from app.editorial.policy import digest
 from app.editorial.proofs import check_prefix, cut_inputs, first_proof_ready
@@ -80,6 +81,9 @@ class EvidenceAudit:
         self.drafts = {}
         self.checks = {}
         self.check_ledgers = {}
+        self.revision_checks = {}
+        self.revision_ledgers = {}
+        self.effective_revisions = {}
         self.exchanges = exchanges(report, trace, wire)
         for call, item in zip(trace["calls"], wire, strict=True):
             content = item["reply"]["choices"][0]["message"]["content"]
@@ -97,7 +101,7 @@ class EvidenceAudit:
                     identity = f"{call['route']}.{call['id']}.{n}"
                     require(identity not in self.drafts, "Duplicate draft identity")
                     self.drafts[identity] = (call, inputs, row, [*draft.gaps, *draft.gap_requests])
-            elif call["stage"] in {"check", "cut_check"}:
+            elif call["stage"] in {"check", "cut_check", "first_revision_check"}:
                 self.record_check_receipt(call, inputs, answer)
         # Every actual request is checked, including a subsequently isolated
         # candidate that has no author-visible finding to call verify() on.
@@ -110,6 +114,9 @@ class EvidenceAudit:
 
     def record_check_receipt(self, call, inputs, answer):
         """Index all submitted candidates, while preserving raw unit admission."""
+        revision = call["stage"] == "first_revision_check"
+        checks = self.revision_checks if revision else self.checks
+        ledgers = self.revision_ledgers if revision else self.check_ledgers
         audit = Checks.model_validate(answer)
         visible = [*self.spans(inputs["core"], core=True), *self.spans(inputs["sources"])]
         accepted, ledger = admit_checks(audit, inputs["candidates"], visible)
@@ -118,12 +125,14 @@ class EvidenceAudit:
             s
             for s in self.trace["seals"]
             if s.get("receipt") == call["id"]
-            and s.get("stage") in {"checked", "cut_checked"}
+            and s.get("stage") in {"checked", "cut_checked", "first_revision_checked"}
         ]
         require(
             len(seals) == 1
             and seals[0]["route"] == call["route"]
-            and seals[0]["stage"] == ("cut_checked" if call["stage"] == "cut_check" else "checked")
+            and seals[0]["stage"] == (
+                "first_revision_checked" if revision else "cut_checked" if call["stage"] == "cut_check" else "checked"
+            )
             and seals[0]["checks"] == proof
             and seals[0]["raw_answer_hash"] == call["answer_hash"],
             "Semantic receipt/seal mismatch",
@@ -142,13 +151,14 @@ class EvidenceAudit:
         for ident, packet in packets.items():
             draft_call = self.drafts[ident][0]
             require(
-                ident not in self.checks and call["route"] == draft_call["route"]
-                and draft_call["finished_at"] <= call["started_at"],
+                ident not in checks and call["route"] == draft_call["route"]
+                and draft_call["finished_at"] <= call["started_at"]
+                and (not revision or (ident in self.checks and self.checks[ident][0]["finished_at"] <= call["started_at"])),
                 "Duplicate or unbound semantic receipt",
             )
             check = accepted.get(ident)
-            self.checks[ident] = (call, inputs, packet, check.model_dump(mode="json") if check else None)
-            self.check_ledgers[ident] = ledger
+            checks[ident] = (call, inputs, packet, check.model_dump(mode="json") if check else None)
+            ledgers[ident] = ledger
 
     def verify_draft_lineage(self, call, inputs, draft, receipts):
         """Check the recorded private link, without making it a publication gate.
@@ -289,6 +299,7 @@ class EvidenceAudit:
         if stage is None:
             return first, opinion
         lane = ReviewLane(opinion.finding.route, [])
+        prior = deepcopy(opinion)
         if check is None:
             # The real request and its receipt exist, but this answer unit
             # was not admitted. Apply exactly the product's local hold or
@@ -305,7 +316,9 @@ class EvidenceAudit:
                 visible,
                 self.request.mode == "focused",
                 core if stage == "check" else (),
-                self.scope.target if stage == "check" else (),
+                self.scope.target if stage == "check" and self.drafts[identity][0]["stage"] != "cross_draft" else (),
+                bounded_target=self.scope.target if stage == "check" else (),
+                comparison_context=self.scope.context,
             )
         require(
             lane.opinions == [opinion] and not lane.failures,
@@ -313,7 +326,78 @@ class EvidenceAudit:
         )
         if first_proof_ready(opinion):
             self.replay_prefix(opinion)
+        events = [s for s in self.trace["seals"] if s.get("stage") == "first_revision_result" and s.get("origin") == identity]
+        if events:
+            require(len(events) == 1 and check is not None, "Duplicate or unbound revision result")
+            candidate = Candidate.model_validate(self.drafts[identity][2])
+            sources = self.spans(checked_inputs["sources"])
+            action = eligible_revision(candidate, prior, opinion, Check.model_validate(check), core, sources,
+                                       checked_inputs, self.scope.target, self.scope.context, self.checks[identity][0]["id"])
+            require(action is not None, "Revision lacked independent separable supported core")
+            revised = self.reconstruct_revision(identity, action, events[0], opinion)
+            if revised is not None:
+                opinion = revised
+                self.effective_revisions[identity] = action.revised.model_dump(mode="json")
+        else:
+            require(identity not in self.revision_checks, "Unsealed revision request")
         return first, opinion
+
+    def reconstruct_revision(self, identity, action, event, original):
+        before, after = action.original.model_dump(mode="json"), action.revised.model_dump(mode="json")
+        repair = action.repair
+        base = {"origin": identity, "original_check": action.original_receipt,
+                "before_hash": digest(before), "after_hash": digest(after),
+                "original_status": original.finding.status, "field": repair.field,
+                "start": repair.start, "end": repair.end, "removed_hash": digest(repair.text),
+                "core_hash": digest(repair.core_assertion)}
+        prep = [s for s in self.trace["seals"] if s.get("stage") == "first_revision_prepared" and s.get("origin") == identity]
+        require(prep == [{"stage": "first_revision_prepared", **base}], "Original revision identity changed")
+        try:
+            new = bind(identity, original.finding.route, action.revised, action.core, action.sources,
+                       [], self.request, permit_gap_admission=False)
+        except ScopeError:
+            new = None
+        status = "held"
+        result = None
+        if new is not None:
+            receipt = self.revision_checks.get(identity)
+            require(receipt is not None, "Missing independent revision check")
+            call, inputs, packet, check = receipt
+            expected = {"core": [r.visible() for r in action.core], "sources": [r.visible() for r in action.sources],
+                        "task": action.task, "observations": {"boundaries": action.boundaries}, "gaps": []}
+            require(
+                packet == expected_check_packet(identity, original.finding.route, action.revised, new.extent)
+                and {k: v for k, v in inputs.items() if k != "candidates"} == expected,
+                "Independent revised check saw different sources, earlier result or candidate",
+            )
+            lane = ReviewLane(original.finding.route, [])
+            if check is None:
+                retain_unchecked(lane, new, self.revision_ledgers[identity])
+            else:
+                retain_checked(lane, new, Check.model_validate(check), action.task,
+                               {"boundaries": action.boundaries}, [*action.core, *action.sources], False,
+                               action.core, action.target, comparison_context=action.context)
+            if not lane.failures and lane.opinions == [new] and new.finding.status == "verified":
+                found = [(c, p, a) for c, p, a in self.exchanges if c["id"] == event.get("difference_receipt")]
+                require(len(found) == 1, "Missing independent difference audit")
+                d, payload, answer = found[0]
+                require(
+                    d["stage"] == "first_revision_diff" and d["route"] == call["route"]
+                    and d["started_at"] >= call["finished_at"]
+                    and payload == {"before": before, "after": after, "before_hash": base["before_hash"],
+                                    "after_hash": base["after_hash"], "task": action.task,
+                                    "core": expected["core"], "sources": expected["sources"]},
+                    "Unbound independent difference audit",
+                )
+                delta = RepairDifference.model_validate(answer)
+                base["difference_receipt"] = d["id"]
+                base["difference_hash"] = digest(delta.model_dump(mode="json"))
+                if difference_approved(delta, base["before_hash"], base["after_hash"]):
+                    status, result = "retained", new
+        else:
+            require(identity not in self.revision_checks, "Invalid revised draft received a check")
+        require(event == {"stage": "first_revision_result", **base, "status": status}, "Revision outcome differs from evidence")
+        return result
 
     def replay_prefix(self, opinion):
         """Replay any later prefix proof from recorded actual calls, never dispatch."""
@@ -375,10 +459,11 @@ class EvidenceAudit:
         # candidate's exact deterministic check then verifies every final bound
         # support/counter/fact, including already-admitted evidence on partial
         # failure. A malformed input is not an excuse to add arbitrary material.
-        prefix = deepcopy(finding)
-        prefix["evidence"] = finding["evidence"][: len(raw["evidence"])]
-        check_original(prefix, raw)
         original, opinion = self.reconstruct(identity)
+        effective = self.effective_revisions.get(identity, raw)
+        prefix = deepcopy(finding)
+        prefix["evidence"] = finding["evidence"][: len(effective["evidence"])]
+        check_original(prefix, effective)
         expected = opinion.finding.model_dump(mode="json")
         basis = self.trace["reports"][0]["basis"][identity]
         require(
@@ -470,7 +555,8 @@ def audit_front(chapter, report, trace, wire, assigned, *, plan=None, catalog=No
         audit.verify(finding, original)
         finding["evidence"] = finding["evidence"][: len(original["evidence"])]
         finding["counter"] = finding["counter"][: len(original["counter"])]
-    preserved = m1_audit_front(chapter, projected, trace, wire, assigned)
+    preserved = m1_audit_front(chapter, projected, trace, wire, assigned,
+                              accepted_revisions=audit.effective_revisions)
     capture = {"report": report, "trace": trace, "wire": wire}
     if plan is None:
         plan = internal_diagnostic_plan(capture)

@@ -65,7 +65,7 @@ def test_actual_multicandidate_check_receipt_keeps_only_admitted_units(arm, held
         "task": {"standards": [], "scope": "chapter"},
         "gaps": [],
     }
-    draft_call = {"id": "draft-receipt", "route": route, "finished_at": "2027-01-01T00:00:00Z"}
+    draft_call = {"id": "draft-receipt", "route": route, "stage": "draft", "finished_at": "2027-01-01T00:00:00Z"}
 
     class ActualDispatch:
         request = req
@@ -130,6 +130,7 @@ def test_actual_multicandidate_check_receipt_keeps_only_admitted_units(arm, held
     audit.trace = {"seals": [session.seal]}
     audit.drafts = {i: (draft_call, draft_inputs, raw, []) for i in ids}
     audit.checks, audit.check_ledgers = {}, {}
+    audit.revision_checks, audit.revision_ledgers = {}, {}
     audit.record_check_receipt(session.call, session.inputs, session.answer)
     assert set(audit.checks) == set(ids)
     assert (audit.checks[ids[1]][-1] is None) == held
@@ -160,5 +161,6 @@ def test_actual_multicandidate_check_receipt_keeps_only_admitted_units(arm, held
     )
     audit.trace = {"seals": [forged_seal]}
     audit.checks, audit.check_ledgers = {}, {}
+    audit.revision_checks, audit.revision_ledgers = {}, {}
     with pytest.raises(RuntimeError, match="Semantic candidate identity mismatch"):
         audit.record_check_receipt(session.call, forged, session.answer)

@@ -1,6 +1,7 @@
 """Separate source discovery, candidate numbering, evidence checks and scoring."""
 
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Annotated, Literal
@@ -54,6 +55,7 @@ from .evidence_projection import (
     verified_explanation,
 )
 from .first_read import ROLES, Probe, ReadPass, Short
+from .first_revision import RepairOpportunity, eligible_revision
 from .gap_dependencies import (
     GAP_CHECK,
     GapReview,
@@ -112,6 +114,8 @@ CHECK += """本次候选 evidence_ids 与 evidence 一一对应；premises.sourc
 对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、其内唯一原样 operation_text、实际对象在证据内的 target、operation、affirmative、role；statement 必须覆盖原文中该动作的完整独立句或可唯一划定的主分句（包括动作前后全部原样语境、真实算子；尾标点可保留或省略）。明确条件保留完整条件前缀为 context；同句多动作只允许可分别定位的完整独立分句，不能可靠划定则待核。不从任意切段省略前后作用域、合并相反动作或跨句；operation_text 必须是该原动作。否定给 statement 内与动作词不重叠、完整可核的确切否定算子 polarity_text（不是任意普通词或包含其他谓词的大段），不得跨独立语句、其他动作/立场；不能可靠确认则待核，不靠自报布尔值。每字段原样segments拼回全文，操作性action须按全文实际原动作顺序逐一覆盖，不得切段漏任何动作。target.quote 不仅应在原E证中，也须是本statement实际动作对象中唯一明确的原样字面（具体完整对象、明确对象末端原词，或完整实际对象与原E证之间唯一不可再延长的原样字面重叠；完整宾语参与冲突判断），不以邻近事物或另一处同名定位冒充不同对象。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
 CHECK += """
 仅对原候选已提交 comparison_plan 且确有同版、同授权范围、独立的外部反证/限定时，local_scope.plan_audit 原样复制 comparison_plan_id、独立确认本体起止与对象变化。local_scope.sources 必须连续覆盖原计划的实际本体全部首末码点与中间文字、所有本体 E 观察及反证，不能缩短。outside 每项按原 counter_index，source 与原反证同位置，context 给实际本地完整可见语境（均 S:）；独立核对该事实及最终 condition 的真实限制、person/action/time/negation/reported_speech/speaker。若外部事实与比较存在必要中间过程、先后、因果、持续、首次或无例外依赖，dependency 为 requires_continuity；不确定为 uncertain，不能标 independent。反证若真正推翻核心须 relation=contradicts，不能改标签或忽略。无据不放行。"""
+CHECK += """
+只有核心取舍本身已有独立原文支持、有价值、全部事实核验明确且未核附加陈述可精确分离时，semantic.repair 可指定原七字段之一的半开码点 start/end 和原字段逐字 text、实际已 supported 的 judgment/effect 中 core_assertion（原样复制），high_value、separable 需独立确认。所有未核断言必须实际落在该删除位置，核心、主体、条件、方向、反证、版次或时点有疑不得指定。不得为多出卡或得分指定。该声明不是核验通过，不确定可省略。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -254,6 +258,7 @@ class SemanticReview(Contract):
     advice_consistent: StrictBool
     local_scope: LocalScopeReview | None = None
     direction_review: DirectionReview | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair: RepairOpportunity | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 SEMANTIC_FIELDS = (
@@ -340,6 +345,7 @@ class CompactSemanticReview(Contract):
     advice_consistent: StrictBool
     local_scope: CompactLocalScopeReview | None = None
     direction_review: DirectionReview | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair: RepairOpportunity | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class CompactCheck(Contract):
@@ -542,6 +548,9 @@ class ReviewLane:
     failures: list[dict] = field(default_factory=list)
     inspections: list[dict] = field(default_factory=list)
     count: int = 0
+    collect_revisions: bool = False
+    revision_tasks: dict = field(default_factory=dict)
+    revision_dispositions: dict = field(default_factory=dict)
 
 
 def independent_sides(facts, evidence):
@@ -1019,7 +1028,7 @@ def record_check_gaps(lane, ledger):
 
 async def check_candidates(
     session, lane, key, core, sources, inputs, candidates, *,
-    full_target=(), bounded_target=(), comparison_context=()
+    full_target=(), bounded_target=(), comparison_context=(), phase=None
 ):
     if not candidates:
         return
@@ -1079,7 +1088,9 @@ async def check_candidates(
         session.rate, instruction(CHECK, Checks), inputs,
         groups(packets, session.rate.input_limit // 4),
     ))
-    stage = "correction_check" if key == "correction" else "check"
+    stage = "first_revision_check" if phase == "first_revision" else (
+        "correction_check" if key == "correction" else "check"
+    )
     if planned and (planner := getattr(session, "plan_resources", None)):
         await planner(route, "checks." + key, [
             (stage, f"{key}.{i}", CHECK, {**inputs, "candidates": group}, Checks)
@@ -1095,7 +1106,7 @@ async def check_candidates(
             f"{route}.checks.{key}.{i}",
             {
                 "route": route,
-                "stage": "checked",
+                "stage": "first_revision_checked" if phase == "first_revision" else "checked",
                 "receipt": call["id"],
                 "raw_answer_hash": call["answer_hash"],
                 "checks": checked_projection(audit, group, [*core, *sources]),
@@ -1106,6 +1117,7 @@ async def check_candidates(
             if packet["id"] not in checks:
                 retain_unchecked(lane, opinion, ledger)
                 continue
+            prior = deepcopy(opinion) if lane.collect_revisions else None
             retain_checked(
                 lane,
                 opinion,
@@ -1118,11 +1130,19 @@ async def check_candidates(
                 full_target,
                 bounded_target=bounded_target, comparison_context=comparison_context,
             )
+            if prior is not None and opinion in lane.opinions:
+                candidate = next(c for ob, c in candidates if ob is opinion)
+                repair = eligible_revision(
+                    candidate, prior, opinion, checks[packet["id"]], core, sources, inputs,
+                    bounded_target or full_target, comparison_context, call["id"],
+                )
+                if repair is not None:
+                    lane.revision_tasks[opinion.finding.id] = repair
             if opinion.finding.checked_support:
                 # Preserve the draft's citations and fact indices, including on replay.
                 await session.record(
                     "dependency",
-                    "support." + opinion.finding.id,
+                    ("revision_support." if phase == "first_revision" else "support.") + opinion.finding.id,
                     {
                         "stage": stage,
                         "receipt": call["id"],
@@ -1191,14 +1211,14 @@ async def certify_readings(session, reading, task, scope, include_forms):
     return accepted_queries
 
 
-async def evaluate(session, scope: Scope, reading: ReadPass):
+async def evaluate(session, scope: Scope, reading: ReadPass, *, collect_revisions=False):
     route = reading.route
     task = standards(session, route)
     if route == "independent":
         task["neutral_review"] = neutral_questions(session.state["focus"], scope, session.request)
     include_forms = needs_forms(session, route)
     discovered = await certify_readings(session, reading, task, scope, include_forms)
-    lane = ReviewLane(route, [*scope.gaps, *reading.gaps])
+    lane = ReviewLane(route, [*scope.gaps, *reading.gaps], collect_revisions=collect_revisions)
     checks = form_checks(scope, reading) if include_forms else {}
     for index, (note, core) in enumerate(zip(reading.notes, reading.batches, strict=True)):
         observations = {

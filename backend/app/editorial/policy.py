@@ -15,7 +15,13 @@ from .contracts import Contract
 
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 TEMPLATE = "editorial-2"
-REVIEW_TEMPLATE = "editorial-27"
+REVIEW_TEMPLATE = "editorial-28"
+ONCE_STAGES = {"first_revision_check", "first_revision_diff", "omission", "omission_check", "omission_dedup"}
+
+
+def once_step(step):
+    return bool(step and len(step.split(".")) >= 2 and step.split(".")[1] in ONCE_STAGES)
+
 Money = Annotated[Decimal, Field(gt=0, max_digits=16, decimal_places=8)]
 Purpose = Literal["review", "reader", "verify", "memory", "cognition"]
 

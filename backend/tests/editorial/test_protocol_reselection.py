@@ -19,11 +19,11 @@ async def mark_legacy(manuscript, report, template="editorial-21"):
         await bind_scope(db, owner, book)
         ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
         prior = await latest(ctx, identity, "state")
-        assert prior.payload["template"] == "editorial-27"
+        assert prior.payload["template"] == "editorial-28"
         await append(ctx, identity, "state", {**prior.payload, "template": template}, rev=prior.rev+1)
 
 
-@pytest.mark.parametrize("legacy_template", ["editorial-21", "editorial-24", "editorial-25", "editorial-26"])
+@pytest.mark.parametrize("legacy_template", ["editorial-21", "editorial-24", "editorial-25", "editorial-26", "editorial-27"])
 async def test_legacy_report_is_readable_but_current_adjudication_requires_fresh_review(manuscript, provider, legacy_template):
     client, path, _ = manuscript
     report = await begin(manuscript)

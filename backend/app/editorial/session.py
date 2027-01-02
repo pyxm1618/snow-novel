@@ -10,7 +10,7 @@ from app.platform import Job, Stale
 from . import gateway
 from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract, ReviewRequest
-from .policy import ModelBlocked, ModelFailure, Rate, digest, packed, settings_ref
+from .policy import ModelBlocked, ModelFailure, Rate, digest, once_step, packed, settings_ref
 from .runs import change, lookup, purpose_for
 from .store import append, latest, now
 
@@ -31,6 +31,13 @@ def bound_semantic_echoes(answer, payload):
         # Direction review is private, and its only admitted projection is
         # exact original candidate text and bound evidence, verified below.
         audit.pop("direction_review", None)
+        repair = audit.get("repair")
+        if repair:
+            original = candidate.get(repair["field"], "")
+            if original[repair["start"]:repair["end"]] == repair["text"]:
+                repair["text"] = ""
+            if repair["core_assertion"] in candidate.get(repair["core_field"], ""):
+                repair["core_assertion"] = ""
         proof = audit.get("local_scope")
         if proof and proof["boundary"] in candidate.get(proof["field"], ""):
             proof["boundary"] = ""
@@ -248,6 +255,8 @@ class Session:
     async def invoke(self, route, stage, part, prompt, payload, schema: type[Contract]):
         self.last_step = f"{route}.{stage}.{part}"
         attempt = self.state.get("retries", {}).get(self.last_step, 0)
+        if attempt and once_step(self.last_step):
+            raise ModelFailure("首评附加核查只允许一次，不能重抽")
         key = self.last_step + (f".retry{attempt}" if attempt else "")
         async with self.job.context(publish=True) as ctx:
             state = await self.active(ctx)

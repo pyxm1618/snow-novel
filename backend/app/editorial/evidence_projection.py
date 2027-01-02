@@ -138,6 +138,14 @@ def checked_projection(audit, candidates, visible):
                 "advice_consistent": review.advice_consistent,
                 **({"direction_review_hash": digest(canonical_json(review.direction_review.model_dump(mode="json")))}
                    if review.direction_review else {}),
+                **({"repair": {"field": review.repair.field,
+                                  "start": review.repair.start, "end": review.repair.end,
+                                  "text_hash": digest(review.repair.text),
+                                  "core_field": review.repair.core_field,
+                                  "core_assertion_hash": digest(review.repair.core_assertion),
+                                  "high_value": review.repair.high_value,
+                                  "separable": review.repair.separable}}
+                   if review.repair else {}),
                 "local_scope": {
                     "field": local.field,
                     "boundary_hash": digest(local.boundary),
