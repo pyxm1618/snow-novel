@@ -30,7 +30,7 @@ DUPLICATE_GAP = "作者为何安排窗台陶杯仍需确认。"
     "prefix-gap-overlap", "prefix-gap-partial", "prefix-gap-disjoint", "prefix-gap-same-text", "normal-cited",
 ])
 async def test_first_gap_is_proof_admission_not_publication(manuscript, provider, wire, tmp_path, arm):
-    text = OTHER + "雨还在下。" + OTHER + REVEAL + FUTURE if arm == "prefix-gap-same-text" else TEXT
+    text = OTHER + TEXT if arm == "prefix-gap-same-text" else TEXT
     source = await edit(manuscript, text)
     if arm == "missing-prefix":
         source = await add_chapter(source, text)
@@ -51,7 +51,7 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
             if arm == "prefix-gap-disjoint":
                 evidence = [{"ref": "p1", "quote": "雨还在下。", "start": len(OTHER)}]
             if arm == "prefix-gap-same-text":
-                evidence = [{"ref": "p1", "quote": OTHER, "start": len(OTHER + "雨还在下。")}]
+                evidence = [{"ref": "p1", "quote": OTHER, "start": len(OTHER)}]
             return {
                 "status": "earlier" if arm == "prefix-earlier" else "not_established",
                 "checked_aliases": arm != "prefix-alias",
@@ -165,7 +165,7 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
             (returned,) = proof["windows"][0]["evidence"]
             assert proof["windows"][0]["status"] == "not_established"
             if arm == "prefix-gap-same-text":
-                assert returned["quote"] == OTHER and returned["start"] == len(OTHER + "雨还在下。")
+                assert returned["quote"] == OTHER and returned["start"] == len(OTHER)
             if arm in {"prefix-gap-overlap", "prefix-gap-partial"}:
                 assert literary["reason"] == "此前机会的新核证证据仍关联待核缺口"
                 assert not literary["counter"]
