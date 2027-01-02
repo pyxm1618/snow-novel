@@ -424,7 +424,7 @@ def seal_first(out, wire, plan, control, _):
     }
     # Check actual original candidates, their provenance, disposition, unchanged
     # original quotes, and front/API. A verified book-level score is not presumed.
-    preserved = audit_front(chapter, report, trace, wire, expected)
+    preserved = audit_front(chapter, report, trace, wire, expected, plan=plan)
     if arm in MIXED:
         lit = next(f for f in report["findings"] if f["route"] == "literary")
         com = next(f for f in report["findings"] if f["route"] == "commercial")

@@ -304,7 +304,7 @@ async def test_finite_comparison_is_not_a_broader_trend(
     provider.answer = answer
     # A first-sight case with no sealed cut can remain pending without a
     # commercial Check invocation. The other route and true replay remain.
-    report, trace = await captured(current, provider, monkeypatch, tmp_path, "scope-" + arm)
+    report, trace = await captured(current, provider, monkeypatch, tmp_path, "scope-" + arm, verify_measurement=True)
     literary = next(f for f in report["findings"] if f["route"] == "literary")
     commercial = next(f for f in report["findings"] if f["route"] == "commercial")
     assert literary["status"] == "verified"

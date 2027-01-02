@@ -19,7 +19,7 @@ from app.editorial.preflight import fixed_budget_report
 from app.editorial.resource_planning import exact_requests, known_sequence_need, plan_record
 from app.editorial.session import admit_answer, instruction
 from benchmarks.exercise import require
-from benchmarks.review.replay import Replay, same, task
+from benchmarks.review.replay import Replay, held_task, same, task
 
 
 class ReadReplay(Replay):
@@ -126,12 +126,28 @@ class ReadReplay(Replay):
 
 
 def verify_product(plan, capture, chapter):
+    return _verify_first_report(plan, capture, chapter, diagnostic=False)
+
+
+def verify_diagnostic_product(plan, capture, chapter):
+    """Rebuild a real first report, including its honest local holds.
+
+    Only diagnostic measurement may take this path. Full anonymous intake
+    still uses verify_product() and its complete first-report requirements.
+    """
+    return _verify_first_report(plan, capture, chapter, diagnostic=True)
+
+
+def _verify_first_report(plan, capture, chapter, *, diagnostic):
     try:
-        req, catalog, scope = task(plan, capture, chapter)
+        partial = diagnostic and capture["report"]["status"] == "partial"
+        req, catalog, scope = (held_task if partial else task)(plan, capture, chapter)
         trace = capture["trace"]
         session = ReadReplay(plan, capture, req, catalog)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            expected = executor.submit(asyncio.run, session.replay(trace, scope)).result()
+            rebuild = session.rebuild_report if partial else session.replay
+            expected = executor.submit(asyncio.run, rebuild(trace, scope)).result()
+        require(not session.projections, "Unconsumed read projection")
         same(trace["reports"], [expected], "published report")
         public = capture["report"]
         same(

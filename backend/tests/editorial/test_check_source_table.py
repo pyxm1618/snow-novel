@@ -271,7 +271,7 @@ async def test_source_table_true_pg_publication(manuscript, provider, monkeypatc
 
     provider.answer = answer
     report, trace = await captured(
-        current, provider, monkeypatch, tmp_path, "compact-source-" + arm
+        current, provider, monkeypatch, tmp_path, "compact-source-" + arm, verify_measurement=True
     )
     com = next(f for f in report["findings"] if f["id"] == chosen["id"])
     lit = next(f for f in report["findings"] if f["route"] == "literary")

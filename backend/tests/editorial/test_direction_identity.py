@@ -352,7 +352,7 @@ async def test_actual_typed_occurrences(manuscript, provider, monkeypatch, tmp_p
         return reply
 
     provider.answer = answer
-    report, trace = await captured(current, provider, monkeypatch, tmp_path, "typed-occurrence-" + arm)
+    report, trace = await captured(current, provider, monkeypatch, tmp_path, "typed-occurrence-" + arm, verify_measurement=True)
     literary = next(f for f in report["findings"] if f["route"] == "literary")
     commercial = next(f for f in report["findings"] if f["route"] == "commercial")
     assert literary["status"] == "verified"

@@ -21,6 +21,7 @@ from app.editorial.assessment import (
     admit_checks,
     bind,
     retain_checked,
+    retain_unchecked,
 )
 from app.editorial.check_identity import typed_packet
 from app.editorial.contracts import ReviewRequest
@@ -30,11 +31,11 @@ from app.editorial.hypothesis_lineage import draft_hypotheses, source_lineage
 from app.editorial.policy import digest
 from app.editorial.proofs import check_prefix, cut_inputs, first_proof_ready
 from app.editorial.read_guard import ReadDiscovery, project_read, read_units
-from app.editorial.reading import assemble
+from app.editorial.reading import ScopeError, assemble
 from app.editorial.session import Session, instruction
 from benchmarks.exercise import check_quotes, require
 from benchmarks.review import blind
-from benchmarks.review.m2_read_replay import verify_product
+from benchmarks.review.m2_read_replay import verify_diagnostic_product, verify_product
 from benchmarks.review.trace import audit_front as m1_audit_front
 from benchmarks.review.trace import check_original, exchanges
 
@@ -76,6 +77,7 @@ class EvidenceAudit:
         self.trace = trace
         self.drafts = {}
         self.checks = {}
+        self.check_ledgers = {}
         self.exchanges = exchanges(report, trace, wire)
         for call, item in zip(trace["calls"], wire, strict=True):
             content = item["reply"]["choices"][0]["message"]["content"]
@@ -94,35 +96,57 @@ class EvidenceAudit:
                     require(identity not in self.drafts, "Duplicate draft identity")
                     self.drafts[identity] = (call, inputs, row, [*draft.gaps, *draft.gap_requests])
             elif call["stage"] in {"check", "cut_check"}:
-                audit = Checks.model_validate(answer)
-                visible = [*self.spans(inputs["core"], core=True), *self.spans(inputs["sources"])]
-                accepted, ledger = admit_checks(audit, inputs["candidates"], visible)
-                checks = [check.model_dump(mode="json") for check in accepted.values()]
-                proof = checked_projection(audit, inputs["candidates"], visible)
-                seals = [
-                    s
-                    for s in trace["seals"]
-                    if s.get("receipt") == call["id"]
-                    and s.get("stage") in {"checked", "cut_checked"}
-                ]
-                require(
-                    len(seals) == 1
-                    and seals[0]["route"] == call["route"]
-                    and seals[0]["checks"] == proof
-                    and seals[0]["raw_answer_hash"] == call["answer_hash"],
-                    "Semantic receipt/seal mismatch",
-                )
-                packets = {p["id"]: p for p in inputs["candidates"]}
-                require(
-                    len(packets) == len(inputs["candidates"]) == len(checks)
-                    and set(packets) == {c["id"] for c in checks}
-                    and not any(row["disposition"] == "held" for row in ledger),
-                    "Semantic candidate identity mismatch",
-                )
-                for check in checks:
-                    ident = check["id"]
-                    require(ident not in self.checks, "Duplicate semantic receipt")
-                    self.checks[ident] = (call, inputs, packets[ident], check)
+                self.record_check_receipt(call, inputs, answer)
+        # Every actual request is checked, including a subsequently isolated
+        # candidate that has no author-visible finding to call verify() on.
+        # Missing entire mandatory receipts are not local answer-unit holds.
+        for identity in self.drafts:
+            try:
+                self.candidate_request(identity)
+            except (ValidationError, ScopeError):
+                require(identity not in self.checks, "Unexpected receipt for invalid original candidate")
+
+    def record_check_receipt(self, call, inputs, answer):
+        """Index all submitted candidates, while preserving raw unit admission."""
+        audit = Checks.model_validate(answer)
+        visible = [*self.spans(inputs["core"], core=True), *self.spans(inputs["sources"])]
+        accepted, ledger = admit_checks(audit, inputs["candidates"], visible)
+        proof = checked_projection(audit, inputs["candidates"], visible)
+        seals = [
+            s
+            for s in self.trace["seals"]
+            if s.get("receipt") == call["id"]
+            and s.get("stage") in {"checked", "cut_checked"}
+        ]
+        require(
+            len(seals) == 1
+            and seals[0]["route"] == call["route"]
+            and seals[0]["stage"] == ("cut_checked" if call["stage"] == "cut_check" else "checked")
+            and seals[0]["checks"] == proof
+            and seals[0]["raw_answer_hash"] == call["answer_hash"],
+            "Semantic receipt/seal mismatch",
+        )
+        packets = {p["id"]: p for p in inputs["candidates"]}
+        # Request identity is a whole-receipt requirement. Answer
+        # admission is per candidate: a malformed, missing, duplicate
+        # or unknown *answer unit* cannot void an authentic sibling.
+        require(
+            len(packets) == len(inputs["candidates"]) > 0
+            and set(accepted) <= set(packets)
+            and set(packets) <= set(self.drafts)
+            and {row["id"] for row in ledger if row["id"] is not None} == set(packets),
+            "Semantic candidate identity mismatch",
+        )
+        for ident, packet in packets.items():
+            draft_call = self.drafts[ident][0]
+            require(
+                ident not in self.checks and call["route"] == draft_call["route"]
+                and draft_call["finished_at"] <= call["started_at"],
+                "Duplicate or unbound semantic receipt",
+            )
+            check = accepted.get(ident)
+            self.checks[ident] = (call, inputs, packet, check.model_dump(mode="json") if check else None)
+            self.check_ledgers[ident] = ledger
 
     def verify_draft_lineage(self, call, inputs, draft, receipts):
         """Check the recorded private link, without making it a publication gate.
@@ -209,13 +233,8 @@ class EvidenceAudit:
             spans.append(visible)
         return spans
 
-    def reconstruct(self, identity):
-        """Re-run the exact candidate deterministic bind/check mutation in wire order.
-
-        No report evidence, fact index, reported extent, or disposition can
-        feed the reconstruction. In particular, any prefix mutation already
-        performed when a later locator fails is kept exactly as in production.
-        """
+    def candidate_request(self, identity):
+        """Independently reconstruct a mandatory request, not its answer admission."""
         call, inputs, raw, draft_gaps = self.drafts[identity]
         candidate = Candidate.model_validate(raw)
         core = self.spans(inputs["core"], core=True)
@@ -241,7 +260,7 @@ class EvidenceAudit:
             )
             if limited is None:
                 require(identity not in self.checks, "Unexpected receipt for unestablished cutoff")
-                return first, opinion
+                return first, opinion, core, visible, checked_inputs, None, None
             checked_inputs, visible = limited
             stage = "cut_check"
         audited = self.checks.get(identity)
@@ -255,18 +274,37 @@ class EvidenceAudit:
             and {k: v for k, v in actual.items() if k != "candidates"} == checked_inputs,
             "Semantic request differs from reconstructed candidate and source task",
         )
-        lane = ReviewLane(route, [])
-        retain_checked(
-            lane,
-            opinion,
-            Check.model_validate(check),
-            checked_inputs["task"],
-            checked_inputs["observations"],
-            visible,
-            self.request.mode == "focused",
-            core if stage == "check" else (),
-            self.scope.target if stage == "check" else (),
-        )
+        return first, opinion, core, visible, checked_inputs, stage, check
+
+    def reconstruct(self, identity):
+        """Re-run the exact candidate deterministic bind/check mutation in wire order.
+
+        No report evidence, fact index, reported extent, or disposition can
+        feed the reconstruction. In particular, any prefix mutation already
+        performed when a later locator fails is kept exactly as in production.
+        """
+        first, opinion, core, visible, checked_inputs, stage, check = self.candidate_request(identity)
+        if stage is None:
+            return first, opinion
+        lane = ReviewLane(opinion.finding.route, [])
+        if check is None:
+            # The real request and its receipt exist, but this answer unit
+            # was not admitted. Apply exactly the product's local hold or
+            # isolation; no typed Check, evidence or positive disposition is
+            # manufactured from the rejected answer.
+            retain_unchecked(lane, opinion, self.check_ledgers[identity])
+        else:
+            retain_checked(
+                lane,
+                opinion,
+                Check.model_validate(check),
+                checked_inputs["task"],
+                checked_inputs["observations"],
+                visible,
+                self.request.mode == "focused",
+                core if stage == "check" else (),
+                self.scope.target if stage == "check" else (),
+            )
         require(
             lane.opinions == [opinion] and not lane.failures,
             "Candidate did not survive actual check",
@@ -415,8 +453,12 @@ def independent(plan, capture, arm, ticket, used):
         blind.product_text = original
 
 
-def audit_front(chapter, report, trace, wire, assigned):
-    """First independently bind all additions, then apply unchanged M1 audit to the original projection."""
+def audit_front(chapter, report, trace, wire, assigned, *, plan=None):
+    """Check local dispositions and the complete diagnostic first report.
+
+    This is not anonymous sample admission. The optional plan is the actual
+    synthetic assignment; legacy front probes attest recorded protocol only.
+    """
     audit = EvidenceAudit(chapter, report, trace, wire)
     projected = deepcopy(report)
     for finding in projected["findings"]:
@@ -426,4 +468,15 @@ def audit_front(chapter, report, trace, wire, assigned):
         audit.verify(finding, original)
         finding["evidence"] = finding["evidence"][: len(original["evidence"])]
         finding["counter"] = finding["counter"][: len(original["counter"])]
-    return m1_audit_front(chapter, projected, trace, wire, assigned)
+    preserved = m1_audit_front(chapter, projected, trace, wire, assigned)
+    if plan is None:
+        # Compatibility for the existing synthetic diagnostic entry. No
+        # independent task, billing or quality claim is inferred from it.
+        request = json.loads(wire[0]["request"])
+        plan = SimpleNamespace(
+            model=request["model"], thinking=request["thinking"]["type"] == "enabled",
+            max_tokens=report["request"]["max_tokens"],
+            input_cny_per_million="1", output_cny_per_million="4",
+        )
+    verify_diagnostic_product(plan, {"report": report, "trace": trace, "wire": wire}, chapter)
+    return preserved
