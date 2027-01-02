@@ -170,6 +170,7 @@ def verify_diagnostic_product(plan, capture, chapter, *, require_assignment=Fals
 def _verify_first_report(plan, capture, chapter, *, diagnostic, require_assignment):
     try:
         identity = _inspect_task_metadata(plan, capture, chapter, require_assignment=require_assignment)
+        require(isinstance(capture["trace"].get("seals"), list), "Missing actual stage seals for full replay")
         partial = diagnostic and capture["report"]["status"] == "partial"
         req, catalog, scope = (held_task if partial else task)(plan, capture, chapter)
         trace = capture["trace"]

@@ -6,15 +6,26 @@ from app.editorial.policy import ReturnedAnswerRejected, digest, once_step
 from benchmarks.exercise import check_quotes, require
 
 
-def response_content(reply):
+def response_content(reply, *, metadata_only=False):
     choices = reply.get("choices", [])
     msg = choices[0].get("message") if len(choices) == 1 else None
-    content = msg.get("content") if isinstance(msg, dict) and msg.get("role") == "assistant" else None
+    # Old metadata inspection fixtures supplied content but not the message
+    # role. Only that explicitly unverified path permits its absence, never
+    # a different role or a failed/actual replay receipt.
+    permitted = isinstance(msg, dict) and (
+        msg.get("role") == "assistant" or (metadata_only and "role" not in msg)
+    )
+    content = msg.get("content") if permitted else None
     return content if isinstance(content, str) else None
 
 
-def optional_rejections(trace):
-    """Candidate diagnostics only: known returned failures must be uniquely sealed."""
+def optional_rejections(trace, *, metadata_only=False):
+    """Known returned failures must be uniquely sealed in the actual record."""
+    if metadata_only and "seals" not in trace:
+        # The historical metadata-only schema has no stage ledger. This
+        # supplies NO rejected-return evidence: invalid calls still fail.
+        return {}
+    require(isinstance(trace.get("seals"), list), "Missing or invalid actual stage seals")
     rejected = {}
     for seal in trace["seals"]:
         if seal.get("stage") not in {"first_revision_result", "first_omission"}:
@@ -30,7 +41,7 @@ def optional_rejections(trace):
     return rejected
 
 
-def exchanges(report, trace, wire, *, allow_optional_rejections=False):
+def exchanges(report, trace, wire, *, allow_optional_rejections=False, metadata_only=False):
     """Join by provider receipt, never by answer similarity or an assumed order."""
     calls = trace["calls"]
     receipts = {c["provider_id"]: c for c in calls}
@@ -47,18 +58,19 @@ def exchanges(report, trace, wire, *, allow_optional_rejections=False):
             "Usage differs between trace and report",
         )
     result = []
-    rejections = optional_rejections(trace) if allow_optional_rejections else {}
+    rejections = optional_rejections(trace, metadata_only=metadata_only) if allow_optional_rejections else {}
     for item in wire:
         raw, reply = item["request"], item["reply"]
         call = receipts.pop(reply["id"], None)
         request = json.loads(raw)
         require(call is not None, "Unknown provider receipt")
-        answer = response_content(reply)
         failure = rejections.pop(call["id"], None)
+        answer = response_content(reply, metadata_only=metadata_only and failure is None and call["status"] == "received")
         if failure:
             require(
                 once_step(call["key"]) and failure["kind"] in {"invalid_return", "admission_rejected"}
                 and call["status"] == ("invalid" if failure["kind"] == "invalid_return" else "received")
+                and (failure["kind"] != "admission_rejected" or answer is not None)
                 and failure == ReturnedAnswerRejected(call, failure["kind"], "").proof,
                 "Unbound optional rejection proof",
             )

@@ -143,15 +143,15 @@ def _inspect_task_metadata(plan, capture, chapter, *, require_assignment=False):
         same(catalog["chapters"][0]["version"], chapter["version"], "catalog chapter version")
         for name in ("revision", "memory_version", "catalog_version", "profile_version"):
             same(catalog[name], trace[name], "catalog/trace snapshot: " + name)
-    seen = exchanges(report, trace, wire, allow_optional_rejections=True)
+    seen = exchanges(report, trace, wire, allow_optional_rejections=True, metadata_only=True)
     same(
         [call["id"] for call, _, _ in seen],
         [call["id"] for call in trace["calls"]],
         "receipt order",
     )
     at = evidence_time(report["created_at"])
-    for (call, _, _), item in zip(seen, wire, strict=True):
-        raw = response_content(item["reply"])
+    for (call, _, parsed), item in zip(seen, wire, strict=True):
+        raw = response_content(item["reply"], metadata_only=parsed is not None and call["status"] == "received")
         require(
             _uuid(call["id"])
             and call["model"] == report["model"]

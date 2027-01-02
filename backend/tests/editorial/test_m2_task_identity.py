@@ -309,3 +309,76 @@ def test_collector_uses_this_replays_verification_not_raw_file_presence(
     )
     assert failure["anonymous_admission"] is False
     assert (tmp_path / "raw-first-observation.json").is_file()
+
+
+@pytest.mark.parametrize("seals", [False, True])
+@pytest.mark.parametrize("role", [False, True])
+def test_old_metadata_compatibility_never_certifies_actual_replay(seals, role):
+    plan, cap, _, _ = identity_fixture()
+    if seals:
+        cap["trace"]["seals"] = []
+    if role:
+        cap["wire"][0]["reply"]["choices"][0]["message"]["role"] = "assistant"
+    inspection = _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+    assert inspection["scope"] == "metadata_consistency_only"
+    assert inspection["verification"] == "unverified_metadata_only"
+    assert inspection["assignment_fields_complete"]
+    with pytest.raises((RuntimeError, ValueError, KeyError)):
+        verify_task_identity(plan, cap, cap["chapter"], require_assignment=True)
+
+
+@pytest.mark.parametrize("status", ["invalid", "reserved"])
+@pytest.mark.parametrize("seals", [False, True])
+def test_bad_or_unknown_receipt_never_borrows_metadata_compatibility(status, seals):
+    plan, cap, _, _ = identity_fixture()
+    call = cap["trace"]["calls"][0]
+    call.update(status=status, stage="first_revision_check", key="commercial.first_revision_check.fixture")
+    cap["wire"][0]["reply"]["choices"][0]["message"]["role"] = "assistant"
+    if seals:
+        cap["trace"]["seals"] = []
+    with pytest.raises(RuntimeError, match="receipt mismatch"):
+        _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+
+
+def test_metadata_role_compatibility_is_not_explicit_wrong_role_or_actual_receipt():
+    from benchmarks.review.trace import exchanges
+
+    plan, cap, _, _ = identity_fixture()
+    # The strict actual receipt inspector cannot accept the legacy role omission.
+    cap["trace"]["seals"] = []
+    with pytest.raises(RuntimeError, match="receipt mismatch"):
+        exchanges(cap["report"], cap["trace"], cap["wire"], allow_optional_rejections=True)
+    cap["wire"][0]["reply"]["choices"][0]["message"]["role"] = "user"
+    with pytest.raises(RuntimeError, match="receipt mismatch"):
+        _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+
+
+@pytest.mark.parametrize("tamper", ["none", "receipt", "hash", "missing_role", "wrong_disposition", "null_ledger"])
+def test_optional_rejection_proof_still_binds_its_actual_identified_receipt(tamper):
+    from app.editorial.policy import ReturnedAnswerRejected
+
+    plan, cap, _, _ = identity_fixture()
+    call = cap["trace"]["calls"][0]
+    call.update(status="invalid", stage="first_revision_check", key="commercial.first_revision_check.fixture")
+    msg = cap["wire"][0]["reply"]["choices"][0]["message"]
+    msg["role"] = "assistant"
+    proof = ReturnedAnswerRejected(call, "invalid_return", "").proof
+    cap["trace"]["seals"] = [{"stage": "first_revision_result", "status": "held", "rejected_return": proof}]
+    if tamper == "receipt":
+        proof["receipt"] = identifier(8)
+    elif tamper == "hash":
+        proof["answer_hash"] = "0" * 64
+    elif tamper == "missing_role":
+        del msg["role"]
+    elif tamper == "wrong_disposition":
+        cap["trace"]["seals"][0]["status"] = "retained"
+    elif tamper == "null_ledger":
+        cap["trace"]["seals"] = None
+    if tamper == "none":
+        inspection = _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
+        assert inspection["verification"] == "unverified_metadata_only"
+        with pytest.raises((RuntimeError, KeyError, ValueError)):
+            verify_task_identity(plan, cap, cap["chapter"], require_assignment=True)
+    else:
+        with pytest.raises(RuntimeError):
+            _inspect_task_metadata(plan, cap, cap["chapter"], require_assignment=True)
