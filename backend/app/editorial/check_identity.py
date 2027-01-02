@@ -47,3 +47,23 @@ def expand_occurrences(value, packet):
     local = semantic.get("local_scope") if isinstance(semantic, dict) else None
     if isinstance(local, dict) and "occurrences" in local:
         local["occurrences"] = occurrence_indices(local["occurrences"], packet)
+
+def typed_packet(packet):
+    """The Check sees only original E names, never ambiguous Draft ordinals.
+
+    Draft raw/domain data is untouched; this is the independent request
+    projection. Invalid original occurrences remain explicit null, never
+    assigned a plausible replacement identity.
+    """
+    names = packet_identity(packet)
+    ids = names["evidence_ids"]
+
+    def name(index):
+        return ids[index] if type(index) is int and 0 <= index < len(ids) else None
+
+    result = {**packet, **names, "premises": [
+        {**fact, "source": name(fact["source"])} for fact in packet["premises"]
+    ]}
+    if "comparison_occurrences" in packet:
+        result["comparison_occurrences"] = [name(index) for index in packet["comparison_occurrences"]]
+    return result

@@ -130,7 +130,7 @@ def candidate_reply(schema, inputs, system, control):
                 for name in SEMANTIC_FIELDS
             ]
             for premise in item["premises"]:
-                index = premise["source"]
+                index = item["evidence_ids"].index(premise["source"])
                 claim = {
                     "assertion": item["judgment"],
                     "fact": {k: v for k, v in premise.items() if k != "source"},

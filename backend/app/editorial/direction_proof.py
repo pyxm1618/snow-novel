@@ -30,6 +30,10 @@ class Action(Contract):
     role: Literal["advice", "conditional", "hypothesis", "quotation"]
     # Unique actual action words within the exact candidate segment.
     statement: Exact
+    # Explicit independently identified action and polarity cues, both
+    # literal subspans of that statement (not a vocabulary classifier).
+    operation_text: Exact
+    polarity_text: Exact | None = None
     # An independent reading of the actual object, grounded in original
     # evidence. Disjoint literal anchors distinguish separately treated objects.
     target: Anchor
@@ -114,6 +118,18 @@ def review_valid(review, identity, kind, fields, evidence):
             target = position(action.target, identity, evidence)
             spot = locate(segment.text, action.statement)
             if target is None or spot is None:
+                return False
+            verb = locate(action.statement, action.operation_text)
+            if verb is None:
+                return False
+            if action.polarity_text is not None:
+                polarity = locate(action.statement, action.polarity_text)
+                if polarity is None or not (
+                    polarity + len(action.polarity_text) <= verb
+                    or verb + len(action.operation_text) <= polarity
+                ):
+                    return False
+            elif not action.affirmative:
                 return False
             # The proof covers this exact action, not any second directive
             # incidentally included in a longer segment.

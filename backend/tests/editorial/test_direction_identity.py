@@ -24,8 +24,10 @@ def anchor(item, i, text):
 
 
 def segment(text, statement, action, affirmative, target, role="advice", context=None):
+    operation_text = next((part for part in ("删去", "删掉", "保留") if part in statement), statement)
+    polarity_text = next((part for part in ("不希望", "不可取") if part in statement), None) if not affirmative else None
     return {"text": text, "action": {
-        "statement": statement, "operation": action, "affirmative": affirmative,
+        "statement": statement, "operation_text": operation_text, "polarity_text": polarity_text, "operation": action, "affirmative": affirmative,
         "target": target, "role": role, "context": context,
     }}
 
@@ -35,7 +37,7 @@ def segment(text, statement, action, affirmative, target, role="advice", context
     "opposite", "missing-proof", "wrong-target", "wrong-text", "uncovered-field",
     "contradiction", "advice-inconsistent", "real-counter", "extent-hold",
     "new-reason", "new-grade", "new-placement", "embedded-opposite", "false-context",
-    "missing-anchor", "quotation", "unsafe",
+    "missing-anchor", "quotation", "polarity-missing", "polarity-overlap", "unsafe",
 ])
 async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
     quote_line = "纸边批注写着删去水痕。" if arm == "quotation" else P3
@@ -114,6 +116,10 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                     fields.append({"field": "effect", "segments": [
                         segment(HYP, "把水痕删掉", "remove", True, primary, "hypothesis", "不存在的条件")
                     ]})
+                if arm == "polarity-missing":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = None
+                if arm == "polarity-overlap":
+                    fields[0]["segments"][0]["action"]["polarity_text"] = "删去"
                 if arm == "missing-anchor":
                     fields[0]["segments"][0]["action"]["target"]["quote"] = "石榴"
                 if arm == "wrong-target":
@@ -198,6 +204,7 @@ async def test_actual_typed_occurrences(manuscript, provider, monkeypatch, tmp_p
                 check["premises"] = []
                 if item["id"].startswith("commercial."):
                     rows = payload["core"]
+                    assert item["comparison_occurrences"] == item["evidence_ids"][::-1]
                     check["semantic"]["local_scope"] = {
                         "field": "condition", "boundary": "仅限所列两处",
                         "sources": [locator(rows, j) for j in (2, 0, 1)],

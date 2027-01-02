@@ -27,7 +27,7 @@ from .author_prose import (
     verified_reason_sources,
 )
 from .bounded_scope import BOUNDED_HOLD, bounded_witness, separate_occurrences
-from .check_identity import EvidenceId, SourceId, expand_occurrences, packet_identity
+from .check_identity import EvidenceId, SourceId, expand_occurrences, packet_identity, typed_packet
 from .claim_scope import BOOK, obligations
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .direction_proof import (
@@ -99,8 +99,8 @@ CHECK += """
 对有限几处的实际比较，独立判 checked_extent=local；semantic.local_scope 中除了前述 field/boundary/sources，还需 occurrences 从本候选 evidence_ids 的 E: 身份独立确认至少两处不同、互不重叠的实际观察，逐个核对对象、时点及条件；sources 完整覆盖实际明确比较的可见连续范围（包括其间文字、所列证据与反证，不得只取短句）。counterexamples 中列新发现的实际反证或限定证据，relation=qualifies 仅当仍支持原意见的有限语义，contradicts 则不得确认支持；不可遗漏或把较大范围断言改标局部。如果没有有限比较，occurrences 留空/null，不得自动将 recurring 改为 local。"""
 # Transport-only representation. The independent judgment, coverage,
 # source location and all semantic gates are exactly the same after expansion.
-CHECK += """本次候选 evidence_ids 与 evidence 一一对应；local_scope.occurrences 只原样复制本候选 E: 身份，不填来源表位置。source_table 每行 id 用当前候选 source_prefix 加本表零起点序号；ref/start/quote 完整逐字。joins、claims.sources、local_scope.sources、counterexamples.source 只用该表 S: id。同一精确位置仅列一次、异位置分列、全部引用，不跨项；两类身份不能混用。
-对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、实际对象在证据内的 target、operation、affirmative、role。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
+CHECK += """本次候选 evidence_ids 与 evidence 一一对应；premises.source 和 comparison_occurrences 已映射为本候选 E:，无效原序号标 null，不补造；local_scope.occurrences 只原样复制本候选 E: 身份，不填来源表位置。source_table 每行 id 用当前候选 source_prefix 加本表零起点序号；ref/start/quote 完整逐字。joins、claims.sources、local_scope.sources、counterexamples.source 只用该表 S: id。同一精确位置仅列一次、异位置分列、全部引用，不跨项；两类身份不能混用。
+对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、其内唯一原样 operation_text、实际对象在证据内的 target、operation、affirmative、role；否定须给 statement 内与动作词不重叠的确切 polarity_text，不靠自报布尔值。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -976,7 +976,7 @@ async def check_candidates(
         if route == "independent":
             hidden.add("dimension")
         packet = {"id": op.finding.id, **candidate.model_dump(mode="json", exclude=hidden)}
-        packet.update(packet_identity(packet))
+        packet = typed_packet(packet)
         # Keep the draft receipt intact. Ask for the proof required by the actual claim.
         packet["extent"] = op.extent
         if op.extent == "first":
