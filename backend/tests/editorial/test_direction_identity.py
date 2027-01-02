@@ -40,10 +40,11 @@ def segment(text, statement, action, affirmative, target, role="advice", context
     "new-reason", "new-grade", "new-placement", "embedded-opposite", "false-context",
     "missing-anchor", "quotation", "polarity-missing", "polarity-overlap",
     "ordinary-cue", "action-mismatch", "two-actions-one-statement", "double-negation",
-    "unrelated-clause", "object-negation", "false-hypothesis-role", "unsafe",
+    "unrelated-clause", "object-negation", "false-hypothesis-role",
+    "retarget-unrelated", "false-field-split", "repeated-target-other-position", "unbound-object-alias", "unsafe",
 ])
 async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_path, arm):
-    quote_line = "纸边批注写着删去水痕。" if arm == "quotation" else P3
+    quote_line = "纸边批注写着删去水痕。" if arm in {"quotation", "repeated-target-other-position"} else P3
     current = await edit(manuscript, P1, P2, quote_line)
     base = provider.answer
     text = {
@@ -55,6 +56,10 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
         "action-mismatch": OPPOSITE,
         "two-actions-one-statement": "请保留水痕。随后必须删去水痕。",
         "false-hypothesis-role": "请保留水痕。随后必须删去水痕。",
+        "retarget-unrelated": "请保留水痕。随后必须删去水痕。",
+        "false-field-split": "请保留水痕。随后必须删去水痕。",
+        "repeated-target-other-position": "请保留水痕。随后必须删去水痕。",
+        "unbound-object-alias": TWO,
         "double-negation": "我不希望作者不删去水痕。",
         "unrelated-clause": "我不想喝水，作者应该删去水痕。",
         "object-negation": "作者应删去不明显的水痕。",
@@ -76,6 +81,8 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                 if "商业网文编辑。" in system:
                     item["direction"] = text
                     item["evidence"] = [locator(payload["core"], 0), locator(payload["core"], 1)]
+                    if arm == "repeated-target-other-position":
+                        item["evidence"].append(locator(payload["core"], 2))
                     if arm == "hypothesis":
                         item["effect"] = HYP
                     if arm == "quotation":
@@ -96,14 +103,15 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                 if not item["id"].startswith("commercial.") or arm == "missing-proof":
                     continue
                 primary = anchor(item, 0, "水痕")
-                secondary = anchor(item, 1, "页码注释")
+                secondary = anchor(item, 1, "注释")
                 fields = [{"field": "direction", "segments": [
                     segment(text, text, "remove", arm == "opposite", primary)
                 ]}]
-                if arm == "different-object":
+                if arm in {"different-object", "unbound-object-alias"}:
                     fields[0]["segments"] = [
                         segment("水痕最好保留，", "水痕最好保留", "keep", True, primary),
-                        segment("删去旁边的注释。", "删去旁边的注释", "remove", True, secondary),
+                        segment("删去旁边的注释。", "删去旁边的注释", "remove", True,
+                                anchor(item, 1, "页码注释") if arm == "unbound-object-alias" else secondary),
                     ]
                 if arm == "conditional":
                     fields[0]["segments"] = [
@@ -133,6 +141,17 @@ async def test_actual_direction_boundary(manuscript, provider, monkeypatch, tmp_
                 if arm == "two-actions-one-statement":
                     fields[0]["segments"] = [segment(text, text, "keep", True, primary)]
                     fields[0]["segments"][0]["action"]["operation_text"] = "保留"
+                if arm in {"retarget-unrelated", "false-field-split", "repeated-target-other-position"}:
+                    second = segment("随后必须删去水痕。", "随后必须删去水痕。", "remove", True,
+                                     secondary if arm == "retarget-unrelated" else anchor(item, 2, "水痕")
+                                     if arm == "repeated-target-other-position" else primary)
+                    fields[0]["segments"] = [
+                        segment("请保留水痕。", "请保留水痕。", "keep", True, primary), second
+                    ]
+                    if arm == "false-field-split":
+                        fields[0]["segments"] = fields[0]["segments"][:1] + [
+                            {"text": "随后必", "action": None}, {"text": "须删去水痕。", "action": None}
+                        ]
                 if arm == "false-hypothesis-role":
                     fields[0]["segments"] = [
                         segment("请保留水痕。", "请保留水痕。", "keep", True, primary),

@@ -14,6 +14,7 @@ from .intake import canonical_json
 from .intent import (
     ACTION,
     BOUNDARY,
+    CURRENT,
     MAIN_CLAUSE,
     OPERATOR,
     STANCE,
@@ -197,9 +198,118 @@ def one_action(action, segment):
     )
 
 
-def required_fields(kind, fields):
-    if not opposite_direction(kind, *(fields.get(name, "") for name in FIELDS)):
-        return set()
+def literal_argument(action, reading):
+    """Corroborate the identified manuscript object in the *actual action*.
+
+    A real E quotation is not enough: the action must literally identify
+    that object at the actual argument position. Where the established
+    grammar does not resolve an argument, only the unique directly attached
+    original object span is admissible; unresolved reference stays held.
+    """
+    text = action.statement
+    anchor = action.target.quote
+    obj = locate(text, anchor)
+    verb = locate(text, action.operation_text)
+    if obj is None or verb is None:
+        return None
+    end, verb_end = obj + len(anchor), verb + len(action.operation_text)
+    if not (end <= verb or verb_end <= obj):
+        return None
+    polarity = locate(text, action.polarity_text) if action.polarity_text else None
+    if polarity is not None and not (
+        end <= polarity or polarity + len(action.polarity_text) <= obj
+    ):
+        return None
+
+    referent, actual = compact(reading.target), compact(anchor)
+    if not actual:
+        return None
+    # A known argument must contain the exact literal object at its nominal
+    # end, not an arbitrary nearby mention/modifier. The whole argument is
+    # retained below for same-object/overlapping-object checking.
+    if referent and referent.endswith(actual):
+        return referent
+    # The established grammar can return a postposed polarity predicate as
+    # an apparent argument. That is not an object. Only the independently
+    # validated cue and a directly attached, unique literal object can
+    # resolve this case; do not guess what a different argument means.
+    if referent and not (
+        not action.affirmative and polarity is not None and verb_end <= polarity
+        and compact(action.polarity_text) in referent and end <= polarity
+    ):
+        return None
+    if end <= verb:
+        bridge = compact(text[end:verb])
+        rest, _ = operators(bridge)
+        return actual if not rest or STANCE.fullmatch(rest) else None
+    # A post-verbal object with no resolved argument must be attached to
+    # the verb, not buried inside another phrase or subsequent clause.
+    before = compact(text[verb_end:obj])
+    if before and not CURRENT.fullmatch(before):
+        return None
+    after = compact(text[end:polarity] if polarity is not None and end <= polarity else text[end:])
+    if after and not BOUNDARY.fullmatch(after):
+        return None
+    return actual
+
+
+def whole_field_inventory(text, segments):
+    """Use the immutable entire field, not a model's chosen cut boundaries.
+
+    All recognized operative recommendations must have one ordered exact
+    declared action in that same field. Locate verb spans in the full text;
+    a subsegment cannot turn an action into a noun, hide it in null rows,
+    or move it to a different occurrence. Both whole-field and isolated
+    action argument analyses must corroborate the actual source object.
+    """
+    if "".join(segment.text for segment in segments) != text:
+        return None
+    full = compact(text)
+    spans = {(m.start(), m.end(), m.lastgroup) for m in ACTION.finditer(full)}
+    offset, used, active = 0, set(), []
+    for i, segment in enumerate(segments):
+        action = segment.action
+        if action is not None:
+            spot = locate(segment.text, action.statement)
+            verb = locate(action.statement, action.operation_text)
+            if spot is None or verb is None or not one_action(action, segment.text):
+                return None
+            begin = len(compact(text[:offset + spot + verb]))
+            length = len(compact(action.operation_text))
+            span = (begin, begin + length, action.operation)
+            if span not in spans or span in used:
+                return None
+            used.add(span)
+            if action.role in {"advice", "conditional"}:
+                local = literal_argument(action, next(advice(action.statement)))
+                if local is None:
+                    return None
+                active.append((i, action, local))
+        elif any(advice(segment.text)):
+            return None
+        offset += len(segment.text)
+    entire = list(advice(text))
+    if [reading.action for reading in entire] != [action.operation for _, action, _ in active]:
+        return None
+    objects = {}
+    for (i, action, local), reading in zip(active, entire, strict=True):
+        actual = literal_argument(action, reading)
+        if actual is None:
+            return None
+        objects[i] = {local, actual, compact(action.target.quote)}
+    return objects
+
+
+def same_object(a, a_names, b, b_names):
+    # An exact repeated/contained actual object reference cannot be made
+    # independent merely by choosing another position in the manuscript.
+    # If the scope is ambiguous, retain the hold rather than infer distinction.
+    return overlap(a, b) or any(
+        first in second or second in first for first in a_names for second in b_names
+    )
+
+
+def required_fields(fields):
     return {name for name in FIELDS if any(advice(fields.get(name, "")))} | {"direction"}
 
 
@@ -207,29 +317,26 @@ def review_valid(review, identity, kind, fields, evidence):
     if kind not in {"keep", "revisit"}:
         return False
     primary = position(review.primary, identity, evidence)
-    if primary is None:
+    if primary is None or not compact(review.primary.quote):
         return False
     by_name = {field.field: field for field in review.fields}
-    if len(by_name) != len(review.fields) or not required_fields(kind, fields) <= by_name.keys():
+    if len(by_name) != len(review.fields) or not required_fields(fields) <= by_name.keys():
         return False
     principal = False
     commitments = []
+    primary_names = {compact(review.primary.quote)}
     for name, field in by_name.items():
-        if "".join(segment.text for segment in field.segments) != fields.get(name):
+        objects = whole_field_inventory(fields[name], field.segments)
+        if objects is None:
             return False
-        for segment in field.segments:
+        for i, segment in enumerate(field.segments):
             action = segment.action
             if action is None:
-                # A suspicious expression cannot disappear in an uncovered
-                # "other" segment merely because another action was confirmed.
-                if any(advice(segment.text)):
-                    return False
                 continue
             target = position(action.target, identity, evidence)
             spot = locate(segment.text, action.statement)
-            if target is None or spot is None or not one_action(action, segment.text):
+            if target is None or spot is None:
                 return False
-            same = overlap(primary, target)
             if action.role == "quotation":
                 # Actual manuscript quotation, not self-labeled editorial
                 # speech. The statement must occur in this bound anchor.
@@ -247,14 +354,16 @@ def review_valid(review, identity, kind, fields, evidence):
                     continue
             elif action.context is not None:
                 return False
-            # Keep/remove are mutually exclusive on overlapping real target
-            # spans; review is not a promise to remove or to keep.
+            names = objects[i]
+            same = same_object(primary, primary_names, target, names)
+            # Keep/remove are mutually exclusive for the same actual
+            # object, not just the same selected source coordinates.
             if action.operation != "review":
                 keep = action.affirmative == (action.operation == "keep")
-                if any(overlap(target, previous) and keep != previous_keep
-                       for previous, previous_keep in commitments):
+                if any(same_object(target, names, previous, previous_names) and keep != previous_keep
+                       for previous, previous_names, previous_keep in commitments):
                     return False
-                commitments.append((target, keep))
+                commitments.append((target, names, keep))
             if same and not compatible(kind, action):
                 return False
             if same and compatible(kind, action) and name in {"direction", "judgment"}:
@@ -268,7 +377,7 @@ def build_proof(finding, review):
     if not review_valid(review, finding.id, finding.kind, values, evidence):
         return None
     return {
-        "version": 3,
+        "version": 4,
         "id": finding.id,
         "kind": finding.kind,
         "field_hashes": {name: digest(values[name]) for name in FIELDS},
@@ -285,7 +394,7 @@ def verified_proof(finding):
         return False
     try:
         if (
-            type(proof["version"]) is not int or proof["version"] != 3 or proof["id"] != finding["id"]
+            type(proof["version"]) is not int or proof["version"] != 4 or proof["id"] != finding["id"]
             or proof["kind"] != finding["kind"]
             or proof["field_hashes"] != {name: digest(finding[name]) for name in FIELDS}
             or not 1 <= len(proof["evidence_hashes"]) <= len(finding["evidence"])
