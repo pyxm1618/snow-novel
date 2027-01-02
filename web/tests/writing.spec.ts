@@ -512,3 +512,83 @@ test("跨标签恢复中的旧回执不能清除原标签继续写入的新稿",
   await expect(other.getByRole("status")).toHaveText("已存云端 · 版本 3");
   await expect(prose(other)).toHaveText("首稿。新稿。");
 });
+
+type HistoryFrameGate = {
+  resumeRequests: () => void;
+  release: () => Promise<void>;
+};
+type FrameWindow = Window & { __historyFrameGate?: HistoryFrameGate };
+
+for (const action of ["撤销", "重做"] as const) {
+  test(`延后的${action}不能抢占后来打开的查找框`, async ({ page }) => {
+    await book(page);
+    await save(page, "一盏灯。", 2);
+    await page.keyboard.insertText("雨后的长街。");
+    await expect(page.getByRole("status")).toHaveText("已存云端 · 版本 3");
+    if (action === "重做") {
+      await button(page, "撤销").click();
+      await expect(prose(page)).not.toContainText("雨后的长街");
+      await expect(prose(page)).toBeFocused();
+    }
+
+    // Delay only frames requested by this explicit history action. Other
+    // browser work continues and the later find intent uses real focus/keys.
+    await page.evaluate(() => {
+      const w = window as FrameWindow;
+      const request = window.requestAnimationFrame.bind(window);
+      const cancel = window.cancelAnimationFrame.bind(window);
+      const pending = new Map<number, FrameRequestCallback>();
+      w.requestAnimationFrame = (callback) => {
+        const id = request(() => {});
+        pending.set(id, callback);
+        return id;
+      };
+      w.cancelAnimationFrame = (id) => {
+        pending.delete(id);
+        cancel(id);
+      };
+      w.__historyFrameGate = {
+        resumeRequests() {
+          w.requestAnimationFrame = request;
+        },
+        release() {
+          return new Promise<void>((resolve) => {
+            request((time) => {
+              const callbacks = [...pending.values()];
+              pending.clear();
+              w.cancelAnimationFrame = cancel;
+              delete w.__historyFrameGate;
+              for (const callback of callbacks) callback(time);
+              resolve();
+            });
+          });
+        },
+      };
+    });
+    await button(page, action).click();
+    await expect(prose(page)).toContainText("一盏灯");
+    if (action === "撤销")
+      await expect(prose(page)).not.toContainText("雨后的长街");
+    else await expect(prose(page)).toContainText("雨后的长街");
+    await page.evaluate(() =>
+      (window as FrameWindow).__historyFrameGate!.resumeRequests(),
+    );
+
+    await page.keyboard.press("Meta+f");
+    const find = page.getByLabel("查找本章");
+    await find.fill("一盏灯");
+    await expect(find).toBeFocused();
+    await page.evaluate(() =>
+      (window as FrameWindow).__historyFrameGate!.release(),
+    );
+    expect(
+      await page.evaluate(() =>
+        document.activeElement?.getAttribute("aria-label"),
+      ),
+    ).toBe("查找本章");
+    await page.keyboard.press("Enter");
+    await expect(page.getByLabel("选段工具")).toBeVisible();
+    await button(page, "加粗").click();
+    await expect(prose(page).locator("strong")).toHaveText("一盏灯");
+  });
+}

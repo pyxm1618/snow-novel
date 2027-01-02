@@ -5,9 +5,10 @@ from typing import Literal
 
 from pydantic import Field, StrictBool
 
+from .author_prose import UNSAFE, unsafe_prose
 from .contracts import Contract, Index
 from .first_read import Short
-from .policy import ModelFailure
+from .policy import ModelFailure, digest
 from .proofs import clipped
 from .verification import additional_text, fact_evidence, known_evidence, proposition, same_passage
 
@@ -221,7 +222,19 @@ async def verify_ruling(
             "route": "ruling",
             "receipt": receipt["id"],
             "claims": list(claims),
-            "links": result.model_dump(mode="json")["links"],
+            "raw_answer_hash": receipt["answer_hash"],
+            "links": [
+                {
+                    "index": link.index,
+                    "claim_id": link.claim_id if link.claim_id in claims else None,
+                    "claim_id_hash": digest(link.claim_id),
+                    "fact": link.fact,
+                    "relation": link.relation,
+                    "changes_premise": link.changes_premise,
+                    "reason_hash": digest(link.reason),
+                }
+                for link in result.links
+            ],
             "evidence": [q["evidence"] for q in quotes],
         },
     )
@@ -233,6 +246,8 @@ async def verify_ruling(
         claim = claims[link.claim_id]
         facts = claim["facts"]
         current = quotes[link.index]["evidence"]
+        if unsafe_prose(link.reason, [current["quote"]]):
+            raise ModelFailure(UNSAFE)
         cited = [
             indices
             for anchor, indices in zip(claim["anchors"], claim["anchor_facts"], strict=True)

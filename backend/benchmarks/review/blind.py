@@ -192,6 +192,13 @@ def product_text(plan, capture):
         if call["stage"] == "draft":
             for n, item in enumerate(answer["candidates"], 1):
                 drafts[f"{call['route']}.{call['id']}.{n}"] = item
+        elif call["stage"] == "omission":
+            accepted = [s for s in trace["seals"] if s.get("stage") == "first_omission"
+                        and s.get("proposal_receipt") == call["id"] and s.get("status") == "retained"]
+            if accepted:
+                require(len(accepted) == 1 and accepted[0]["candidate_id"] ==
+                        f"{answer['route']}.{call['id']}.1", "Unbound supplemental identity")
+                drafts[accepted[0]["candidate_id"]] = answer["candidate"]
     require(check_quotes(report["findings"], {chapter["id"]: chapter}) > 0, "No anchored findings")
     findings = {f["id"]: f for f in report["findings"]}
     require([i["id"] for i in report["front"]] == report["first_screen"], "Elided front")

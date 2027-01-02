@@ -8,7 +8,12 @@ const judgments = [
   "积雪让人看见屋檐的重量，停顿又把这份重量转到了人物身上",
 ];
 
-async function openReport(page: Page, count: number, partial = false) {
+async function openReport(
+  page: Page,
+  count: number,
+  partial = false,
+  extraGaps: string[] = [],
+) {
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await page.goto("/");
@@ -104,10 +109,11 @@ async function openReport(page: Page, count: number, partial = false) {
         gaps: partial
           ? [
               "连载吸引力 暂无有效评分。评分理由对同一动作的肯否与事实前提相反，请对照引文复核。",
+              ...extraGaps,
             ]
           : count
-            ? []
-            : ["缺少经核实的判断"],
+            ? extraGaps
+            : ["缺少经核实的判断", ...extraGaps],
       },
     });
   });
@@ -265,4 +271,36 @@ test("缩小桌面窗口后双卡保留未评分说明、完整判断和跨章�
   await expect(message).toHaveValue("她为什么停下？");
   await expect(last.locator(".reasoning")).toHaveAttribute("open", "");
   await expect(panel).not.toHaveClass(/expandedReport/);
+});
+
+test("多条待核记录不挡已核首屏，键盘展开后保留全记录和原文跳转", async ({
+  page,
+}, info) => {
+  const gaps = Array.from(
+    { length: 8 },
+    (_, i) =>
+      "独立查证记录 " +
+      (i + 1) +
+      (i === 1 ? " · 尚须核对原文上下段，不能认定事实。" : " · 暂待核实"),
+  );
+  const panel = await openReport(page, 2, true, gaps);
+  const disclosure = panel.locator(".gapDisclosure");
+  const summary = disclosure.locator(":scope > summary");
+  await expect(disclosure).toHaveCount(1);
+  await expect(summary).toContainText("待核与限制记录 · 9 条");
+  await expect(panel.getByText(/本次仅完成部分审读/)).toBeVisible();
+  await expect(disclosure).not.toHaveAttribute("open");
+  await expectFirstScreen(panel);
+  await page.screenshot({ path: info.outputPath("many-gaps-first.png") });
+  await summary.focus();
+  await summary.press("Enter");
+  await expect(disclosure).toHaveAttribute("open", "");
+  for (const gap of gaps)
+    await expect(disclosure.getByText(gap, { exact: true })).toBeVisible();
+  await expect(disclosure.getByText(/连载吸引力 暂无有效评分/)).toBeVisible();
+  await summary.press("Space");
+  await expect(disclosure).not.toHaveAttribute("open");
+  await expectFirstScreen(panel);
+  await panel.locator(".report > .critique .citation button").first().click();
+  await expect(page.locator(".source mark")).toHaveText(manuscript);
 });

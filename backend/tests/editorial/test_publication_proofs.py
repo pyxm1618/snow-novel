@@ -84,11 +84,13 @@ async def test_disposition_of_independent_keep_and_revisit_candidates(manuscript
                     effect="三次推门没有新增回应。",
                     condition="若期待随动作逐次加深。",
                     direction="核对三次推门的区别。",
-                    priority_reason="决定下一次推门是否仍有悬念。",
+                    priority_reason=detail_reason if case == "explained" else "决定下一次推门是否仍有悬念。",
                     alternative="或是为了强调徒劳。",
                     cost="压缩可能削弱焦急感。",
                     impact="local" if case == "local" else "core",
                 )
+            if case == "copied":
+                second["priority_reason"] = reply["candidates"][0]["priority_reason"]
             reply["candidates"].append(second)
         if name == "Checks" and case != "merged":
             reply["checks"][1]["premises"] = []
@@ -187,6 +189,9 @@ async def test_support_cannot_transfer_between_claims_but_a_counterexample_can_c
                 check["premises"] = []
         if name == "Grading":
             reply["assessments"][0]["finding_ids"] = [f["id"] for f in payload["verified"]]
+        if name == "Draft" and not separate_claims:
+            for candidate in reply["candidates"]:
+                candidate["alternative"] = "雨声也可以理解成天气描写。"
         if name == "Ruling":
             reply["difference"] = "雨声也可以理解成天气描写。"
             if not separate_claims:

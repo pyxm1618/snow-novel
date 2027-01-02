@@ -66,6 +66,19 @@ def first_publication(capture):
 
 
 def task(plan, capture, chapter):
+    return bound_task(plan, capture, chapter, complete=True)
+
+
+def held_task(plan, capture, chapter):
+    """Diagnostic scope only. Never use this to admit a complete quality sample."""
+    require(
+        capture["report"]["status"] == "partial" and bool(capture["report"]["gaps"]),
+        "Expected a held partial first report",
+    )
+    return bound_task(plan, capture, chapter, complete=False)
+
+
+def bound_task(plan, capture, chapter, *, complete):
     report, trace = capture["report"], capture["trace"]
     same(report, Review.model_validate(report).model_dump(mode="json"), "public report")
     req = ReviewRequest.model_validate(report["request"])
@@ -84,7 +97,7 @@ def task(plan, capture, chapter):
             report[k] == report["request"][k]
             for k in ("scope", "mode", "chapter_id", "version", "revision", "memory_version")
         )
-        and not report["gaps"]
+        and (not report["gaps"] if complete else bool(report["gaps"]))
         and not report["feedback"]
         and trace["comparisons"] == []
         and type(trace["catalog_version"]) is int
@@ -123,6 +136,7 @@ class Replay:
         self.request, self.catalog = request, catalog
         # This replay cannot query other editions. Check any stability entry separately below.
         self.state = {"kind": "replay", "settings": trace["reports"][0]["settings"]}
+        self.first_review = capture["report"].get("kind") == "review" and request.mode == "full"
         budget = trace["budget"]
         self.rate = Rate(
             alias=plan.model,
@@ -220,28 +234,39 @@ class Replay:
         )
 
     async def replay(self, trace, scope):
+        result = await self.rebuild_report(trace, scope)
+        require(not result["gaps"] and result["front"], "Replay produced no complete first screen")
+        return result
+
+    async def rebuild_report(self, trace, scope):
+        """Recompute and verify the actual report, including a legitimately held
+        report for engineering diagnostics. Admission still uses replay()."""
         batches, routes = await first_read.plan(self, scope)
         require(len(batches) == 1 and not scope.lead, "Expected one continuous reading")
         maxima = {}
         for stage, system, payload in fixed_requests(self, scope, batches, routes):
             size = len(serialize(self.rate, system, payload)) + 1024
             maxima[stage] = max(maxima.get(stage, 0), size)
-        same(
-            trace["budget"],
-            {
-                "fixed_input_upper": maxima,
-                "input_limit": self.rate.input_limit,
-                "output_reserve": self.rate.output_tokens,
-            },
-            "preflight",
-        )
+        budget = {
+            "fixed_input_upper": maxima,
+            "input_limit": self.rate.input_limit,
+            "output_reserve": self.rate.output_tokens,
+        }
+        if forecast := getattr(self, "fixed_resource_budget", None):
+            budget = forecast(scope, batches, routes)
+        same(trace["budget"], budget, "preflight")
         readings = [await first_read.read_route(self, scope, batches, route) for route in routes]
-        lanes = []
-        for reading in readings:
-            await first_read.revisit_turns(self, scope, reading)
-            lane = await assessment.evaluate(self, scope, reading)
-            await assessment.score(self, lane, await publication.shortlist(self, lane))
-            lanes.append(lane)
+        if self.first_review:
+            from app.editorial.first_review import first_review_lanes
+
+            lanes = await first_review_lanes(self, scope, readings)
+        else:
+            lanes = []
+            for reading in readings:
+                await first_read.revisit_turns(self, scope, reading)
+                lane = await assessment.evaluate(self, scope, reading)
+                await assessment.score(self, lane, await publication.shortlist(self, lane))
+                lanes.append(lane)
         result = await publication.publish(self, lanes, routes)
         self.event("published", report_revision=1)
         require(
@@ -251,7 +276,6 @@ class Replay:
         self.check_history(trace["dependencies"], result["assessments"])
         public_front(result)
         check_report(result)
-        require(not result["gaps"] and result["front"], "Replay produced no complete first screen")
         return {
             **result,
             "source_run_id": self.run_id,

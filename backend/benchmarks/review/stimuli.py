@@ -80,6 +80,8 @@ def candidate(task, commercial, misread):
 
 
 def stimulus(schema, inputs, system, inject):
+    if schema == "OmissionProposal":
+        return {"route": None, "hypothesis": None, "candidate": None}
     if schema in ("Read", "Impression"):
         note = {
             "note": "留了开门的余地",

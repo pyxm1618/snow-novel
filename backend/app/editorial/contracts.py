@@ -255,6 +255,7 @@ class Finding(Contract):
     evidence: list[Evidence]
     counter: list[Evidence]
     checked_support: Evidence | None = Field(default=None, exclude_if=lambda v: v is None)
+    direction_proof: dict | None = Field(default=None, exclude_if=lambda v: v is None)
     status: Literal["verified", "pending", "withdrawn", "failed"]
     reason: str
 

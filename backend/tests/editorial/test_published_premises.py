@@ -1,5 +1,8 @@
 """A permissive offline reviewer must not publish conflicting literal statements."""
 
+from types import SimpleNamespace
+from uuid import UUID
+
 import pytest
 from test_adjudication import route_for
 from test_boundaries import add_chapter
@@ -7,10 +10,13 @@ from test_dated_counterevidence import commercial_check, install
 from test_revisions import edit, trigger
 from test_worker import begin
 
+from app.db import bind_scope, sessions
 from app.editorial.assessment import Fact
 from app.editorial.author_prose import FINDING_TEXT
 from app.editorial.events import action_pattern, assertion_issue, events
 from app.editorial.intent import compact
+from app.editorial.policy import digest
+from app.editorial.store import latest
 from benchmarks.review.trace import check_original
 
 TIME = "第七天清晨"
@@ -226,7 +232,25 @@ async def test_late_error_does_not_replace_valid_card(manuscript, provider, fiel
         assert grade["score"] == 7
         disposition = next(d for d in trace["decisions"] if d["id"] == item["id"])
         assert "排序理由" in disposition["reason"] and NO not in disposition["reason"]
-        assert NO in str(trace["seals"])
+        # The erroneous rationale remains in the original private receipt,
+        # not an author-visible assertion. The public seal still proves which
+        # exact submitted reason was independently rejected.
+        assert NO not in str(trace["seals"])
+        seal = next(
+            s for s in trace["seals"] if s["stage"] == "priority"
+            and any(p["id"] == item["id"] and p["reason_hash"] == digest(NO)
+                    for p in s["placement"]["placements"])
+        )
+        call = next(c for c in trace["calls"] if c["id"] == seal["receipt"])
+        client, path, _ = m
+        owner = UUID((await client.get("auth/me")).json()["id"])
+        book = UUID(path.split("/")[-1])
+        async with sessions().begin() as db:
+            await bind_scope(db, owner, book)
+            ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
+            original = await latest(ctx, UUID(report["run_id"]), "answer", call["key"])
+            assert any(p["id"] == item["id"] and p["reason"] == NO for p in original.payload["placements"])
+        assert seal["raw_answer_hash"] == call["answer_hash"]
 
 
 @pytest.mark.parametrize("stage", ["Ruling", "Regrade", "replacement"])

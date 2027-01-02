@@ -5,9 +5,11 @@ from copy import deepcopy
 
 import pytest
 import test_review_benchmark as benchmark
+from conftest import candidate_stimulus as stimulus
 
 from benchmarks.review import blind
-from benchmarks.review.stimuli import ANCHOR, BAR, HIDDEN, prepare, stimulus
+from benchmarks.review.m2_read_replay import verify_product
+from benchmarks.review.stimuli import ANCHOR, BAR, HIDDEN, prepare
 
 wire = benchmark.wire
 SUPPORT = "初三午后，杜衡没有签收邮包。"
@@ -147,3 +149,10 @@ def reject_mismatches(plan, ticket, capture):
                 report["findings"][0]["checked_support"] = link["checked_support"]
         with pytest.raises(RuntimeError, match="Inconsistent"):
             blind.independent(plan, changed, "current", ticket, set())
+
+
+@pytest.fixture(autouse=True)
+def exact_candidate_product_replay(monkeypatch):
+    # Current product captures use the independently adjudicated read protocol.
+    # Frozen M1 replay files and their separate baseline tests are unchanged.
+    monkeypatch.setattr(blind, "verify_product", verify_product)

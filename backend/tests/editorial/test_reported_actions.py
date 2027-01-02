@@ -1,5 +1,8 @@
 """A reported claim and independently recorded action have different evidentiary roles."""
 
+import json
+from hashlib import sha256
+
 import pytest
 from test_correction_sources import premise
 from test_revisions import edit
@@ -51,8 +54,28 @@ async def test_check_distinguishes_report_from_recording(
     report = await begin(current, mode="focused", criteria=["叙述距离"])
     (check,) = [payload for name, payload, _ in provider.calls if name == "Checks"]
     assert [row["text"] for row in check["core"]] == lines
-    assert check["candidates"][0]["premises"] == [fact]
+    (candidate,) = check["candidates"]
+    # The independent Checks wire names the original Draft occurrences,
+    # while Draft/domain fact sources remain their original ordinals.
+    # Derive the frozen namespace independently of the production helper.
+    namespace = sha256(
+        json.dumps(candidate["id"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    evidence_ids = [f"E:{namespace}:{n}" for n in range(len(lines))]
+    assert candidate["evidence_ids"] == evidence_ids
+    assert candidate["source_prefix"] == f"S:{namespace}:"
+    assert candidate["evidence"] == [
+        {"ref": f"p{n}", "quote": line, "start": None} for n, line in enumerate(lines, 1)
+    ]
+    assert type(fact["source"]) is int and fact["source"] == source
+    assert candidate["premises"] == [fact | {"source": evidence_ids[source]}]
+    (received,) = candidate["premises"]
+    locator = candidate["evidence"][evidence_ids.index(received["source"])]
+    (row,) = [row for row in check["core"] if row["ref"] == locator["ref"]]
+    assert row["ref"] == f"p{source + 1}"
+    assert row["text"] == locator["quote"] == lines[source]
     (item,) = report["findings"]
+    assert item["id"] == candidate["id"]
     assert [e["quote"] for e in item["evidence"]] == lines
     if not expected:
         assert "引文" in item["reason"] or "缺少" in item["reason"]

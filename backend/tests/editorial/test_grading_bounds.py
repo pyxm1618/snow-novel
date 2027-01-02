@@ -10,6 +10,8 @@ from test_adjudication import route_for
 from test_revisions import edit, trigger
 from test_worker import begin
 
+from app.editorial.policy import digest
+
 
 @pytest.mark.parametrize("decision", ["modify", "uphold", "no_support"])
 async def test_new_goal_inserts_a_grade_without_renumbering_prior_criteria(
@@ -61,7 +63,12 @@ async def test_new_goal_inserts_a_grade_without_renumbering_prior_criteria(
             and not expected["finding_ids"]
             and expected["score"] is None
         )
-        assert "卧室原文" in str(amended["gaps"])
+        assert "新目标缺少已核实的本路同一标准依据" in str(amended["gaps"])
+        assert "卧室原文" not in str(amended)
+        trace = (await manuscript[0].get(route_for(manuscript, amended) + "/trace")).json()
+        assert "卧室原文" not in str(trace)
+        assert any(s["stage"] == "goal_alignment" and not s["supported"]
+                   and s["reason_hash"] == digest("没有相应的卧室原文") for s in trace["seals"])
     else:
         assert amended["status"] == "complete" and expected["score"] == change["new_score"] == 6
         assert expected["finding_ids"] == [
@@ -87,7 +94,13 @@ async def test_withdrawn_only_mandatory_lane_yields_explicit_dimension_gap(manus
     assert report["status"] == "partial" and len(report["first_screen"]) == 1
     literary, commercial = report["assessments"]
     assert literary["score"] == 7 and not commercial["finding_ids"] and commercial["score"] is None
-    assert "旧依据没有改变阅读期待" in commercial["reason"]
+    assert "独立核验撤回此项意见" in commercial["reason"]
+    trace = (await manuscript[0].get(route_for(manuscript, report) + "/trace")).json()
+    assert "旧依据没有改变阅读期待" not in str(trace)
+    assert any(s["stage"] == "checked" and s["route"] == "commercial"
+               and s["checks"][0]["verdict"] == "withdrawn"
+               and s["checks"][0]["reason_hash"] == digest("旧依据没有改变阅读期待")
+               for s in trace["seals"])
     assert any(
         commercial["dimension"] in gap and commercial["reason"] in gap for gap in report["gaps"]
     )

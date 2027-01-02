@@ -265,6 +265,8 @@ def build(capture, view):
     browser = viewport(rep, view)
     observations, _ = validate_first_evidence(capture)
     read, originals, grade, ranks, checks = [], [], [], [], defaultdict(list)
+    supplemental, revision_checks = [], defaultdict(list)
+    revisions = {s["origin"]: s for s in tr["seals"] if s.get("stage") == "first_revision_result"}
     routes = {r: {"read": [], "draft": [], "submitted": [], "proposed_grades": []} for r in LANES}
     seals = defaultdict(list)
     for seal in tr["seals"]:
@@ -334,14 +336,39 @@ def build(capture, view):
                         },
                     }
                 )
-        elif stage in {"check", "cut_check", "correction_check"}:
-            seal = one(receipt, "cut_checked" if stage == "cut_check" else "checked")
+        elif stage == "omission":
+            accepted = [s for s in tr["seals"] if s.get("stage") == "first_omission"
+                        and s.get("proposal_receipt") == receipt and s.get("status") == "retained"]
+            if accepted:
+                c = answer["candidate"]
+                ident = f"{answer['route']}.{receipt}.1"
+                if len(accepted) != 1 or accepted[0]["candidate_id"] != ident:
+                    raise ValueError("unbound supplemental candidate")
+                supplemental.append({
+                    "id": ident, "route": answer["route"], "receipt": receipt,
+                    **pick(c, CLAIM), "origin_category": "first_omission",
+                    "premises": [pick(x, PREMISE) for x in c.get("premises", [])],
+                    **{k: [source_observation(q, tr["target"], chapter) for q in c.get(k, [])]
+                       for k in ("evidence", "counter")},
+                })
+        elif stage in {"check", "cut_check", "correction_check", "first_revision_check",
+                       "omission_check", "omission_cut_check"}:
+            # Only an independently admitted supplement enters final
+            # candidate counts; the raw earlier rejected attempt is retained
+            # in the separate omission receipt/terminal ledger.
+            if stage in {"omission_check", "omission_cut_check"} and not any(
+                c["id"] in {o["id"] for o in supplemental} for c in answer["checks"]
+            ):
+                continue
+            seal = one(receipt, {"cut_check": "cut_checked", "first_revision_check": "first_revision_checked",
+                                 "omission_check": "omission_checked", "omission_cut_check": "omission_cut_checked"}.get(stage, "checked"))
             sealed = indexed(seal["checks"])
             for c in answer["checks"]:
                 same(
                     pick(c, CHECK), pick(sealed[c["id"]], c.keys() & set(CHECK)), "checking verdict"
                 )
-                checks[c["id"]].append({"receipt": receipt, **pick(c, CHECK)})
+                ledger = revision_checks if stage == "first_revision_check" else checks
+                ledger[c["id"]].append({"receipt": receipt, **pick(c, CHECK)})
         elif stage == "score":
             rows = [pick(a, GRADES) for a in answer["assessments"]]
             grade.extend({"receipt": receipt, "route": route, **g} for g in rows)
@@ -378,7 +405,7 @@ def build(capture, view):
             )
     findings, front = indexed(rep["findings"]), indexed(rep["front"])
     decisions = indexed(tr["decisions"])
-    present = [c["id"] for c in originals]
+    present = [c["id"] for c in [*originals, *supplemental]]
     if (
         len(set(present)) != len(present)
         or set(present) != set(decisions)
@@ -391,7 +418,7 @@ def build(capture, view):
     if set(findings) - {d.get("target_id") or ident for ident, d in decisions.items()}:
         raise ValueError("publication contains unbound findings")
     rows = []
-    for c in originals:
+    for c in [*originals, *supplemental]:
         identity = c["id"]
         d = decisions[identity]
         if d["original_receipt"] != c["receipt"]:
@@ -448,6 +475,8 @@ def build(capture, view):
             {
                 "candidate": c,
                 "checks": checks[identity],
+                **({"first_revision": revisions[identity], "revision_checks": revision_checks[identity]}
+                   if identity in revisions else {}),
                 "raw_grades_linked": [g for g in grade if identity in g["finding_ids"]],
                 "published_grades_linked": [
                     pick(g, GRADES) for g in rep["assessments"] if target in g["finding_ids"]
@@ -482,6 +511,15 @@ def build(capture, view):
         "routes": routes,
         "read_effect_links": link_effects(read, originals),
         "candidates": rows,
+        **({"first_review_sources": {
+            "original_count": len(originals), "supplemental_count": len(supplemental),
+            "revisions": list(revisions.values()),
+            "omission": [s for s in tr["seals"] if s.get("stage") == "first_omission"],
+            "original_dispositions": [s for s in tr["seals"] if s.get("stage") == "first_review_originals"],
+            "extra_receipts": [pick(call, ("id", "route", "stage", "status", "usage", "started_at", "finished_at"))
+                               for call, _, _ in observations
+                               if call["stage"].startswith(("first_revision", "omission"))],
+        }} if revisions or any(s.get("stage") == "first_omission" for s in tr["seals"]) else {}),
         "product_observation": control_observation(capture, rows),
         "rank_receipts": ranks,
         "report_assessments": [pick(a, GRADES) for a in rep["assessments"]],

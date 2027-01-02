@@ -376,7 +376,11 @@ export function Report(props: Props) {
   const [trace, setTrace] = useState<z.infer<typeof traceSchema>>();
   const task = useTask();
   const main = r.first_screen.map((id) => r.findings.find((f) => f.id === id));
-  const extra = r.findings.filter((f) => !r.first_screen.includes(f.id));
+  const publishable = main.filter(
+    (f): f is Finding => f?.status === "verified" && f.evidence.length > 0,
+  );
+  const publishedIds = new Set(publishable.map((f) => f.id));
+  const extra = r.findings.filter((f) => !publishedIds.has(f.id));
   const messages = reviewMessages(r);
   const v = r.verdict,
     sim = r.simulation;
@@ -392,15 +396,35 @@ export function Report(props: Props) {
       ) ||
         missing.length > 0 ||
         r.gaps.length > 0));
-  const canPublish = main.every(
-    (f) => f?.status === "verified" && f.evidence.length > 0,
-  );
+  const hasWithheldMain = publishable.length !== main.length;
   const withheld = new Set(
     r.findings
       .filter((f) => f.status !== "verified" || !f.evidence.length)
       .map((f) => f.id),
   );
 
+  function assessmentValue(a: Review["assessments"][number]) {
+    return a.score === null
+      ? "不评分"
+      : !a.finding_ids.length ||
+          a.finding_ids.some(
+            (id) =>
+              withheld.has(id) ||
+              !r.findings.some((f) => f.id === id && f.route === a.route),
+          )
+        ? "依据待核，暂停评分"
+        : a.score + "/10";
+  }
+  const stopped = r.assessments.filter(
+    (a) => a.score === null || assessmentValue(a) !== a.score + "/10",
+  );
+  const repeatedDimensions = new Set(
+    stopped
+      .filter(
+        (a, i) => stopped.findIndex((b) => b.dimension === a.dimension) !== i,
+      )
+      .map((a) => a.dimension),
+  );
   return (
     <div className="report">
       {missing.map((c) => (
@@ -412,7 +436,28 @@ export function Report(props: Props) {
       {r.status === "partial" && (
         <Notice>本次仅完成部分审读，以下结果限于已核查的内容。</Notice>
       )}
-      <ReviewGaps messages={messages} />
+      <ReviewGaps
+        messages={messages}
+        compact={
+          !incomplete && publishable.length > 0 && r.gaps.length > 1
+            ? {
+                count: r.gaps.length,
+                scoreWarnings: stopped.map((a) => ({
+                  id: a.id,
+                  label: repeatedDimensions.has(a.dimension)
+                    ? (routes[a.route] ?? a.route) + " · " + a.dimension
+                    : a.dimension,
+                  status:
+                    a.score === null ? "暂无有效评分" : "依据待核，暂停评分",
+                  reason:
+                    a.score === null
+                      ? (messages.reasons.get(a.id) ?? a.reason)
+                      : undefined,
+                })),
+              }
+            : undefined
+        }
+      />
       {incomplete && (
         <Notice>独立复核未完成，不能据此改判。请查看审读范围与遗漏。</Notice>
       )}
@@ -442,12 +487,15 @@ export function Report(props: Props) {
           </details>
         </article>
       )}
-      {incomplete ? null : !canPublish ? (
-        <Notice>主判断有未核内容，暂不展示结论。</Notice>
-      ) : (
-        main.map((item) => (
-          <Critique key={item!.id} item={item!} props={props} top />
-        ))
+      {!incomplete && (
+        <>
+          {hasWithheldMain && (
+            <Notice>部分主判断尚无充分依据，仅展示其他已核结论。</Notice>
+          )}
+          {publishable.map((item) => (
+            <Critique key={item.id} item={item} props={props} top />
+          ))}
+        </>
       )}
       {!incomplete && extra.length > 0 && (
         <details>
@@ -459,7 +507,16 @@ export function Report(props: Props) {
       )}
       {!incomplete && r.assessments.length > 0 && (
         <details>
-          <summary>分项评分与依据</summary>
+          <summary>
+            分项评分与依据
+            <span className="scoreOverview">
+              {r.assessments.map((a) => (
+                <span key={a.id}>
+                  {a.dimension} · {assessmentValue(a)}
+                </span>
+              ))}
+            </span>
+          </summary>
           {r.assessments.map((a) => (
             <article key={a.id}>
               <h3>
@@ -469,20 +526,7 @@ export function Report(props: Props) {
                 <p key={id}>{r.findings.find((f) => f.id === id)?.judgment}</p>
               ))}
               <p>{messages.reasons.get(a.id) ?? a.reason}</p>
-              <b>
-                {a.score === null
-                  ? "不评分"
-                  : !a.finding_ids.length ||
-                      a.finding_ids.some(
-                        (id) =>
-                          withheld.has(id) ||
-                          !r.findings.some(
-                            (f) => f.id === id && f.route === a.route,
-                          ),
-                      )
-                    ? "依据待核，暂停显示评分"
-                    : a.score + "/10"}
-              </b>
+              <b>{assessmentValue(a)}</b>
               <Discuss {...props} id={a.id} />
             </article>
           ))}

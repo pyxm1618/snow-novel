@@ -218,8 +218,9 @@ async def test_long_approved_prefix_has_a_real_cursor_and_resumes_without_duplic
     target = await add_chapter(source, "河口亮起了灯。")
     import os
     from pathlib import Path
+    from types import SimpleNamespace
 
-    from app.editorial.first_read import BLIND, ROLES, Read
+    from app.editorial.first_read import ReadIntake, read_instruction
     from app.editorial.gateway import serialize
     from app.editorial.policy import Policy
     from app.editorial.reading import Span, windows
@@ -240,7 +241,9 @@ async def test_long_approved_prefix_has_a_real_cursor_and_resumes_without_duplic
     first = windows([row], rate.input_limit * 3 // 5)[0]
     body = serialize(
         rate,
-        instruction(ROLES["focused"] + BLIND, Read),
+        instruction(
+            read_instruction(SimpleNamespace(request=SimpleNamespace(scope="chapter")), "focused"), ReadIntake
+        ),
         {"core": [s.visible() for s in first], "carry": [], "notes": []},
     )
     first_budget = len(body) + 1024 + rate.output_tokens

@@ -11,14 +11,19 @@ from uuid import UUID
 import httpx
 import psycopg
 import pytest
+from conftest import candidate_stimulus as stimulus
 
 from app.editorial import gateway
+from app.editorial.contracts import ReviewRequest
 from app.editorial.policy import digest
+from app.editorial.reading import assemble
 from benchmarks.exercise import Session, bodies, check_quotes, op
 from benchmarks.manuscript import Chapter
 from benchmarks.review import blind
 from benchmarks.review.facts import assignments, observe, summarize
-from benchmarks.review.stimuli import BAR, GOALS, HEADINGS, HIDDEN, SOUND, direct, prepare, stimulus
+from benchmarks.review.m2_read_controls import synthetic_read_checks
+from benchmarks.review.m2_read_replay import ReadReplay, verify_product
+from benchmarks.review.stimuli import BAR, GOALS, HEADINGS, HIDDEN, SOUND, direct, prepare
 from benchmarks.review.trace import audit_front, blind_reads, exchanges, fault_disposition
 
 
@@ -485,7 +490,11 @@ async def test_anonymous_alternate_readings(manuscript, provider, wire, tmp_path
 
     def answer(schema, inputs, system):
         if schema == "AtCut":
-            return {"known": "有人候在门边", "uncertain": "尚不知来意", "sources": []}
+            rows = inputs.get("core") or [inputs["added"]]
+            row = rows[0]
+            quote = row["text"][:280]
+            return {"known": quote, "uncertain": "尚不知来意",
+                    "sources": [{"ref": row["ref"], "start": row["start"], "quote": quote}]}
         reply = stimulus(schema, inputs, system, False)
         if schema == "Read" and primary == 3:
             reply["turns"] = [COUNTER]
@@ -561,15 +570,33 @@ async def test_anonymous_alternate_readings(manuscript, provider, wire, tmp_path
 def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     """The paired values used by the legacy comparison may both be wrong."""
     original = blind.read(folder / "current.json")
+    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
 
     def check(mutated, expected):
         with pytest.raises(RuntimeError, match=expected):
             blind.independent(plan, mutated, "current", ticket, set())
 
-    for bad_event in (None, "published", {"stage": "published"}):
+    mutated = deepcopy(original)
+    mutated["trace"]["calls"][0]["raw_wire_sha256"] = "0" * 64
+    # The exact first-report identity preflight now rejects a false raw
+    # response-byte digest before the full product replay can consume it.
+    check(mutated, "First-report receipt identity, original bytes or timing mismatch")
+
+    mutated = deepcopy(original)
+    raw = mutated["wire"][0]["reply"]["choices"][0]["message"]
+    raw["content"] = "  \n" + raw["content"] + "\n  "
+    mutated["trace"]["calls"][0]["answer_hash"] = digest(raw["content"])
+    mutated["trace"]["calls"][0]["raw_wire_sha256"] = digest(raw["content"].encode())
+    check(mutated, "Inconsistent seal")
+
+    for bad_event, expected in (
+        (None, "Missing or malformed publication evidence"),
+        ("published", "Missing or malformed publication evidence"),
+        ({"stage": "published"}, "Inconsistent first publication"),
+    ):
         mutated = deepcopy(original)
         mutated["trace"]["events"][-1] = bad_event
-        check(mutated, "stage event|timestamp")
+        check(mutated, expected)
 
     for kind in ("decisions", "seals", "events", "dependencies"):
         for duplicate in (False, True):
@@ -581,8 +608,32 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
                 items.clear()
             check(mutated, "Missing|Surplus|Inconsistent")
 
+    for field, value in (("review_receipt", "wrong"), ("terms", ["非原文"]), ("queries", [])):
+        mutated = deepcopy(original)
+        dep = next(d for d in mutated["trace"]["dependencies"] if d["stage"] == "lookup")
+        dep[field] = value
+        check(mutated, "Inconsistent dependencies")
+    for field, value in (("source_hash", "wrong"), ("purpose", "comparison"), ("origin", "read")):
+        mutated = deepcopy(original)
+        dep = next(d for d in mutated["trace"]["dependencies"] if d["stage"] == "lookup" and d["queries"])
+        dep["queries"][0][field] = value
+        check(mutated, "Inconsistent dependencies")
+    mutated = deepcopy(original)
+    hit = next(
+        match for d in mutated["trace"]["dependencies"] if d["stage"] == "lookup"
+        for q in d["queries"] for match in q["matches"]
+    )
+    hit["quote"] = "无此原文"
+    check(mutated, "Inconsistent dependencies")
+
     for stage, key, value in (
         ("read", "status", "failed"),
+        ("read", "raw_digest", "wrong"),
+        ("read_reviewed", "projection_hash", "wrong"),
+        ("read_reviewed", "review_answer_hash", "wrong"),
+        ("read_reviewed", "review_check_count", 0),
+        ("read_reviewed", "read_receipt", "wrong"),
+        ("read_reviewed", "units", []),
         ("read_sealed", "count", 0),
         ("selected_cut", "offset", 0),
         ("numbered", "ordinals", []),
@@ -598,6 +649,12 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
         seal[key] = value
         check(mutated, "Inconsistent seal")
 
+    for key, value in (("disposition", "held"), ("role", "unresolved"), ("used_original", False), ("evidence", [])):
+        mutated = deepcopy(original)
+        gate = next(s for s in mutated["trace"]["seals"] if s["stage"] == "read_reviewed")
+        gate["units"][0][key] = value
+        check(mutated, "Inconsistent seal")
+
     mutated = deepcopy(original)
     mutated["trace"]["seals"] = [s for s in mutated["trace"]["seals"] if s["stage"] == "read"]
     check(mutated, "seal")
@@ -607,13 +664,13 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     mutated = deepcopy(original)
     for section in ("report", "trace"):
         mutated[section]["revision"] += 1
-    check(mutated, "edition")
+    check(mutated, "Inconsistent report/request identity: revision")
     mutated = deepcopy(original)
     mutated["report"]["gaps"] = ["尚有一处未核"]
-    check(mutated, "complete")
+    check(mutated, "Inconsistent first publication: gaps")
     mutated = deepcopy(original)
     mutated["report"]["assessments"] = []
-    check(mutated, "public output")
+    check(mutated, "Inconsistent first publication: assessments")
     mutated = deepcopy(original)
     for report in [mutated["report"], mutated["trace"]["reports"][0]]:
         report["first_screen"].pop()
@@ -630,7 +687,7 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     check(mutated, "published report")
 
     # Keep the call hashes consistent with the changed wire and all charges intact.
-    for stage in ("read", "draft", "check", "score", "priority"):
+    for stage in ("read", "discover", "draft", "check", "score", "priority"):
         mutated = deepcopy(original)
         i, call = next(
             (i, c) for i, c in enumerate(mutated["trace"]["calls"]) if c["stage"] == stage
@@ -639,6 +696,8 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
         answer = json.loads(message["content"])
         if stage == "read":
             answer["note"] = "另一份初读"
+        elif stage == "discover":
+            answer["read_checks"].append(None)
         elif stage == "draft":
             answer["candidates"].clear()
         elif stage == "check":
@@ -649,6 +708,7 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
             answer["first"].pop()
         message["content"] = json.dumps(answer, ensure_ascii=False)
         call["answer_hash"] = digest(message["content"])
+        call["raw_wire_sha256"] = digest(message["content"].encode())
         check(mutated, "Inconsistent seal")
 
     mutated = deepcopy(original)
@@ -660,8 +720,15 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     mutated["trace"]["calls"][-1]["input_hash"] = digest(item["request"].encode())
     check(mutated, "Wire input")
     mutated = deepcopy(original)
-    mutated["trace"]["calls"].pop()
+    missing = mutated["trace"]["calls"].pop()
     mutated["wire"].pop()
+    check(mutated, "Run identity or receipt count mismatch")
+    # Even with the capture counts made internally consistent, the omitted
+    # mandatory original request must still fail the actual ordered replay.
+    usage = mutated["report"]["usage"]
+    usage["calls"] -= 1
+    for key in ("input_tokens", "output_tokens"):
+        usage[key] -= missing[key]
     check(mutated, "Missing product call")
 
     used = set()
@@ -669,6 +736,7 @@ def assert_corrupt_product_receipts_rejected(folder, plan, ticket):
     check_replay = dict(original, build=plan.candidate)
     with pytest.raises(RuntimeError, match="Reused run"):
         blind.independent(plan, check_replay, "candidate", ticket, used)
+    assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
 
 
 def assert_linked_scores_reconciled(folder, plan, ticket):
@@ -686,3 +754,65 @@ def assert_linked_scores_reconciled(folder, plan, ticket):
     assert ledger[old]["status"] == "awaiting_review"
     assert ledger[recent]["reason"] == "Inconsistent previous score"
     assert [row["label"] for row in packets] == [ticket["labels"][old]]
+
+
+@pytest.fixture(autouse=True)
+def exact_candidate_product_replay(monkeypatch):
+    # Current product captures use the independently adjudicated read protocol.
+    # Frozen M1 replay files and their separate baseline tests are unchanged.
+    monkeypatch.setattr(blind, "verify_product", verify_product)
+
+
+async def test_partial_read_receipt_replay_reaches_complete_only_admission_guard(
+    manuscript, provider, wire, tmp_path
+):
+    """Replay raw malformed elements without widening anonymous admission."""
+    _, _, (book, texts, _) = manuscript
+    chapter = texts[0]
+    _, plan, _ = prepare(tmp_path)
+
+    def answer(schema, inputs, system):
+        reply = stimulus(schema, inputs, system, False)
+        if schema == "ProbeList" and "read_units" in inputs:
+            reply["read_checks"] = synthetic_read_checks(inputs)
+            if not inputs["task"]["standards"]:
+                reply["read_checks"].append([None, {"id": "note"}])
+        return reply
+
+    provider.answer = answer
+    report, trace, sent = await review(
+        book, wire, tmp_path, "partial-raw-intake", mode="full",
+        scope="chapter", goal=plan.goal, context="prefix",
+        chapter_id=chapter["id"], version=chapter["version"],
+        end={"paragraph_id": chapter["paragraphs"][1]["id"], "offset": len(SOUND)},
+    )
+    assert report["status"] == "partial" and len(report["first_screen"]) == 2
+    capture = {"report": report, "trace": trace, "wire": sent}
+    req = ReviewRequest.model_validate(report["request"])
+    edition = {**chapter, "volume_id": None}
+    catalog = {"chapters": [edition], "profile": {}, "profile_version": trace["profile_version"]}
+    scope = assemble(req, catalog, [edition], {})
+    # The public anonymous gate still requires complete reports. Exercise the
+    # exact private-collection replay beneath it using this genuine partial run.
+    replay = ReadReplay(plan, capture, req, catalog)
+    with pytest.raises(RuntimeError, match="Replay produced no complete first screen"):
+        await replay.replay(trace, scope)
+    assert not replay.projections
+
+    mutated = deepcopy(capture)
+    i, call = next(
+        (i, c) for i, c in enumerate(mutated["trace"]["calls"]) if c["key"] == "free.discover.0"
+    )
+    message = mutated["wire"][i]["reply"]["choices"][0]["message"]
+    raw = json.loads(message["content"])
+    assert raw["read_checks"][-1] == [None, {"id": "note"}]
+    # Different malformed JSON has the same local disposition/count. Its
+    # actual raw-answer hash is nevertheless bound to the gate's original seal.
+    raw["read_checks"][-1] = False
+    message["content"] = json.dumps(raw, ensure_ascii=False)
+    call["answer_hash"] = digest(message["content"])
+    call["raw_wire_sha256"] = digest(message["content"].encode())
+    exchanges(report, mutated["trace"], mutated["wire"])
+    changed = ReadReplay(plan, mutated, req, catalog)
+    with pytest.raises(RuntimeError, match="Inconsistent seal"):
+        await changed.replay(mutated["trace"], scope)

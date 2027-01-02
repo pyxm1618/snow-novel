@@ -191,10 +191,11 @@ async def test_model_cannot_publish_a_new_sentence_through_other_fields(
     assert REWRITE not in str(trace)
 
 
-async def test_quoted_words_conditional_loss_and_critical_readings_remain_eligible(
-    manuscript, provider
-):
+async def quoted_words_review(manuscript, provider, proof):
+    """The controlled editor must independently bind the actual cited words."""
     excerpt = "页边写着“应当删去”和“无法评分”，背面写着改成：「车票已失效。」"
+    reason = "原文“无法评分”四字让读者掌握的证据不足以辨认笔迹，正好制造悬念。"
+    quoted = "无法评分"
 
     def change(name, reply):
         if name == "Draft" and reply["candidates"]:
@@ -205,14 +206,78 @@ async def test_quoted_words_conditional_loss_and_critical_readings_remain_eligib
                 direction="不建议删除批注，先核实谁写下了这句话。",
             )
         if name == "Grading":
-            reply["assessments"][0].update(
-                reason="原文“无法评分”四字让读者掌握的证据不足以辨认笔迹，正好制造悬念。"
-            )
+            reply["assessments"][0].update(reason=reason)
 
     m = await ticket(manuscript, provider, change, excerpt)
+    original = provider.answer
+    reviewed = []
+
+    def answer(name, payload, system):
+        result = original(name, payload, system)
+        if name != "Selection":
+            return result
+        entries = {item["id"]: item for item in payload["entries"]}
+        for review in result["score_reviews"]:
+            if review["grade_id"] != "focused.score.0":
+                continue
+            audit = review["audit"]
+            assert audit["text"] == reason and audit["score"] == 7
+            assert not audit.get("quotations")
+            sources = [
+                source
+                for source in entries[review["opinion_id"]]["reason_sources"]
+                if source["quote"] == excerpt
+            ]
+            assert len(sources) == 1
+            source = sources[0]
+            assert source["quote"].count(quoted) == reason.count(quoted) == 1
+            reviewed.append(review["grade_id"])
+            if proof == "omitted":
+                continue
+            assert proof in {"correct", "shifted_source", "shifted_reason"}
+            audit["quotations"] = [
+                {
+                    "start": reason.index("“" + quoted + "”") + (proof == "shifted_reason"),
+                    "text": quoted,
+                    "sources": [
+                        {
+                            "source_id": source["source_id"],
+                            "start": source["quote"].index(quoted) + (proof == "shifted_source"),
+                            "quote": quoted,
+                        }
+                    ],
+                }
+            ]
+        return result
+
+    provider.answer = answer
     report = await begin(m, mode="focused", criteria=["叙述距离"])
+    assert reviewed, "The actual score review must be reached"
+    return m, report, excerpt, reason
+
+
+async def test_quoted_words_conditional_loss_and_critical_readings_remain_eligible(
+    manuscript, provider
+):
+    _, report, excerpt, _ = await quoted_words_review(manuscript, provider, "correct")
     assert report["status"] == "complete" and report["front"][0]["quote"] == excerpt, report
     assert report["assessments"][0]["score"] == 7
+
+
+@pytest.mark.parametrize("proof", ["omitted", "shifted_source", "shifted_reason"])
+async def test_quoted_words_without_exact_independent_binding_hold_only_the_score(
+    manuscript, provider, proof
+):
+    from app.editorial.publication import GRADE_INSUFFICIENT
+
+    m, report, excerpt, reason = await quoted_words_review(manuscript, provider, proof)
+    assert report["status"] == "partial" and report["front"][0]["quote"] == excerpt, report
+    assert report["findings"][0]["status"] == "verified"
+    assert report["assessments"][0]["score"] is None
+    assert report["assessments"][0]["reason"] == GRADE_INSUFFICIENT
+    assert reason not in str(report)
+    trace = (await m[0].get(route_for(m, report) + "/trace")).raise_for_status().json()
+    assert reason not in str(trace)
 
 
 async def test_a_supported_revisit_can_recommend_a_cut_without_writing_prose(manuscript, provider):

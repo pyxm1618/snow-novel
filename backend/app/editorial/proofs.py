@@ -4,9 +4,11 @@ from typing import Literal
 
 from pydantic import Field, StrictBool
 
+from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract
 from .first_read import Short
-from .policy import ModelFailure
+from .gap_dependencies import cut_gap_dependencies, gap_dependencies_still_separate
+from .policy import ModelFailure, digest
 from .reading import Locator, ScopeError, citation, reconcile, tail, windows
 
 
@@ -27,6 +29,16 @@ class Opportunity(Contract):
 def pending(opinion, reason):
     opinion.finding.status = "pending"
     opinion.finding.reason = reason
+    opinion.first_gap_ready = False
+    opinion.first_gap_reason = ""
+    opinion.first_gap_direction = None
+    opinion.first_gap_dependencies = []
+
+
+def first_proof_ready(opinion):
+    return opinion.extent == "first" and (
+        opinion.finding.status == "verified" or opinion.first_gap_ready
+    )
 
 
 def clipped(rows, index, offset):
@@ -41,6 +53,7 @@ def clipped(rows, index, offset):
 
 def cut_inputs(opinion, candidate, core, sources, observations, background):
     """Use an authenticated boundary, never the end of an arbitrary model batch."""
+    opinion.first_gap_dependencies = []
     if not candidate.cut_id:
         pending(opinion, "首次或当时判断未绑定本路封存截止，无法确认")
         return
@@ -89,8 +102,10 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
         return
     opinion.finding.evidence = evidence
     opinion.finding.counter = counter
-    if opinion.finding.status != "verified":
+    if opinion.finding.status != "verified" and not opinion.first_gap_units:
         return
+    # A gap-only held candidate may seek proof, not enter publication.
+    opinion.first_gap_dependencies = cut_gap_dependencies(opinion, allowed, background) if opinion.first_gap_units else []
     # No S2 summary, alias table, subsequent observation or private plan may
     # return to the check of what the prefix alone established.
     limits = {s.ref: s.end for s in visible_core}
@@ -102,10 +117,13 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
         for edge in observations.get("boundaries", [])
         if edge["ref"] in limits and edge["offset"] < limits[edge["ref"]]
     ]
+    checked_observations = {"sealed_cut": turn, "boundaries": boundaries}
+    if opinion.first_gap_dependencies:
+        checked_observations["gap_dependencies"] = opinion.first_gap_dependencies
     return {
         "core": [s.visible() for s in visible_core],
         "sources": [s.visible() for s in visible_sources],
-        "observations": {"sealed_cut": turn, "boundaries": boundaries},
+        "observations": checked_observations,
         "task": {
             "scope": background["scope"],
             "perspective": opinion.perspective,
@@ -115,9 +133,12 @@ def cut_inputs(opinion, candidate, core, sources, observations, background):
     }, allowed
 
 
-async def check_prefix(session, scope, opinion):
+async def check_prefix(session, scope, opinion, *, phase=None):
     """After the neutral read is sealed, search all earlier text for counterexamples."""
     cut = opinion.cut
+    if opinion.first_gap_ready and (scope.missing_prefix or scope.missing_target):
+        pending(opinion, "本次未核对完整前缀，不能确定首次")
+        return
     if session.request.context == "target" and session.request.scope != "book":
         first = scope.context[0]
         if (
@@ -137,7 +158,7 @@ async def check_prefix(session, scope, opinion):
     for i, batch in enumerate(batches):
         check, call = await session.invoke(
             opinion.finding.route,
-            "earlier",
+            "omission_earlier" if phase == "omission" else "earlier",
             f"{opinion.finding.id}.{i}",
             "核实这项已封存的当时判断。仅依据此前实际原文，查更早的明示、别名、转述和信息取得渠道。"
             "若已知，逐字提供证据。不能排除时填 unknown。不要推测未来或参考书级资料。",
@@ -150,13 +171,20 @@ async def check_prefix(session, scope, opinion):
             Earlier,
         )
         evidence = [citation(loc, [*batch, *previous]) for loc in check.evidence]
+        if unsafe_prose(check.reason, evidence_literals(evidence)):
+            raise ModelFailure(UNSAFE)
         if check.status == "earlier" and not evidence:
             raise ModelFailure("较早获知的判断没有可核实的原文")
         checked.append(
             {
                 "receipt": call["id"],
                 "ranges": [s.anchor() for s in batch],
-                **check.model_dump(mode="json"),
+                "raw_answer_hash": call["answer_hash"],
+                "status": check.status,
+                "checked_aliases": check.checked_aliases,
+                "checked_reports": check.checked_reports,
+                "evidence": [e.model_dump(mode="json") for e in evidence],
+                "reason_hash": digest(check.reason),
             }
         )
         if check.status == "earlier":
@@ -164,7 +192,28 @@ async def check_prefix(session, scope, opinion):
             pending(opinion, "前缀发现更早依据，首次判断不能成立")
         elif check.status == "unknown" or not check.checked_aliases or not check.checked_reports:
             pending(opinion, "前文别名、转述或较早机会尚未核全")
+        elif opinion.first_gap_ready and evidence and not gap_dependencies_still_separate(
+            opinion, clipped(scope.context, row.index, cut["offset"]),
+            additional_witnesses=evidence,
+        ):
+            # An actual cited prefix witness can reintroduce a dependency
+            # after the cut review. Rebind the known gap in the same edition
+            # at its original location; scanning past it does not count.
+            # No independent exclusion in this receipt means hold the
+            # candidate, without inventing an earlier counterclaim.
+            pending(opinion, "此前机会的新核证证据仍关联待核缺口")
         previous = tail(batch)
+    # Even a successful independent cut review is private/provisional
+    # until the original full prefix check (aliases, reports, earlier
+    # opportunities) has actually succeeded. Any pending() above removed
+    # readiness so a gap-only closure cannot override a hard new failure.
+    if opinion.first_gap_ready:
+        opinion.finding.status = "verified"
+        opinion.finding.reason = opinion.first_gap_reason
+        opinion.finding.direction_proof = opinion.first_gap_direction
+        opinion.first_gap_ready = False
+        opinion.first_gap_reason = ""
+        opinion.first_gap_direction = None
     await session.record(
         "dependency",
         "prefix." + opinion.finding.id,
@@ -196,7 +245,7 @@ def opportunities(reading):
     return items
 
 
-async def check_whole(session, reading, opinion, incomplete):
+async def check_whole(session, reading, opinion, incomplete, *, phase=None):
     all_rows = opportunities(reading)
     reviewed = []
     chapters = set()
@@ -207,7 +256,7 @@ async def check_whole(session, reading, opinion, incomplete):
             continue
         verdict, call = await session.invoke(
             reading.route,
-            "opportunity",
+            "omission_opportunity" if phase == "omission" else "opportunity",
             f"{opinion.finding.id}.{identity}",
             "只查给定命题在本场景是否有适用机会。逐字指出成立依据或最强反例，核对别名、角色、"
             "行动顺序、决定者和执行者。无机会用 none，也须举证。不能判定用 unknown。",
@@ -215,6 +264,8 @@ async def check_whole(session, reading, opinion, incomplete):
             Opportunity,
         )
         evidence = [citation(loc, rows) for loc in verdict.evidence]
+        if unsafe_prose(verdict.reason, evidence_literals(evidence)):
+            raise ModelFailure(UNSAFE)
         status = verdict.status
         if not evidence or (scene["opportunity"] == "none") != (status == "none"):
             status = "unknown"
@@ -228,7 +279,8 @@ async def check_whole(session, reading, opinion, incomplete):
                 "receipt": call["id"],
                 "status": status,
                 "evidence": [e.model_dump(mode="json") for e in evidence],
-                "reason": verdict.reason,
+                "raw_answer_hash": call["answer_hash"],
+                "reason_hash": digest(verdict.reason),
             }
         )
     if len(reviewed) != len(all_rows) or len({x["id"] for x in reviewed}) != len(all_rows):

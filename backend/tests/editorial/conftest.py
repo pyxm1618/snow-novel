@@ -103,6 +103,60 @@ def test_candidate():
     }
 
 
+def synthetic_field_review(item):
+    """Permissive protocol control, NOT an independent semantic finding."""
+    return {
+        "advice_consistent": True,
+        "fields": [
+            {"field": field, "text": item[field], "coverage": "complete", "claims": []}
+            for field in (
+                "judgment",
+                "effect",
+                "condition",
+                "alternative",
+                "direction",
+                "cost",
+                "priority_reason",
+            )
+        ],
+    }
+
+
+def candidate_stimulus(schema, inputs, system, inject):
+    """Keep the original M1 public response fixture untouched."""
+    from benchmarks.review.stimuli import stimulus
+
+    if schema == "PlacementAudit":
+        return {"reviews": [{"id": row["id"], "reason_hash": row["reason_hash"],
+                              "coverage": "incomplete", "verdict": "pending", "segments": []}
+                             for row in inputs["placements"]]}
+    reply = stimulus(schema, inputs, system, inject)
+    if schema == "Checks":
+        for item, check in zip(inputs["candidates"], reply["checks"], strict=True):
+            check["semantic"] = synthetic_field_review(item)
+    if schema == "Selection":
+        # Candidate fixture uses previously independently checked content.
+        entries = {item["id"]: item for item in inputs["entries"]}
+        for row in reply["placements"]:
+            row["reason"] = entries[row["id"]]["priority_reason"]
+        # These samples predate score review. Explicitly supply the new
+        # protocol's normal control per actual grade/finding pair; this is
+        # an offline contract fixture, not a measured model judgment.
+        reply["score_reviews"] = [
+            {
+                "grade_id": grade["id"],
+                        "audit": {"text": grade["reason"], "score": grade["score"],
+                                  "coverage": "complete", "claims": []},
+                "opinion_id": item["id"],
+                "verdict": "compatible",
+                "reason": "受控合成答复：同一标准数值与理由一致",
+            }
+            for item in inputs["entries"]
+            for grade in item.get("grades", [])
+        ]
+    return reply
+
+
 class OfflineEditor:
     """Protocol-only stand-in. Never assert that an output is a genuine editorial verdict."""
 
@@ -123,6 +177,8 @@ class OfflineEditor:
         self.supported_criteria = set()
 
     def answer(self, name, payload, system):
+        if name == "OmissionProposal":
+            return {"route": None, "hypothesis": None, "candidate": None}
         if name in {"Read", "Impression"}:
             row = payload["core"][0]
             source = {"ref": row["ref"], "start": row["start"], "quote": row["text"][:5]}
@@ -153,7 +209,13 @@ class OfflineEditor:
                 }
             return {**result, "question": "什么时候有回应"}
         if name == "AtCut":
-            return {"known": "核对可见内容", "uncertain": "结尾仍不确定", "sources": []}
+            rows = payload.get("core") or [payload["added"]]
+            row = next((item for item in rows if item["text"].strip()), rows[0])
+            quote = row["text"][: min(280, len(row["text"]))]
+            return {
+                "known": quote, "uncertain": "结尾仍不确定",
+                "sources": [{"ref": row["ref"], "quote": quote, "start": row["start"]}],
+            }
         if name == "Contrast":
             return {"comparison": "等待与目标一致"}
         if name == "ProbeList":
@@ -223,6 +285,7 @@ class OfflineEditor:
                         "id": item["id"],
                         "joins": joins,
                         "checked_extent": item["extent"],
+                        "semantic": synthetic_field_review(item),
                         "evidence_relevant": [True for _ in item["evidence"]],
                         "counter_relevant": [True for _ in item["counter"]],
                         "criterion_ids": item.get("criterion_ids", []),
@@ -251,8 +314,26 @@ class OfflineEditor:
             return {
                 "first": ids[:2],
                 "disputes": [],
-                "placements": [{"id": s, "reason": "先核实听觉反差"} for s in ids],
+                "placements": [{"id": item["id"], "reason": item["priority_reason"]} for item in payload["entries"]],
+                "score_reviews": [
+                    {
+                        "grade_id": grade["id"],
+                        "audit": {"text": grade["reason"], "score": grade["score"],
+                                  "coverage": "complete", "claims": []},
+                        "opinion_id": item["id"],
+                        "verdict": "compatible",
+                        "reason": "受控合成答复：同一标准数值与理由一致",
+                    }
+                    for item in payload["entries"]
+                    for grade in item.get("grades", [])
+                ],
             }
+        if name == "PlacementAudit":
+            # Unbound new reasons held unless a test supplies genuinely
+            # explicit independent source-bound approval of its meaning.
+            return {"reviews": [{"id": row["id"], "reason_hash": row["reason_hash"],
+                                  "coverage": "incomplete", "verdict": "pending", "segments": []}
+                                 for row in payload["placements"]]}
         if name == "Ruling":
             change = self.ruling == "modify"
             replacement = test_candidate() if change else None
@@ -321,6 +402,28 @@ class OfflineEditor:
         if self.hook:
             await self.hook()
         answer = self.answer(name, payload, system)
+        if name == "ProbeList" and "read_units" in payload and "queries" in answer:
+            # Only the controlled fixture supplies a synthetic approval;
+            # production never fabricates missing independent checks.
+            from benchmarks.review.m2_read_controls import synthetic_read_checks
+
+            if "read_checks" not in answer:
+                answer["read_checks"] = synthetic_read_checks(payload)
+        if name == "Checks":
+            # Legacy test builders return explicit full locators and ordinal
+            # occurrences. This fixture emits the current wire E names;
+            # malformed/current compact responses remain unmodified.
+            from app.editorial.check_identity import evidence_id
+            for row in answer.get("checks", []):
+                if not isinstance(row, dict) or "source_table" in row:
+                    continue
+                semantic = row.get("semantic")
+                local = semantic.get("local_scope") if isinstance(semantic, dict) else None
+                if isinstance(local, dict) and isinstance(local.get("occurrences"), list):
+                    local["occurrences"] = [
+                        evidence_id(row["id"], i) if type(i) is int and i >= 0 else i
+                        for i in local["occurrences"]
+                    ]
         if self.malformed_at == len(self.calls):
             answer = {"malformed": True}
         return httpx.Response(

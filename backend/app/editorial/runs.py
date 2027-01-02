@@ -10,12 +10,26 @@ from app.platform import Job, chapter, enqueue, manifest
 
 from .contracts import Feedback, Followup, Grant, ReviewRequest
 from .editions import effective_task
-from .policy import REVIEW_TEMPLATE, ModelBlocked, authorize, check_sources, digest, settings_ref
+from .policy import (
+    REVIEW_TEMPLATE,
+    ModelBlocked,
+    authorize,
+    check_sources,
+    digest,
+    once_step,
+    settings_ref,
+)
 from .reading import ScopeError, select_chapters, selection_bounds
 from .store import append, latest, now, records
 from .verification import blind_focus
 
 IN_PROGRESS = {"queued", "running"}
+ADJUDICATION_KINDS = {"challenge", "verify"}
+PROTOCOL_RESELECT = "旧版报告仍可查看，请先按当前审阅协议重新审读，再发起质疑或复核"
+
+
+def adjudication_protocol_matches(parent, kind):
+    return kind not in ADJUDICATION_KINDS or parent.get("template") == REVIEW_TEMPLATE
 EMPTY_REPORT = {
     "first_screen": [],
     "findings": [],
@@ -267,6 +281,8 @@ async def schedule(ctx, run_id, state, grant: Grant):
     if state.get("failed_step"):
         retries = dict(state.get("retries", {}))
         step = state["failed_step"]
+        if once_step(step):
+            raise HTTPException(409, "首评附加核查已经停止，不允许重抽")
         if retries.get(step, 0) >= 2:
             raise HTTPException(409, "该步骤已两次重新核查，须另建运行")
         retries[step] = retries.get(step, 0) + 1
@@ -392,6 +408,11 @@ async def freeze(ctx, req: ReviewRequest, feedback: Feedback | None = None):
 
 
 async def create(ctx, req, *, kind, parent_id=None, base=None, action=None):
+    if parent_id and base and not adjudication_protocol_matches(base, kind):
+        # Historical reports remain immutable and readable. A fresh full
+        # rereview is permitted, but cannot promote legacy unreviewed prose
+        # into a current-protocol adjudicated revision.
+        raise HTTPException(409, PROTOCOL_RESELECT, headers={"X-Review-Reselect": "required"})
     run_id = uuid4()
     feedback = action if isinstance(action, Feedback) else None
     snapshot = await freeze(ctx, req, feedback)

@@ -5,9 +5,9 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 
 from .anchors import adjoining_text, merge_intervals, span_index, split_span
-from .first_read import Probe, ReadPass
+from .first_read import LookupHint, Probe, ReadPass
 from .policy import digest, packed
-from .reading import Scope, Span, windows
+from .reading import Scope, Span, source_literals, windows
 from .rubric import requested_inspections, rubric
 
 PAIR = {"（": "）", "【": "】", "《": "》", "“": "”", "‘": "’", "「": "」", "『": "』", "(": ")"}
@@ -124,7 +124,7 @@ def standards(session, route):
     return common
 
 
-def find_sources(scope: Scope, questions: list[Probe], core: list[Span], budget: int):
+def find_sources(scope: Scope, questions: list[Probe | LookupHint], core: list[Span], budget: int):
     """Interleave independent channels and volumes; don't rank a proposition by occurrence count."""
     channels = defaultdict(list)
     terms = set()
@@ -133,10 +133,18 @@ def find_sources(scope: Scope, questions: list[Probe], core: list[Span], budget:
     def remaining(row):
         return split_span(row, raw.get(row.ref, ()))[1]
 
-    for q in questions:
-        for term in q.terms:
-            terms.add(term)
-            terms.update(scope.aliases.get(term, ()))
+    hints = [
+        q if isinstance(q, LookupHint) else LookupHint(f"lookup.{i}", "lookup", q)
+        for i, q in enumerate(questions)
+    ]
+
+    def expanded(hint):
+        return set(hint.probe.terms).union(
+            *(scope.aliases.get(term, ()) for term in hint.probe.terms)
+        )
+
+    for hint in hints:
+        terms.update(expanded(hint))
     memory = set()
     for term in sorted(terms):
         memory.update(scope.anchors.get(term, ()))
@@ -212,9 +220,33 @@ def find_sources(scope: Scope, questions: list[Probe], core: list[Span], budget:
     skipped = [
         piece for row in omitted.values() for piece in split_span(row, sent.get(row.ref, ()))[1]
     ]
+    # Raw question/term strings never cross this boundary. The search can
+    # nominate unrestricted literal/alias lookups within the authorized scope,
+    # but only exact words cut from the actual core/sent sources may be shown.
+    visible = merge_intervals([*core, *ordered])
+    requests = []
+    witnessed = set()
+    for hint in hints:
+        found = source_literals(expanded(hint), visible)
+        # Keep the pre-existing full retrieval; bound only the metadata.
+        # The first eight witnessed terms are source coordinates, not advice.
+        matches = found[:8]
+        witnessed.update(hit.text for hit in matches)
+        requests.append(
+            {
+                "id": hint.id,
+                "origin": hint.origin,
+                "purpose": hint.purpose,
+                "source_unit": hint.source_unit,
+                "source_hash": hint.source_hash,
+                "status": "source_bound" if matches else "no_visible_witness",
+                "matches": [{**hit.anchor(), "quote": hit.text} for hit in matches],
+                "additional_matches": len(found) - len(matches),
+            }
+        )
     return ordered, {
-        "queries": [q.model_dump(mode="json") for q in questions],
-        "terms": sorted(terms),
+        "queries": requests,
+        "terms": sorted(witnessed),
         "selected": [s.anchor() for s in ordered],
         "omitted": sorted({s.ref for s in skipped}),
         "omitted_ranges": [s.anchor() for s in merge_intervals(skipped)],
@@ -222,6 +254,29 @@ def find_sources(scope: Scope, questions: list[Probe], core: list[Span], budget:
         "searched_paragraphs": len(scope.context),
         "empty": not channels,
     }
+
+
+def lookup_observations(dependency):
+    """Draft receives only scoped source coordinates and constrained intent.
+
+    The public dependency includes full author navigation anchors; keep
+    chapter UUID, private raw query and extra source metadata out of prompts.
+    """
+    return [
+        {
+            "id": request["id"],
+            "origin": request["origin"],
+            "source_unit": request["source_unit"],
+            "purpose": request["purpose"],
+            "status": request["status"],
+            "sources": [
+                {k: match[k] for k in ("ref", "start", "end", "quote")}
+                for match in request["matches"]
+            ],
+            "additional_matches": request["additional_matches"],
+        }
+        for request in dependency["queries"]
+    ]
 
 
 @dataclass

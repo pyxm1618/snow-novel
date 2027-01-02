@@ -84,11 +84,18 @@ def test_m1_route_duplicate_identity_or_wrong_response_still_fails_acquisition()
         observe_view(report, screen)
 
 
-def first_stage(folder):
+def first_stage(folder, *, read_stage="read"):
     binding = {"run_id": "first", "chapter_version": 2}
     summary = {"D": {"interaction_status": "pending", "observations": [], "evidence": []}}
     save(folder / "first-binding.json", binding)
     save(folder / "first-summary.json", summary)
+    # These after-first-seal unit controls intentionally use placeholders,
+    # not real author receipts. The frozen editorial-5 M1 trace contains a
+    # seals array with read/read_sealed; editorial-26 also has read_reviewed.
+    # Represent that actual discriminator before hashing the fixture, rather
+    # than allowing a missing trace to imply a trusted historical M1 run.
+    if read_stage is not None:
+        save(folder / "capture.json", {"test": "fixture only", "trace": {"seals": [{"stage": read_stage}]}})
     for name in FIRST_ARTIFACTS:
         if not (folder / name).exists():
             save(folder / name, {"test": "fixture only"})
@@ -126,6 +133,20 @@ def test_m1_route_does_not_treat_unrecorded_success_as_a_later_failure(tmp_path)
     summary = first_stage(tmp_path)
     with pytest.raises(AssertionError):
         finalize_interaction(tmp_path, summary, 0)
+    assert not (tmp_path / "route-summary.json").exists()
+
+
+def test_m1_finalizer_does_not_default_missing_trace_to_legacy(tmp_path):
+    summary = first_stage(tmp_path, read_stage=None)
+    with pytest.raises(KeyError, match="trace"):
+        finalize_interaction(tmp_path, summary, 1)
+    assert not (tmp_path / "route-summary.json").exists()
+
+
+def test_m1_finalizer_cannot_downgrade_a_current_trace_without_trusted_m2_seal(tmp_path):
+    summary = first_stage(tmp_path, read_stage="read_reviewed")
+    with pytest.raises(FileNotFoundError, match="raw-first-seal"):
+        finalize_interaction(tmp_path, summary, 1)
     assert not (tmp_path / "route-summary.json").exists()
 
 

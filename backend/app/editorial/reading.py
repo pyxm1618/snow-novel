@@ -14,6 +14,9 @@ from .anchors import merge_intervals
 from .contracts import Contract, Evidence, Index, ReviewRequest
 from .policy import ModelBlocked, ModelFailure, digest, packed
 
+# Bounded text around a literal source, never another paragraph.
+CITATION_CONTEXT_RADIUS = 100
+
 
 class ScopeError(ValueError):
     """No such range in the frozen manuscript."""
@@ -68,6 +71,23 @@ class Span:
             text=self.text[left - self.start : right - self.start],
             separator=self.separator if left == self.start else "",
         )
+
+
+def source_literals(terms: Iterable[str], visible: Iterable[Span]) -> list[Span]:
+    """One deterministic literal witness per search term, cut out of actual input.
+
+    Unmatched or truncated search terms are never returned as strings.
+    """
+    rows = sorted(visible, key=lambda row: (row.index, row.start, row.end))
+    hits = []
+    for term in sorted(set(terms) - {""}):
+        for row in rows:
+            offset = row.text.find(term)
+            if offset >= 0:
+                start = row.start + offset
+                hits.append(row.trim(start, start + len(term)))
+                break
+    return hits
 
 
 def select_chapters(req: ReviewRequest, catalog: dict) -> tuple[list[str], list[str]]:
@@ -145,7 +165,11 @@ def citation(loc: Locator, visible: Iterable[Span]) -> Evidence:
             start=start,
             end=start + len(loc.quote),
             quote=row.text[offset : offset + len(loc.quote)],
-            context=row.text[max(0, offset - 100) : offset + len(loc.quote) + 100],
+            context=row.text[
+                max(0, offset - CITATION_CONTEXT_RADIUS) : offset
+                + len(loc.quote)
+                + CITATION_CONTEXT_RADIUS
+            ],
         )
     if len(found) != 1 or not loc.quote.strip():
         raise ScopeError("引文不在本次可见原文中或不唯一")
