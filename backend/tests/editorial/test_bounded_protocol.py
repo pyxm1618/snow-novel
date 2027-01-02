@@ -216,17 +216,24 @@ async def test_initial_anchor_and_context_are_independently_bound(
     "wrong-scope", "missing-proof", "wrong-anchor", "mismatched-occurrences", "gap",
     "whole", "first", "counter-contradicts", "counter-qualifies", "unlicensed-trend",
     "wrong-relation", "other-field-global", "empty-proof", "empty-optional", "counter-without-occurrences",
+    "partial-boundary", "partial-boundary-gap",
 ])
 async def test_finite_comparison_is_not_a_broader_trend(
     manuscript, provider, monkeypatch, tmp_path, arm
 ):
     lines = ("第一批扫描读取失败。", "第二批扫描读取失败。", "第三批读取成功。")
-    current = await edit(manuscript, *lines)
+    bounded_ends = arm.startswith("partial-boundary")
+    manuscript_lines = (
+        ("另录🌙。" + lines[0], lines[1], lines[2] + "档案另封。")
+        if bounded_ends else lines
+    )
+    current = await edit(manuscript, *manuscript_lines)
     base = provider.answer
     judge = "比较这两处失败记录，分别留下了具体阻点"
     if arm == "reordered":
         judge = "仅比较所列两次读取失败，阻点写得明确"
-    positive = arm in {"local", "recurring-local-proof", "reordered", "counter-qualifies", "empty-optional"}
+    positive = arm in {"local", "recurring-local-proof", "reordered", "counter-qualifies", "empty-optional",
+                       "partial-boundary"}
 
     def answer(name, payload, system):
         reply = base(name, payload, system)
@@ -237,6 +244,8 @@ async def test_finite_comparison_is_not_a_broader_trend(
                     continue
                 rows = payload["core"]
                 evidence = [locator(rows, 0), locator(rows, 1)]
+                if bounded_ends:
+                    evidence = [locator(rows, 0, lines[0]), locator(rows, 1, "扫描读取失败。")]
                 if arm == "same-occurrence":
                     evidence[1] = evidence[0]
                 if arm == "one-occurrence":
@@ -265,6 +274,8 @@ async def test_finite_comparison_is_not_a_broader_trend(
                     item["evidence"] = item["evidence"][:1]
                 if arm in {"counter-qualifies", "counter-contradicts"}:
                     item["counter"] = [locator(rows, 2)]
+                if bounded_ends:
+                    item["counter"] = [locator(rows, 2, lines[2])]
         if name == "Checks":
             for item, check in zip(payload["candidates"], reply["checks"], strict=True):
                 check["premises"] = []
@@ -279,6 +290,16 @@ async def test_finite_comparison_is_not_a_broader_trend(
                          "sources": [locator(rows, i) for i in range(len(rows))],
                          "occurrences": [1,0] if arm=="reordered" else [0,1],
                          "counterexamples": [{"source": locator(rows, 2), "relation": "qualifies"}]}
+                if bounded_ends:
+                    # First witness starts after unrelated text; last ends before it.
+                    # The gap arm leaves a real *internal* codepoint unproved even
+                    # though both E anchors and the final counter remain covered.
+                    proof["sources"] = [
+                        locator(rows, 0, lines[0]),
+                        locator(rows, 1, lines[1][1:] if arm == "partial-boundary-gap" else lines[1]),
+                        locator(rows, 2, lines[2]),
+                    ]
+                    proof["counterexamples"][0]["source"] = locator(rows, 2, lines[2])
                 if arm == "wrong-scope":
                     proof["boundary"] = "不在原意见"
                 elif arm == "wrong-anchor":

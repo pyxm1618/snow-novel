@@ -72,19 +72,36 @@ def bounded_witness(opinion, check, core, full_target):
                   *(evidence for _, evidence in counters)]
     if any(not covers_evidence(e, witnessed) for e in referenced):
         return BOUNDED_HOLD, []
-    indices = [
-        row.index for row in core
-        if any(location(e) == (str(row.chapter_id), row.version, row.paragraph_id)
-               and row.start <= e.start and e.end <= row.end for e in witnessed)
-    ]
-    if not indices:
+    # Citation has already bound each witness to visible, same-edition text.
+    # Recover its ordered *codepoint* interval, not whole paragraph boundaries.
+    visible = merge_intervals(core)
+    starts, ends = [], []
+    for e in witnessed:
+        matches = {
+            row.index for row in visible
+            if location(e) == (str(row.chapter_id), row.version, row.paragraph_id)
+            and row.start <= e.start and e.end <= row.end
+        }
+        if len(matches) != 1:
+            return BOUNDED_HOLD, []
+        index = next(iter(matches))
+        starts.append((index, e.start))
+        ends.append((index, e.end))
+    if not starts:
         return BOUNDED_HOLD, []
+    first, last = min(starts), max(ends)
     target = merge_intervals(
-        row for row in (full_target or core) if min(indices) <= row.index <= max(indices)
+        row for row in (full_target or core) if first[0] <= row.index <= last[0]
     )
-    if not target or any(
-        not covers(row.chapter_id, row.version, row.paragraph_id, row.start, row.end, witnessed)
-        for row in target
+    required = []
+    for row in target:
+        left = max(row.start, first[1]) if row.index == first[0] else row.start
+        right = min(row.end, last[1]) if row.index == last[0] else row.end
+        if left < right:
+            required.append((row, left, right))
+    if not required or any(
+        not covers(row.chapter_id, row.version, row.paragraph_id, left, right, witnessed)
+        for row, left, right in required
     ):
         return BOUNDED_HOLD, []
     if any(relation == "contradicts" for relation, _ in counters):
