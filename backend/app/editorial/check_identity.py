@@ -22,10 +22,15 @@ def source_id(identity, index):
 
 
 def packet_identity(packet):
-    return {
+    names = {
         "evidence_ids": [evidence_id(packet["id"], i) for i in range(len(packet["evidence"]))],
         "source_prefix": f"S:{namespace(packet['id'])}:",
     }
+    if packet.get("comparison_plan"):
+        from .intake import canonical_json
+
+        names["comparison_plan_id"] = digest(canonical_json(packet["comparison_plan"]))
+    return names
 
 
 def occurrence_indices(values, packet):

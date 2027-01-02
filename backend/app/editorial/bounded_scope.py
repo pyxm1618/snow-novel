@@ -7,6 +7,7 @@ frozen edition. It does not infer repetition or factual truth from word matches.
 from itertools import combinations
 
 from .anchors import merge_intervals
+from .comparison_plan import planned_proof
 from .reading import ScopeError, citation
 
 BOUNDED_HOLD = "有限比较须独立核定具体范围与各处观察"
@@ -42,7 +43,7 @@ def covers_evidence(e, witnesses):
     return covers(e.chapter_id, e.version, e.paragraph_id, e.start, e.end, witnesses)
 
 
-def bounded_witness(opinion, check, core, full_target):
+def bounded_witness(opinion, check, core, full_target, *, visible=None, authorized=()):
     """Require independent complete local scope and distinct linked occurrences.
 
     The relevant frozen region is the contiguous interval named by independent
@@ -52,7 +53,9 @@ def bounded_witness(opinion, check, core, full_target):
     """
     proof = check.semantic.local_scope if check.semantic else None
     indices = opinion.comparison_occurrences
-    if not indices and not (proof and (proof.occurrences or proof.counterexamples)):
+    plan = getattr(opinion, "comparison_plan", None)
+    if not indices and not plan and not (proof and (proof.occurrences or proof.counterexamples or
+                                                    getattr(proof, "plan_audit", None))):
         return None, []
     if (
         not proof or proof.occurrences is None or check.checked_extent != "local"
@@ -62,6 +65,12 @@ def bounded_witness(opinion, check, core, full_target):
         or (indices and set(indices) != set(proof.occurrences))
         or not separate_occurrences(proof.occurrences, opinion.finding.evidence)
     ):
+        return BOUNDED_HOLD, []
+    if plan:
+        return planned_proof(opinion, proof, core, full_target, visible if visible is not None else core,
+                             authorized)
+    if getattr(proof, "plan_audit", None):
+        # A Check cannot create an original scope declaration after the fact.
         return BOUNDED_HOLD, []
     try:
         witnessed = [citation(loc, core) for loc in proof.sources]

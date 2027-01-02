@@ -151,6 +151,22 @@ def checked_projection(audit, candidates, visible):
                         {"reported_relation": item.relation, **sources([item.source])}
                         for item in local.counterexamples
                     ],
+                    **({"plan_audit": {
+                        "plan_id": local.plan_audit.plan_id,
+                        "body_confirmed": local.plan_audit.body_confirmed,
+                        "candidate_bound": packet.get("comparison_plan_id") == local.plan_audit.plan_id,
+                        "declared_start": sources([Locator.model_validate(packet["comparison_plan"]["start"])])
+                        if packet.get("comparison_plan") else None,
+                        "declared_end": sources([Locator.model_validate(packet["comparison_plan"]["end"])])
+                        if packet.get("comparison_plan") else None,
+                        "outside": [
+                            {"counter_index": item.counter_index, "reported_relation": item.relation,
+                             "dependency": item.dependency, "fact_confirmed": item.fact_confirmed,
+                             "condition_confirmed": item.condition_confirmed, "checked": item.checked,
+                             "source": sources([item.source]), "context": sources(item.context)}
+                            for item in local.plan_audit.outside
+                        ],
+                    }} if local.plan_audit else {}),
                 } if local else None,
             }
         rows.append(row)

@@ -29,6 +29,7 @@ from .author_prose import (
 from .bounded_scope import BOUNDED_HOLD, bounded_witness, separate_occurrences
 from .check_identity import EvidenceId, SourceId, expand_occurrences, packet_identity, typed_packet
 from .claim_scope import BOOK, obligations
+from .comparison_plan import CompactPlanAudit, ComparisonPlan, PlanAudit
 from .contracts import Assessment, Contract, Finding, Index, Text
 from .direction_proof import (
     DirectionReview,
@@ -89,7 +90,8 @@ extent 表示实际论断的覆盖范围，不表示证据数量。仅比较当�
 查计划与实写时分清出场、提及、回忆，偏差用 plan 单列。未决问题用 question。不得代写。确认各项是否有材料，所有真实缺口均保留，不为确认意见而删减。可完整结构化的缺口用 gap_requests 指出确切所缺材料类别、task.standards 中对应的 criterion_ids 和可见原文位置 sources；不清楚或不能完整结构化的实际缺口保留在 gaps（私有自报文字）。同一实际缺口不需重复两份。没有可定位材料填空 sources，不能把未知内容写成原文或断言已发生。
 criterion_ids 只列该意见直接回答的 task.standards 的 id，不能以同路代替同一问题。专项没有证据时明确写明所缺材料。
 task.inspection_items 每项在 inspections 中交一次检查结果及理由。无适用项目时交空数组。
-返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。"""
+返回 {"candidates":[逐条符合下述候选定义的对象],"gaps":[可核查的缺口],"inspections":[检查结果]}。
+若有限比较需引用区间外的独立反证或限定，原草案先提交 comparison_plan：subject/change 为原意见中实际对象及变化、start/end 为本体首末必要原文锚点；outside 逐项指向原 counter 的零基索引，写独立事实、用途与最终 condition 中逐字保留的限制。不得事后缩范围或把依赖中间过程的依据标成区间外。无明确计划按原连续范围严格核验。"""
 CROSS = """在同一承诺或相似处境下比较机会，不能仅据出场或字数。逐处查谁决定、谁执行、谁可否决、谁承担代价。
 比较前态、上次和本次；寻找最强例外、未入组场景、倒叙和刻意暂停。注意沉默、省称、未推进和仍有实质作用的重复。
 去掉中间一次，现有信息和阅读体验会失去什么？只判已查处，不能将未标注场景当作没有机会。"""
@@ -108,6 +110,8 @@ CHECK += """
 # source location and all semantic gates are exactly the same after expansion.
 CHECK += """本次候选 evidence_ids 与 evidence 一一对应；premises.source 和 comparison_occurrences 已映射为本候选 E:，无效原序号标 null，不补造；local_scope.occurrences 只原样复制本候选 E: 身份，不填来源表位置。source_table 每行 id 用当前候选 source_prefix 加本表零起点序号；ref/start/quote 完整逐字。joins、claims.sources、local_scope.sources、counterexamples.source 只用该表 S: id。同一精确位置仅列一次、异位置分列、全部引用，不跨项；两类身份不能混用。
 对 keep/revisit 独立实核动作对象和肯否；如候选文字含方向疑义或确需判断，请在 semantic.direction_review 给 primary（实际候选 evidence_id 内唯一短原句，可给段内相对 start），fields 逐项覆盖 direction 及所有有方向疑义的原字段，segments 原样连续拼回该字段。action 指明原样 statement、其内唯一原样 operation_text、实际对象在证据内的 target、operation、affirmative、role；statement 必须覆盖原文中该动作的完整独立句或可唯一划定的主分句（包括动作前后全部原样语境、真实算子；尾标点可保留或省略）。明确条件保留完整条件前缀为 context；同句多动作只允许可分别定位的完整独立分句，不能可靠划定则待核。不从任意切段省略前后作用域、合并相反动作或跨句；operation_text 必须是该原动作。否定给 statement 内与动作词不重叠、完整可核的确切否定算子 polarity_text（不是任意普通词或包含其他谓词的大段），不得跨独立语句、其他动作/立场；不能可靠确认则待核，不靠自报布尔值。每字段原样segments拼回全文，操作性action须按全文实际原动作顺序逐一覆盖，不得切段漏任何动作。target.quote 不仅应在原E证中，也须是本statement实际动作对象中唯一明确的原样字面（具体完整对象、明确对象末端原词，或完整实际对象与原E证之间唯一不可再延长的原样字面重叠；完整宾语参与冲突判断），不以邻近事物或另一处同名定位冒充不同对象。不同对象须可定位分别证明；条件/假设给同段不重叠的原样 context，引用必须实际原文。纯描写无 action；不要把不确定或相反动作自标成条件。不能确认实际方向则 advice_consistent=false。不用该证明解除其他证据、范围、截止、反证或安全问题。"""
+CHECK += """
+仅对原候选已提交 comparison_plan 且确有同版、同授权范围、独立的外部反证/限定时，local_scope.plan_audit 原样复制 comparison_plan_id、独立确认本体起止与对象变化。local_scope.sources 必须连续覆盖原计划的实际本体全部首末码点与中间文字、所有本体 E 观察及反证，不能缩短。outside 每项按原 counter_index，source 与原反证同位置，context 给实际本地完整可见语境（均 S:）；独立核对该事实及最终 condition 的真实限制、person/action/time/negation/reported_speech/speaker。若外部事实与比较存在必要中间过程、先后、因果、持续、首次或无例外依赖，dependency 为 requires_continuity；不确定为 uncertain，不能标 independent。反证若真正推翻核心须 relation=contradicts，不能改标签或忽略。无据不放行。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -136,6 +140,7 @@ class Fact(Contract):
 class Candidate(Contract):
     cut_id: Short | None = None
     comparison_occurrences: list[Index] = Field(default_factory=list, max_length=10, exclude_if=lambda v: not v)
+    comparison_plan: ComparisonPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     source_units: SkipValidation[Annotated[list[HypothesisRef], Field(max_length=12, strict=True)]] = Field(
         default_factory=list, exclude_if=lambda v: v == []
     )
@@ -241,6 +246,7 @@ class LocalScopeReview(Contract):
     sources: list[Locator] = Field(min_length=1, max_length=10)
     occurrences: list[Index] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
     counterexamples: list[ComparisonCounter] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
+    plan_audit: PlanAudit | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class SemanticReview(Contract):
@@ -326,6 +332,7 @@ class CompactLocalScopeReview(Contract):
     sources: list[SourceId] = Field(min_length=1, max_length=10)
     occurrences: list[EvidenceId] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
     counterexamples: list[CompactComparisonCounter] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
+    plan_audit: CompactPlanAudit | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class CompactSemanticReview(Contract):
@@ -487,6 +494,7 @@ class Opinion:
     scope_recoverable: bool = False
     comparison_occurrences: list[int] = field(default_factory=list)
     comparison_eligible: bool = False
+    comparison_plan: ComparisonPlan | None = None
     # Provisional original gaps, separate from hard scope/admissibility.
     # The cut proof is never publicly accepted until the actual prefix
     # check has completed as well.
@@ -637,7 +645,7 @@ def bind(identity, route, candidate, core, sources, gaps, req, *, permit_gap_adm
             "criterion_ids",
             "cut_id",
             "comparison_occurrences",
-            "source_units",
+            "source_units", "comparison_plan",
         }
     )
     finding = Finding(
@@ -660,6 +668,7 @@ def bind(identity, route, candidate, core, sources, gaps, req, *, permit_gap_adm
         scope_recoverable=scope_recoverable,
         comparison_occurrences=candidate.comparison_occurrences,
         comparison_eligible=comparison_eligible,
+        comparison_plan=candidate.comparison_plan,
         first_gap_units=first_gap_units,
     )
 
@@ -830,6 +839,7 @@ async def judge_batch(
     cross=False,
     full_target=(),
     bounded_target=(),
+    comparison_context=(),
 ):
     route = lane.route
     prompt = draft_instruction(session, route, cross)
@@ -892,13 +902,13 @@ async def judge_batch(
     )
     await check_candidates(
         session, lane, key, core, sources, inputs, candidates,
-        full_target=full_target, bounded_target=bounded_target,
+        full_target=full_target, bounded_target=bounded_target, comparison_context=comparison_context,
     )
 
 
 def retain_checked(
     lane, opinion, check, background, observations, visible, focused, core=(), full_target=(),
-    *, bounded_target=(),
+    *, bounded_target=(), comparison_context=(),
 ):
     """Every candidate must pass the same gates, including cut and corrected ones."""
     proof = check.semantic.local_scope if check.semantic else None
@@ -909,11 +919,13 @@ def retain_checked(
         # not an author-visible decision; the original gap hold is restored
         # below until the independent complete prefix proof succeeds.
         opinion.finding.status, opinion.finding.reason = "verified", ""
-    structured = bool(opinion.comparison_occurrences or (proof and (proof.occurrences or proof.counterexamples)))
+    structured = bool(opinion.comparison_occurrences or opinion.comparison_plan or
+                      (proof and (proof.occurrences or proof.counterexamples or proof.plan_audit)))
     bounded_issue, extra_counter = (None, [])
     if structured:
         bounded_issue, extra_counter = bounded_witness(
-            opinion, check, core, bounded_target or full_target
+            opinion, check, core, bounded_target or full_target,
+            visible=visible, authorized=comparison_context,
         )
         if (not bounded_issue and opinion.extent == "recurring"
                 and opinion.finding.status == "pending"
@@ -1006,7 +1018,8 @@ def record_check_gaps(lane, ledger):
 
 
 async def check_candidates(
-    session, lane, key, core, sources, inputs, candidates, *, full_target=(), bounded_target=()
+    session, lane, key, core, sources, inputs, candidates, *,
+    full_target=(), bounded_target=(), comparison_context=()
 ):
     if not candidates:
         return
@@ -1103,7 +1116,7 @@ async def check_candidates(
                 session.request.mode == "focused",
                 core,
                 full_target,
-                bounded_target=bounded_target,
+                bounded_target=bounded_target, comparison_context=comparison_context,
             )
             if opinion.finding.checked_support:
                 # Preserve the draft's citations and fact indices, including on replay.
@@ -1219,7 +1232,8 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
             meta["hypothesis_ledger"], meta["receipt"], [*core, *sources]
         )
         await judge_batch(
-            session, lane, key, core, sources, observations, task, limits, full_target=scope.target
+            session, lane, key, core, sources, observations, task, limits,
+            full_target=scope.target, comparison_context=scope.context,
         )
     if len({row.chapter_id for row in scope.target}) > 1:
         missing = []
@@ -1299,6 +1313,7 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
                 # Preserve the frozen interior for structured comparisons,
                 # without enabling ordinary scope recovery in this path.
                 bounded_target=scope.target,
+                comparison_context=scope.context,
             )
             await session.progress("compare." + route, i + 1)
     for opinion in lane.opinions:

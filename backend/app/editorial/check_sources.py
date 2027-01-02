@@ -45,6 +45,10 @@ def expand_check(raw, visible, packet=None):
             local["sources"] = [resolve(index) for index in local["sources"]]
             for counter in local.get("counterexamples", []):
                 counter["source"] = resolve(counter["source"])
+            if plan := local.get("plan_audit"):
+                for item in plan["outside"]:
+                    item["source"] = resolve(item["source"])
+                    item["context"] = [resolve(index) for index in item["context"]]
     if used != set(table):
         raise ValueError("Unused source-table locator")
 

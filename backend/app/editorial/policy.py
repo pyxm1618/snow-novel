@@ -15,7 +15,7 @@ from .contracts import Contract
 
 ENDPOINT = "https://api.deepseek.com/chat/completions"
 TEMPLATE = "editorial-2"
-REVIEW_TEMPLATE = "editorial-26"
+REVIEW_TEMPLATE = "editorial-27"
 Money = Annotated[Decimal, Field(gt=0, max_digits=16, decimal_places=8)]
 Purpose = Literal["review", "reader", "verify", "memory", "cognition"]
 
