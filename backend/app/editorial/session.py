@@ -119,8 +119,36 @@ def admit_answer(stage, schema, payload, answer):
     return validated
 
 
+def check_wire_schema(document):
+    """Remove only JSON-Schema annotation titles, not any constraint.
+
+    Preserve the root title used to identify the wire schema, property names
+    and definitions. Other model stages keep their exact schemas.
+    """
+    def shorten(node, root=False):
+        if isinstance(node, list):
+            return [shorten(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        result = {}
+        for key, value in node.items():
+            if key == "title" and not root:
+                continue
+            if key in {"properties", "$defs", "patternProperties"}:
+                result[key] = {name: shorten(child) for name, child in value.items()}
+            elif key in {"default", "const", "enum", "examples"}:
+                result[key] = value
+            else:
+                result[key] = shorten(value)
+        return result
+    return shorten(document, root=True)
+
+
 def instruction(prompt, schema):
-    return RULES + "\n" + prompt + "\n" + packed(schema.model_json_schema()).decode()
+    document = schema.model_json_schema()
+    if schema.__name__ == "Checks":
+        document = check_wire_schema(document)
+    return RULES + "\n" + prompt + "\n" + packed(document).decode()
 
 
 @dataclass

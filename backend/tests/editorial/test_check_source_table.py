@@ -352,3 +352,36 @@ def test_stable_check_output_sizing_splits_without_cutting_packets():
     groups = list(check_batches(rate, instruction(CHECK, Checks), inputs, [packets]))
     assert len(groups) > 1
     assert [v for g in groups for v in g] == packets
+
+
+
+def test_only_nonconstraint_nested_schema_titles_are_removed():
+    from app.editorial.session import check_wire_schema
+
+    original = Checks.model_json_schema()
+    short = check_wire_schema(original)
+
+    def restore(old, new, root=False):
+        if isinstance(old, list):
+            assert isinstance(new, list) and len(old) == len(new)
+            for a, b in zip(old, new, strict=True):
+                restore(a, b)
+        elif isinstance(old, dict):
+            keys = set(old) - ({"title"} if not root else set())
+            assert set(new) == keys
+            for key in keys:
+                if key in {"properties", "$defs", "patternProperties"}:
+                    assert new[key].keys() == old[key].keys()
+                    for name in old[key]:
+                        restore(old[key][name], new[key][name])
+                elif key in {"default", "const", "enum", "examples"}:
+                    assert old[key] == new[key]
+                else:
+                    restore(old[key], new[key])
+        else:
+            assert old == new
+
+    restore(original, short, root=True)
+    assert short["title"] == "Checks"
+    assert len(packed(short)) < len(packed(original))
+    assert short["properties"]["checks"]["items"]["properties"]["source_table"]["maxItems"] == 532
