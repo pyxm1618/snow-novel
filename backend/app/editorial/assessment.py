@@ -56,8 +56,9 @@ from .premises import evidence_issue, local_counterexample
 from .proofs import check_prefix, check_whole, cut_inputs
 from .read_guard import READ_AUDIT, ReadDiscovery, project_read, read_units
 from .reading import Locator, Scope, ScopeError, citation
+from .resource_planning import check_batches
 from .rubric import Inspection, dimensions, retain_inspections, rubric, verify_criteria
-from .session import bound_semantic_echoes, groups
+from .session import bound_semantic_echoes, groups, instruction
 from .verification import additional_text, neutral_questions
 
 QUERY = """对照自己的顺读观察与本次任务，主动列应回查的反例、原称呼和关键物件。问题限定到具体对象、时点和行动。
@@ -91,6 +92,9 @@ verdict=supported 要求全部核实。premises 按原序逐项返回 true 或 f
 CHECK += """
 另交 semantic 独立审定，不依赖 premises、kind 或 perspective 标签。fields 完整逐一覆盖 judgment/effect/condition/alternative/direction/cost/priority_reason，text 原样对应意见。读全部实际文字，找所有客观前提，包括隐含的谁、时点、行动、对象、肯否、信息渠道；审美、假设和未知不冒充已发生事实。凡依赖可验证事件，即使 premises 为空也列 claims，assertion 为该意见原样片段；fact 用肯定谓词、positive 表肯否，保留渠道。sources 逐字引自本次 core/sources，supported 须有依据，contradicted 须有真实反证，unresolved 不下定论；纯审美 claims 可空。不要把角色误信当世界事实，也不要用角色/读者标签隐藏编辑主动断言。逐项标 coverage=complete 或 incomplete；advice_consistent 独立检查删留方向和实际建议、条件、代价一致性。checked_extent 按实际语义而非候选标签判断。全书无例外不能由局部材料证明。如果候选范围被错标为整书而实际意见明确仅限一处，独立返回 checked_extent=local 并交 semantic.local_scope：field、原意见明确限定该范围的连续 boundary、sources 完整覆盖此处的核心原文，不得只抓关键短句。不允许用局部核证改变原本全书或首次断言。
 对有限几处的实际比较，独立判 checked_extent=local；semantic.local_scope 中除了前述 field/boundary/sources，还需 occurrences 从候选 evidence 独立确认至少两处不同、互不重叠的实际观察，逐个核对对象、时点及条件；sources 完整覆盖实际明确比较的可见连续范围（包括其间文字、所列证据与反证，不得只取短句）。counterexamples 中列新发现的实际反证或限定证据，relation=qualifies 仅当仍支持原意见的有限语义，contradicts 则不得确认支持；不可遗漏或把较大范围断言改标局部。如果没有有限比较，occurrences 留空/null，不得自动将 recurring 改为 local。"""
+# Transport-only representation. The independent judgment, coverage,
+# source location and all semantic gates are exactly the same after expansion.
+CHECK += """本次核验使用每个 checks 对象自己独立的 source_table。把该意见的所有 joins、semantic.fields[].claims[].sources、semantic.local_scope.sources、counterexamples[].source 用本对象 source_table 的零起点整数引用。表内每条仍交完整实际原文定位 ref/start/quote，start 必须明确，quote 逐字连续，不改动、不缩短、不跨段；同一个完整位置与引文只列一次并可被多个主张复用，相同文字不同位置必须各列。表中每一项必须至少被一个真实引用使用；无引用的情况交空表。引用不能跨候选、跨答卷、跨阶段取证，不是事实或支持的批准。七个字段 text/coverage、所有事实、反证、方向、范围、理由及原前提布尔数组都必须完整独立核对，不能因结构紧凑少交任何证据。"""
 SCORE_REASON = """仅由 score 表达分值。reason 只写原文依据与作用或缺证原因，不重复报分。逐字引用现有原文时用引号明确标记，任何引用都必须有本次实际出处；不要把引用中的假设、被否定的话或转述当作事件已发生。客观前提须有本次实际核证。普通编辑术语、题名、非代写例示等不是原稿引语：在 reason 先完成独立评价句（用句号或感叹号闭合），再将编辑用语作为理由末尾的独立行 [[EDITOR:0]]（数字为对应 editorial_mentions.slot，必须逐项唯一），在 editorial_mentions 交封闭 kind（term术语、title题名、example非代写的抽象类型）与简短独立词值 text；同义称谓另填 aliases 字符串数组，如 text=留白、aliases=[延宕]，由服务端形成固定标隔。每个词值仅允许字母文字、数字及词内连接符（题名可有一对书名号），不得含句中引述、引号、冒号、叙述句或自由解释；原稿逐字引语与自由评价仍写在 reason 正文接受出处核对。不得接在未闭合的归属/引述前言、行内或续接自由理由。服务端会将该行形成明确标注非原文引语的编辑用语；它不授予事实或出处。普通评价正文可直接写；若以独立项目形式表达编辑点评理由，不要用自由冒号前缀来表述，而将 reason 第一整行写 [[POINTS]]（唯一的正文表示，后面仅可选已有编辑词项独立行），reason_points 提供1至6条完整独立点评，每条无换行、用句末标点闭合，合计与普通理由同等长度预算。服务端只以项目符号排版，不省略、不改写任何一点评价。每点中的逐字原稿引语、客观断言、替写及真实平台数据一律按原有完整证据规则核对；普通理由没有列点则 reason_points=[]。不用引号或冒号引述来隐藏无法核实的原话。不必凑编辑用语，没用则 editorial_mentions 为空。明确拒评时 score 必须为空。"""
 SCORE = (
     SCORE_REASON
@@ -272,10 +276,73 @@ class Check(Contract):
             return None
 
 
+class CompactCheckSource(Locator):
+    """An exact source position, resolved against the actual visible edition."""
+    start: Index
+
+
+class CompactSemanticClaim(Contract):
+    assertion: Text
+    fact: ObservedFact
+    relation: Literal["supported", "contradicted", "unresolved"]
+    sources: list[Index] = Field(max_length=6)
+
+
+class CompactFieldReview(Contract):
+    field: Literal[
+        "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
+    ]
+    text: Text
+    coverage: Literal["complete", "incomplete"]
+    claims: list[CompactSemanticClaim] = Field(max_length=12)
+
+
+class CompactComparisonCounter(Contract):
+    source: Index
+    relation: Literal["qualifies", "contradicts"]
+
+
+class CompactLocalScopeReview(Contract):
+    field: Literal[
+        "judgment", "effect", "condition", "alternative", "direction", "cost", "priority_reason"
+    ]
+    boundary: Short
+    sources: list[Index] = Field(min_length=1, max_length=10)
+    occurrences: list[Index] | None = Field(default=None, max_length=10, exclude_if=lambda v: v is None)
+    counterexamples: list[CompactComparisonCounter] = Field(default_factory=list, max_length=8, exclude_if=lambda v: not v)
+
+
+class CompactSemanticReview(Contract):
+    fields: list[CompactFieldReview] = Field(max_length=7)
+    advice_consistent: StrictBool
+    local_scope: CompactLocalScopeReview | None = None
+
+
+class CompactCheck(Contract):
+    """Source-table wire schema only; the expanded Check remains the evidence contract."""
+    evidence_relevant: list[StrictBool] = Field(max_length=10)
+    counter_relevant: list[StrictBool] = Field(max_length=8)
+    checked_extent: Literal["local", "first", "recurring", "whole"]
+    joins: list[Index] = Field(default_factory=list, max_length=10)
+    criterion_ids: list[Short] = Field(default_factory=list, max_length=26)
+    id: Annotated[str, StringConstraints(min_length=1, max_length=280, strict=True)]
+    semantic: CompactSemanticReview | None = None
+    premises: list[StrictBool] = Field(max_length=12)
+    right_perspective: StrictBool
+    goal_matched: StrictBool
+    support: StrictBool
+    safe: StrictBool
+    reason: Short
+    verdict: Literal["supported", "pending", "withdrawn", "unsafe"]
+    # Every existing possible locator slot can still have a distinct witness:
+    # 7 fields × 12 claims × 6 witnesses + 10 joins + 10 local + 8 counterexamples.
+    source_table: list[CompactCheckSource] = Field(max_length=532)
+
+
 class Checks(Contract):
     # Outer structure is mandatory. Keep the exact raw child before strict,
     # addressable per-candidate verification, just like independent read intake.
-    checks: list[SkipValidation[Check]] = Field(strict=True, max_length=256)
+    checks: list[SkipValidation[CompactCheck]] = Field(strict=True, max_length=256)
 
     @field_validator("checks")
     @classmethod
@@ -312,8 +379,16 @@ def admit_checks(audit, packets, visible):
             row["issue"] = "duplicate_identity"
         else:
             try:
-                check = Check.model_validate(raw)
-            except ValidationError:
+                if "source_table" in raw:
+                    from .check_sources import expand_check
+
+                    check, proof = expand_check(raw, visible)
+                    row["source_table"] = proof
+                else:
+                    # Expanded locators remain valid input for the same
+                    # deterministic gate, including older offline controls.
+                    check = Check.model_validate(raw)
+            except (ValidationError, ValueError):
                 row["issue"] = "invalid_unit"
             else:
                 # This is only well-formed input to the evidence gate, not
@@ -867,13 +942,13 @@ async def check_candidates(
             limited = cut_inputs(op, candidate, core, sources, observations, background)
             if limited is not None:
                 limited, allowed = limited
+                prompt = CHECK + "仅按封存的实际截止点判断新增信息，标准本身不得作证。"
+                payload = {**limited, "candidates": [packet]}
+                if planner := getattr(session, "plan_resources", None):
+                    await planner(route, "cut." + op.finding.id,
+                                  [("cut_check", op.finding.id, prompt, payload, Checks)])
                 audit, call = await session.invoke(
-                    route,
-                    "cut_check",
-                    op.finding.id,
-                    CHECK + "仅按封存的实际截止点判断新增信息，标准本身不得作证。",
-                    {**limited, "candidates": [packet]},
-                    Checks,
+                    route, "cut_check", op.finding.id, prompt, payload, Checks,
                 )
                 checks, ledger = admit_checks(audit, [packet], allowed)
                 record_check_gaps(lane, ledger)
@@ -901,9 +976,18 @@ async def check_candidates(
         else:
             packets.append(packet)
     by_id = {op.finding.id: op for op, _ in candidates}
-    for i, group in enumerate(groups(packets, session.rate.input_limit // 4)):
+    planned = list(check_batches(
+        session.rate, instruction(CHECK, Checks), inputs,
+        groups(packets, session.rate.input_limit // 4),
+    ))
+    stage = "correction_check" if key == "correction" else "check"
+    if planned and (planner := getattr(session, "plan_resources", None)):
+        await planner(route, "checks." + key, [
+            (stage, f"{key}.{i}", CHECK, {**inputs, "candidates": group}, Checks)
+            for i, group in enumerate(planned)
+        ])
+    for i, group in enumerate(planned):
         payload = {**inputs, "candidates": group}
-        stage = "correction_check" if key == "correction" else "check"
         audit, call = await session.invoke(route, stage, f"{key}.{i}", CHECK, payload, Checks)
         checks, ledger = admit_checks(audit, group, [*core, *sources])
         record_check_gaps(lane, ledger)
@@ -956,6 +1040,7 @@ async def certify_readings(session, reading, task, scope, include_forms):
     plain_checks = form_checks(scope) if include_forms else {}
     if set(reading.intake) != set(range(len(reading.batches))):
         raise ModelFailure("初读收件与独立核对任务不一致")
+    requests = []
     for index, (raw, core) in enumerate(zip(reading.notes, reading.batches, strict=True)):
         meta = reading.intake[index]
         observations = {"reread_turns": reading.turns.get(index, [])}
@@ -969,9 +1054,12 @@ async def certify_readings(session, reading, task, scope, include_forms):
             "read_receipt": meta["receipt"],
             "read_units": read_units(raw, meta["carry"]),
         }
-        answer, receipt = await session.invoke(
-            route, "discover", index, READ_AUDIT + "\n" + QUERY, payload, ReadDiscovery
-        )
+        requests.append(("discover", index, READ_AUDIT + "\n" + QUERY, payload, ReadDiscovery))
+    if requests and (planner := getattr(session, "plan_resources", None)):
+        await planner(route, "discover", requests)
+    for index, (raw, core) in enumerate(zip(reading.notes, reading.batches, strict=True)):
+        meta = reading.intake[index]
+        answer, receipt = await session.invoke(route, *requests[index])
         projected, queries, ledger, gaps = project_read(raw, answer, core, meta["carry"])
         reading.notes[index] = projected
         reading.gaps.extend(gaps)

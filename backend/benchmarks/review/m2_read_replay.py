@@ -15,6 +15,8 @@ from app.editorial.contracts import Assessment, Review
 from app.editorial.evidence_projection import grade_submission
 from app.editorial.gateway import UnknownUsage, parse_receipt, serialize
 from app.editorial.policy import REVIEW_TEMPLATE, ModelBlocked, ModelFailure, digest, packed
+from app.editorial.preflight import fixed_budget_report
+from app.editorial.resource_planning import exact_requests, known_sequence_need, plan_record
 from app.editorial.session import admit_answer, instruction
 from benchmarks.exercise import require
 from benchmarks.review.replay import Replay, same, task
@@ -24,6 +26,15 @@ class ReadReplay(Replay):
     def __init__(self, plan, capture, request, catalog):
         super().__init__(plan, capture, request, catalog)
         self.projections = {}
+
+    def fixed_resource_budget(self, scope, batches, routes):
+        return fixed_budget_report(self, scope, batches, routes)
+
+    async def plan_resources(self, route, identity, requests):
+        steps = exact_requests(self.rate, route, requests, instruction)
+        await self.record("seal", f"resource.{route}.{identity}", plan_record(self.rate, route, steps))
+        need, _, _ = known_sequence_need(self.rate, steps)
+        require(self.remaining >= need, "Known mandatory resource plan exceeded")
 
     async def invoke(self, route, stage, part, prompt, payload, schema):
         # Candidate replay uses the actual Session admission at every stage.

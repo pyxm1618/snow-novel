@@ -246,15 +246,14 @@ class Replay:
         for stage, system, payload in fixed_requests(self, scope, batches, routes):
             size = len(serialize(self.rate, system, payload)) + 1024
             maxima[stage] = max(maxima.get(stage, 0), size)
-        same(
-            trace["budget"],
-            {
-                "fixed_input_upper": maxima,
-                "input_limit": self.rate.input_limit,
-                "output_reserve": self.rate.output_tokens,
-            },
-            "preflight",
-        )
+        budget = {
+            "fixed_input_upper": maxima,
+            "input_limit": self.rate.input_limit,
+            "output_reserve": self.rate.output_tokens,
+        }
+        if forecast := getattr(self, "fixed_resource_budget", None):
+            budget = forecast(scope, batches, routes)
+        same(trace["budget"], budget, "preflight")
         readings = [await first_read.read_route(self, scope, batches, route) for route in routes]
         lanes = []
         for reading in readings:

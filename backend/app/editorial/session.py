@@ -10,7 +10,7 @@ from app.platform import Job, Stale
 from . import gateway
 from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract, ReviewRequest
-from .policy import ModelBlocked, ModelFailure, Rate, digest, packed
+from .policy import ModelBlocked, ModelFailure, Rate, digest, packed, settings_ref
 from .runs import change, lookup, purpose_for
 from .store import append, latest, now
 
@@ -170,6 +170,49 @@ class Session:
             prior = await latest(ctx, self.run_id, "preview")
             if not prior or prior.payload != report:
                 await append(ctx, self.run_id, "preview", report, rev=prior.rev + 1 if prior else 1)
+
+    async def plan_resources(self, route, identity, requests):
+        """Check exact already-known mandatory requests before spending further.
+
+        Budget refunds and optional branches remain unknown. Each request
+        still passes the transactional gateway check on actual dispatch.
+        """
+        from decimal import Decimal
+
+        from .resource_planning import exact_requests, known_sequence_need, plan_record
+
+        steps = exact_requests(self.rate, route, requests, instruction)
+        await self.record("seal", f"resource.{route}.{identity}", plan_record(self.rate, route, steps))
+        permit, rate = gateway.authorize(
+            self.job.owner_id, self.job.book_id, purpose_for(self.state["kind"]),
+            self.request.allow_model, self.request.allow_pro,
+        )
+        if settings_ref(permit, rate) != self.state["policy_ref"]:
+            raise ModelBlocked("模型配置或授权已变更，请另建审阅")
+        async with self.job.context() as ctx:
+            await self.active(ctx)
+            pending = []
+            for step in steps:
+                attempt = self.state.get("retries", {}).get(step["key"], 0)
+                key = step["key"] + (f".retry{attempt}" if attempt else "")
+                # The actual gateway alone owns cached receipts and uncertain
+                # external calls; never reserve a received/cached step again.
+                if not await latest(ctx, self.run_id, "call", key):
+                    pending.append(step)
+            if not pending:
+                return
+            need, money, limiting = known_sequence_need(rate, pending)
+            run = await latest(ctx, self.run_id, "spend", "run")
+            used = run.payload["tokens"] if run else 0
+            prior = await latest(ctx, permit.authorization_id, "spend", "permit")
+            ledger = prior.payload if prior else {"tokens": 0, "cny": "0"}
+            if (
+                used + need > self.request.max_tokens
+                or ledger["tokens"] + need > permit.max_tokens
+                or Decimal(ledger["cny"]) + money > permit.max_cny
+            ):
+                self.last_step = limiting
+                raise ModelBlocked("已确定的必需核验序列无法纳入剩余预留，尚未派发本组；未缩减证据")
 
     async def invoke(self, route, stage, part, prompt, payload, schema: type[Contract]):
         self.last_step = f"{route}.{stage}.{part}"

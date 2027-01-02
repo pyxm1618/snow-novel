@@ -27,6 +27,7 @@ from benchmarks.review import m1_route_test as m1
 from benchmarks.review import replay as product_replay
 from benchmarks.review.m1_ab import fixture_answer, unpack, validate_first_evidence
 from benchmarks.review.m1_route_paint import verify_paint_artifacts
+from benchmarks.review.m2_check_controls import source_table_control
 from benchmarks.review.m2_evidence import EvidenceAudit, audit_front
 from benchmarks.review.m2_read_controls import synthetic_read_checks
 from benchmarks.review.m2_read_replay import ReadReplay
@@ -199,6 +200,7 @@ def candidate_reply(schema, inputs, system, control):
                 claims = {"counter": counter, "invalid": invalid, "support": support}
                 fields[1]["claims"] = [claims[k] for k in MIXED[control]]
             check["semantic"] = {"fields": fields, "advice_consistent": True}
+        result["checks"] = [source_table_control(check) for check in result["checks"]]
     if (
         schema == "Grading"
         and control == "hold-grade"
@@ -506,6 +508,11 @@ def seal_first(out, wire, plan, control, _):
             check = next(c for c in answer["checks"] if c["id"] == literary["id"])
             if fault == "no_semantic":
                 del check["semantic"]
+                # This fixture has no joins. Retain a structurally legal
+                # empty source table to test missing semantic coverage rather
+                # than an unrelated unused-table violation.
+                assert not check["joins"]
+                check["source_table"] = []
             elif fault == "incomplete_coverage":
                 check["semantic"]["fields"][0]["coverage"] = "incomplete"
             elif fault == "unsupported":

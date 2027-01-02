@@ -19,7 +19,7 @@ async def mark_legacy(manuscript, report):
         await bind_scope(db, owner, book)
         ctx = SimpleNamespace(db=db, owner_id=owner, book_id=book)
         prior = await latest(ctx, identity, "state")
-        assert prior.payload["template"] == "editorial-22"
+        assert prior.payload["template"] == "editorial-23"
         await append(ctx, identity, "state", {**prior.payload, "template": "editorial-21"}, rev=prior.rev+1)
 
 

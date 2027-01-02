@@ -630,26 +630,26 @@ async def rank(session, route, opinions, nominated=(), scores=()):
     while packets:
         chunks = list(groups(packets, session.rate.input_limit * 2 // 3))
         advanced = []
+        requests = [
+            ("priority", f"{level}.{i}", COMPARE, {
+                "goal": session.request.goal,
+                "criteria": session.request.criteria,
+                "entries": chunk,
+            }, Selection)
+            for i, chunk in enumerate(chunks)
+        ]
+        if planner := getattr(session, "plan_resources", None):
+            await planner(route, f"priority.{level}", requests)
         for i, chunk in enumerate(chunks):
-            response, receipt = await session.invoke(
-                route,
-                "priority",
-                f"{level}.{i}",
-                COMPARE,
-                {
-                    "goal": session.request.goal,
-                    "criteria": session.request.criteria,
-                    "entries": chunk,
-                },
-                Selection,
-            )
+            response, receipt = await session.invoke(route, *requests[i])
             admissions, private = response.establish_placement_intake(chunk)
             audit_receipt = None
             if private:
-                audit, audit_receipt = await session.invoke(
-                    route, "placement_check", f"{level}.{i}", PLACEMENT_AUDIT,
-                    {"placements": private}, PlacementAudit,
-                )
+                request = ("placement_check", f"{level}.{i}", PLACEMENT_AUDIT,
+                           {"placements": private}, PlacementAudit)
+                if planner := getattr(session, "plan_resources", None):
+                    await planner(route, f"placement.{level}.{i}", [request])
+                audit, audit_receipt = await session.invoke(route, *request)
                 apply_audit(response, chunk, admissions, audit)
             result = reconcile_selection(
                 response,
