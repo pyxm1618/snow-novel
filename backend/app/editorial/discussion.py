@@ -247,7 +247,9 @@ async def verify_replacements(session, scope, ruling, inputs, rows, receipt, tar
         "observations": {"boundaries": boundaries, "reread_turns": inputs["task"]["reread_turns"]},
         "gaps": scope.gaps,
     }
-    await check_candidates(session, lane, "correction", core, sources, material, pairs)
+    await check_candidates(
+        session, lane, "correction", core, sources, material, pairs, full_target=scope.target
+    )
     if lane.failures or len(lane.opinions) != len(candidates):
         raise ModelFailure("改判候选未通过核验，旧结论未更改")
     reading = None

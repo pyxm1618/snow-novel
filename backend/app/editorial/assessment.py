@@ -1290,6 +1290,7 @@ async def evaluate(session, scope: Scope, reading: ReadPass):
                 task,
                 limits,
                 cross=True,
+                full_target=scope.target,
             )
             await session.progress("compare." + route, i + 1)
     for opinion in lane.opinions:
