@@ -7,7 +7,7 @@ frozen edition. It does not infer repetition or factual truth from word matches.
 from itertools import combinations
 
 from .anchors import merge_intervals
-from .comparison_plan import planned_proof
+from .comparison_plan import body_required, planned_proof
 from .reading import ScopeError, citation
 
 BOUNDED_HOLD = "有限比较须独立核定具体范围与各处观察"
@@ -102,12 +102,10 @@ def bounded_witness(opinion, check, core, full_target, *, visible=None, authoriz
     target = merge_intervals(
         row for row in (full_target or core) if first[0] <= row.index <= last[0]
     )
-    required = []
-    for row in target:
-        left = max(row.start, first[1]) if row.index == first[0] else row.start
-        right = min(row.end, last[1]) if row.index == last[0] else row.end
-        if left < right:
-            required.append((row, left, right))
+    try:
+        required = body_required(target, first, last)
+    except ScopeError:
+        return BOUNDED_HOLD, []
     if not required or any(
         not covers(row.chapter_id, row.version, row.paragraph_id, left, right, witnessed)
         for row, left, right in required

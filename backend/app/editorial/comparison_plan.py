@@ -4,6 +4,7 @@ Only actual original counter citations can receive an outside-body role.
 The body remains continuous. No semantic classification based on manuscript
 words is introduced: an independent audit must explicitly bind the plan.
 """
+from itertools import pairwise
 from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StringConstraints
@@ -96,13 +97,42 @@ def positioned(evidence, spans):
 
 
 def body_required(target, first, last):
+    """Require contiguous frozen positions, not just spans surviving scope filtering.
+
+    Span.index is allocated before a character/storyline filter; chapter_order
+    comes from the frozen catalogue and survives an empty chapter. Neither is
+    supplied by the model. A missing position therefore cannot be interpreted as
+    an empty interval, even when its text was not authorized for this request.
+    """
+    body = []
     for row in target:
         if not first[0] <= row.index <= last[0]:
             continue
         left = max(row.start, first[1]) if row.index == first[0] else row.start
         right = min(row.end, last[1]) if row.index == last[0] else row.end
-        if left < right:
-            yield row, left, right
+        if left < right or (row.start == row.end and first[0] < row.index < last[0]):
+            body.append((row, left, right))
+    if not body or (body[0][0].index, body[0][1]) != first or (body[-1][0].index, body[-1][2]) != last:
+        raise ScopeError("有限比较首尾之间缺少冻结正文位置")
+    for (previous, _, previous_end), (row, start, _) in pairwise(body):
+        if previous.index == row.index:
+            # Trimmed pieces of the same paragraph may not conceal a missing
+            # interior codepoint. Other paragraphs may not reuse its index.
+            if (previous.ref, previous.chapter_id, previous.version, previous.paragraph_id, previous_end) != (
+                row.ref, row.chapter_id, row.version, row.paragraph_id, start,
+            ):
+                raise ScopeError("有限比较同段中间范围不连续")
+        elif row.index != previous.index + 1:
+            raise ScopeError("有限比较中间有未核正文位置")
+        if (
+            previous.chapter_id != row.chapter_id
+            and previous.chapter_order is not None and row.chapter_order is not None
+            and row.chapter_order != previous.chapter_order + 1
+        ):
+            # For an empty chapter, paragraph indices alone are adjacent.
+            # This catalogue gap is unknown coverage, not invented text.
+            raise ScopeError("有限比较中间有未核章节")
+    return [(row, left, right) for row, left, right in body if left < right]
 
 
 def planned_proof(opinion, proof, core, target, visible, authorized):
@@ -146,7 +176,7 @@ def planned_proof(opinion, proof, core, target, visible, authorized):
                 return BOUNDED_HOLD, []
         if any(not covers_evidence(e, witnessed) for e in referenced):
             return BOUNDED_HOLD, []
-        needed = list(body_required(frozen, first, last))
+        needed = body_required(frozen, first, last)
         if not needed or any(
             not covers(s.chapter_id, s.version, s.paragraph_id, left, right, witnessed)
             for s, left, right in needed
