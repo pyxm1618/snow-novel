@@ -119,11 +119,12 @@ def gap_dependencies_proven(opinion, check, fields):
 
 
 
-def gap_dependencies_still_separate(opinion, visible):
-    """A later admitted factual/counter witness cannot silently overlap a
-    source the same independent reply declared unrelated.
+def gap_dependencies_still_separate(opinion, visible, *, additional_witnesses=()):
+    """No later actual witness may silently overlap a source independently
+    declared unrelated. The additional witnesses are resolved citations, not
+    the range traversed by a verifier or the verifier's opinion label.
     """
-    evidence = [*opinion.finding.evidence, *opinion.finding.counter]
+    evidence = [*opinion.finding.evidence, *opinion.finding.counter, *additional_witnesses]
     try:
         sources = [
             citation(Locator(ref=row["ref"], start=row["start"], quote=row["quote"]), visible)

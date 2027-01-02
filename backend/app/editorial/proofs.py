@@ -7,7 +7,7 @@ from pydantic import Field, StrictBool
 from .author_prose import UNSAFE, evidence_literals, unsafe_prose
 from .contracts import Contract
 from .first_read import Short
-from .gap_dependencies import cut_gap_dependencies
+from .gap_dependencies import cut_gap_dependencies, gap_dependencies_still_separate
 from .policy import ModelFailure, digest
 from .reading import Locator, ScopeError, citation, reconcile, tail, windows
 
@@ -192,6 +192,16 @@ async def check_prefix(session, scope, opinion):
             pending(opinion, "前缀发现更早依据，首次判断不能成立")
         elif check.status == "unknown" or not check.checked_aliases or not check.checked_reports:
             pending(opinion, "前文别名、转述或较早机会尚未核全")
+        elif opinion.first_gap_ready and evidence and not gap_dependencies_still_separate(
+            opinion, clipped(scope.context, row.index, cut["offset"]),
+            additional_witnesses=evidence,
+        ):
+            # An actual cited prefix witness can reintroduce a dependency
+            # after the cut review. Rebind the known gap in the same edition
+            # at its original location; scanning past it does not count.
+            # No independent exclusion in this receipt means hold the
+            # candidate, without inventing an earlier counterclaim.
+            pending(opinion, "此前机会的新核证证据仍关联待核缺口")
         previous = tail(batch)
     # Even a successful independent cut review is private/provisional
     # until the original full prefix check (aliases, reports, earlier

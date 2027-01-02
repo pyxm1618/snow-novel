@@ -27,11 +27,13 @@ DUPLICATE_GAP = "作者为何安排窗台陶杯仍需确认。"
     "wrong-source", "wrong-evidence", "same-criterion", "overlapping", "after-cut",
     "hard-counter", "wrong-role", "wrong-cut", "check-pending", "incomplete-field", "new-overlap",
     "prefix-earlier", "prefix-alias", "prefix-reports", "missing-prefix", "normal",
+    "prefix-gap-overlap", "prefix-gap-partial", "prefix-gap-disjoint", "prefix-gap-same-text", "normal-cited",
 ])
 async def test_first_gap_is_proof_admission_not_publication(manuscript, provider, wire, tmp_path, arm):
-    source = await edit(manuscript, TEXT)
+    text = OTHER + "雨还在下。" + OTHER + REVEAL + FUTURE if arm == "prefix-gap-same-text" else TEXT
+    source = await edit(manuscript, text)
     if arm == "missing-prefix":
-        source = await add_chapter(source, TEXT)
+        source = await add_chapter(source, text)
     provider.revelation = True
     base = provider.answer
     seen = []
@@ -41,11 +43,20 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
         nonlocal own, other
         if name == "Earlier":
             assert FUTURE not in str(payload) and REVEAL not in str(payload["core"])
+            evidence = []
+            if arm in {"prefix-earlier", "prefix-gap-overlap", "normal-cited"}:
+                evidence = [{"ref": "p1", "quote": OTHER}]
+            if arm == "prefix-gap-partial":
+                evidence = [{"ref": "p1", "quote": "摆着陶杯", "start": OTHER.index("摆着陶杯")}]
+            if arm == "prefix-gap-disjoint":
+                evidence = [{"ref": "p1", "quote": "雨还在下。", "start": len(OTHER)}]
+            if arm == "prefix-gap-same-text":
+                evidence = [{"ref": "p1", "quote": OTHER, "start": len(OTHER + "雨还在下。")}]
             return {
                 "status": "earlier" if arm == "prefix-earlier" else "not_established",
                 "checked_aliases": arm != "prefix-alias",
                 "checked_reports": arm != "prefix-reports",
-                "evidence": [{"ref": "p1", "quote": OTHER}] if arm == "prefix-earlier" else [],
+                "evidence": evidence,
                 "reason": "已核对早先实际文字",
             }
         reply = base(name, payload, system)
@@ -58,12 +69,14 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
                 cut_id="foreign" if arm == "wrong-cut" else "turn.1",
                 evidence=[{"ref": "p1", "quote": REVEAL}],
             )
-            if arm != "normal":
+            if arm not in {"normal", "normal-cited"}:
                 reply["gap_requests"] = [{
                     "purpose": "goal", "criterion_ids": [own if arm == "same-criterion" else other],
                     "sources": [{"ref": "p1", "quote": REVEAL if arm == "overlapping"
                                  else FUTURE if arm == "after-cut" else OTHER}],
                 }]
+                if arm == "prefix-gap-same-text":
+                    reply["gap_requests"][0]["sources"][0]["start"] = 0
             if arm in {"unknown-global", "duplicate-report"}:
                 reply["gaps"] = [PRIVATE_GAP if arm == "unknown-global" else DUPLICATE_GAP]
             if arm == "new-overlap":
@@ -77,7 +90,7 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
                 seen.append(deepcopy(payload))
                 assert FUTURE not in str(payload) and PRIVATE_GAP not in str(payload) and DUPLICATE_GAP not in str(payload)
                 deps = payload["observations"].get("gap_dependencies", [])
-                projected = arm not in {"normal", "same-criterion", "overlapping", "after-cut"}
+                projected = arm not in {"normal", "normal-cited", "same-criterion", "overlapping", "after-cut"}
                 assert bool(deps) == projected
                 if deps:
                     (gap,) = deps
@@ -122,19 +135,19 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
     recorded = await trace(source, report)
     literary = next(f for f in report["findings"] if f["route"] == "literary")
     commercial = next(f for f in report["findings"] if f["route"] == "commercial")
-    positive = arm in {"independent", "normal"}
+    positive = arm in {"independent", "normal", "normal-cited", "prefix-gap-disjoint", "prefix-gap-same-text"}
     hard = arm in {"hard-counter", "wrong-role", "wrong-cut"}
     assert bool(seen) == (not hard)
     if seen:
         assert len(seen) == 1 and len(seen[0]["candidates"]) == 1
-        assert seen[0]["core"][0]["text"] == TEXT.removesuffix(FUTURE)
+        assert seen[0]["core"][0]["text"] == text.removesuffix(FUTURE)
     assert literary["status"] == ("verified" if positive else "pending"), literary
     assert commercial["status"] == "verified" and commercial["id"] in report["first_screen"]
     assert (literary["id"] in report["first_screen"]) == positive
     scores = {a["dimension"]: a["score"] for a in report["assessments"]}
     assert scores["文学完成度"] == (7 if positive else None) and scores["连载吸引力"] == 7
     assert scores["作者意图达成"] is None
-    if arm != "normal":
+    if arm not in {"normal", "normal-cited"}:
         assert report["status"] == "partial" and any("待补" in g for g in report["gaps"])
     if arm in {"unknown-global", "duplicate-report"}:
         assert any("自报 1 项待核材料" in g for g in report["gaps"])
@@ -142,9 +155,20 @@ async def test_first_gap_is_proof_admission_not_publication(manuscript, provider
                         if s["stage"] == "numbered" and s["route"] == "literary")
         assert numbered["count"] == numbered["request_count"] == 1
     proofs = [d for d in recorded["dependencies"] if d["stage"] == "first_proof" and d["id"] == literary["id"]]
-    if arm in {"independent", "normal", "prefix-earlier", "prefix-alias", "prefix-reports"}:
+    if arm in {
+        "independent", "normal", "normal-cited", "prefix-earlier", "prefix-alias", "prefix-reports",
+        "prefix-gap-overlap", "prefix-gap-partial", "prefix-gap-disjoint", "prefix-gap-same-text",
+    }:
         (proof,) = proofs
         assert proof["verified"] == positive
+        if arm in {"prefix-gap-overlap", "prefix-gap-partial", "prefix-gap-disjoint", "prefix-gap-same-text", "normal-cited"}:
+            (returned,) = proof["windows"][0]["evidence"]
+            assert proof["windows"][0]["status"] == "not_established"
+            if arm == "prefix-gap-same-text":
+                assert returned["quote"] == OTHER and returned["start"] == len(OTHER + "雨还在下。")
+            if arm in {"prefix-gap-overlap", "prefix-gap-partial"}:
+                assert literary["reason"] == "此前机会的新核证证据仍关联待核缺口"
+                assert not literary["counter"]
     else:
         assert not proofs
     if arm == "hard-counter":
